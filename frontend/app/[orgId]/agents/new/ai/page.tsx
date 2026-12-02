@@ -2,6 +2,7 @@
 
 import { useTranslations } from 'next-intl';
 
+import { AiGate } from '@/components/common/ai-gate';
 import NewAgentBuilder from '@/components/common/agents/new-agent-builder';
 import MainLayout from '@/components/layout/main-layout';
 
@@ -25,7 +26,9 @@ export default function NewAgentBuilderPage() {
    return (
       <MainLayout header={header}>
          <div className="mx-auto w-full max-w-5xl px-6 py-6">
-            <NewAgentBuilder sessionId={null} />
+            <AiGate>
+               <NewAgentBuilder sessionId={null} />
+            </AiGate>
          </div>
       </MainLayout>
    );

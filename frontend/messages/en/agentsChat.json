@@ -119,6 +119,8 @@
       "bannerArchivedRestore": "Restore it",
       "bannerNoRuntime": "This agent has no runtime, so its work cannot run.",
       "bannerNoRuntimeLink": "Choose one in settings",
+      "badgeNoAiProvider": "No AI provider",
+      "badgeNoAiProviderHint": "No AI provider is connected in this workspace, so this agent cannot run. Connect one under Settings → AI providers.",
       "notFound": "This agent does not exist, or is not in this workspace.",
       "notFoundBack": "Back to agents",
       "forbidden": "You do not have access to this agent.",

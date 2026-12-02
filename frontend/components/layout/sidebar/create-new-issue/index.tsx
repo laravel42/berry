@@ -30,6 +30,7 @@ import { status, type Status } from '@/data/status';
 import { BerryApiError } from '@/lib/api';
 import { WORKSPACE_NAME } from '@/lib/config';
 import { agentToUser } from '@/lib/agents';
+import { useAiAvailable } from '@/hooks/use-ai-available';
 import { assistEditorText } from '@/lib/editor-ai';
 import { setIssueLabels } from '@/lib/issue-labels';
 import { setParent } from '@/lib/issue-tracking';
@@ -339,6 +340,8 @@ export function CreateNewIssue() {
             : [...draft.labelIds, labelId],
       });
 
+   // Improve calls a model; with no AI provider connected it is not offered.
+   const aiAvailable = useAiAvailable();
    const improveDisabled = pending || improving || draft.description.trim() === '';
 
    return (
@@ -592,27 +595,29 @@ export function CreateNewIssue() {
 
             <div className="flex w-full items-center justify-between gap-3 border-t px-4 py-2.5">
                <div className="flex min-w-0 items-center gap-3">
-                  <span
-                     className="ai-animated-border h-7"
-                     aria-disabled={improveDisabled || undefined}
-                  >
-                     <Button
-                        type="button"
-                        variant="outline"
-                        size="xxs"
-                        className="!h-full min-h-0 border-0 bg-background shadow-none hover:bg-background hover:text-foreground disabled:opacity-100 disabled:bg-background disabled:text-muted-foreground"
-                        disabled={improveDisabled}
-                        aria-busy={improving || undefined}
-                        onClick={() => void improveDescription()}
+                  {aiAvailable === true ? (
+                     <span
+                        className="ai-animated-border h-7"
+                        aria-disabled={improveDisabled || undefined}
                      >
-                        {improving ? (
-                           <Loader2 className="size-3.5 animate-spin" aria-hidden />
-                        ) : (
-                           <Sparkles className="size-3.5" aria-hidden />
-                        )}
-                        {improving ? t('improving') : t('improve')}
-                     </Button>
-                  </span>
+                        <Button
+                           type="button"
+                           variant="outline"
+                           size="xxs"
+                           className="!h-full min-h-0 border-0 bg-background shadow-none hover:bg-background hover:text-foreground disabled:opacity-100 disabled:bg-background disabled:text-muted-foreground"
+                           disabled={improveDisabled}
+                           aria-busy={improving || undefined}
+                           onClick={() => void improveDescription()}
+                        >
+                           {improving ? (
+                              <Loader2 className="size-3.5 animate-spin" aria-hidden />
+                           ) : (
+                              <Sparkles className="size-3.5" aria-hidden />
+                           )}
+                           {improving ? t('improving') : t('improve')}
+                        </Button>
+                     </span>
+                  ) : null}
                   {draft.assignee?.type === 'agent' ? (
                      <CreatePluginSelect
                         workspaceId={workspaceId}

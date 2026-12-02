@@ -6,6 +6,7 @@ import { Issue } from '@/data/issues';
 import { displayOrderedStatus } from '@/data/status';
 import { BerryApiError } from '@/lib/api';
 import { loadBoardIssues } from '@/lib/issues';
+import { useAiAvailable } from '@/hooks/use-ai-available';
 import { generateProjectTasks } from '@/lib/projects';
 import { renderStatusIcon } from '@/lib/status-utils';
 import { canEditProduct } from '@/lib/workspace-role';
@@ -40,6 +41,9 @@ export function ProjectTasksSection({ projectId, issues }: { projectId: string; 
          .filter((group) => group.issues.length > 0);
    }, [issues]);
 
+   // Generating tasks calls a model; with no AI provider connected it is not offered.
+   const aiAvailable = useAiAvailable() === true;
+
    const onGenerate = async () => {
       if (pending) return;
       setPending(true);
@@ -70,7 +74,7 @@ export function ProjectTasksSection({ projectId, issues }: { projectId: string; 
       <section>
          <div className="mb-1 flex items-center justify-between gap-2">
             <DetailSectionLabel className="mb-0 pb-[7px]">Tasks</DetailSectionLabel>
-            {canEdit ? (
+            {canEdit && aiAvailable ? (
                <Button
                   type="button"
                   variant="ghost"

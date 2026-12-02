@@ -21,6 +21,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { BerryApiError } from '@/lib/api';
 import { isTier, updateAgentConfig, type Agent, type Tier } from '@/lib/agents';
 import { cn } from '@/lib/utils';
+import { useAiAvailable } from '@/hooks/use-ai-available';
 
 const reason = (error: unknown, fallback: string) =>
    error instanceof BerryApiError ? error.message : fallback;
@@ -55,6 +56,8 @@ export default function AgentSettingsTab({
 }: AgentSettingsTabProps) {
    const t = useTranslations('agentsChat.detail');
    const common = useTranslations('agentsChat.common');
+   // The tier picks a provider's model: hidden with no AI provider connected.
+   const aiAvailable = useAiAvailable() === true;
 
    const failed = useCallback(
       (error: unknown) => {
@@ -204,20 +207,22 @@ export default function AgentSettingsTab({
                         onChange={(event) => setDescription(event.target.value)}
                      />
                   </FormRow>
-                  <FormRow label={t('tiers.title')} caption={t('setTierHint')}>
-                     <AgentTierSection
-                        bare
-                        agent={agent}
-                        tier={tier}
-                        model={model}
-                        disabled={readOnly}
-                        onTierChange={setTier}
-                        onUnpin={() => {
-                           setProvider(null);
-                           setModel(null);
-                        }}
-                     />
-                  </FormRow>
+                  {aiAvailable ? (
+                     <FormRow label={t('tiers.title')} caption={t('setTierHint')}>
+                        <AgentTierSection
+                           bare
+                           agent={agent}
+                           tier={tier}
+                           model={model}
+                           disabled={readOnly}
+                           onTierChange={setTier}
+                           onUnpin={() => {
+                              setProvider(null);
+                              setModel(null);
+                           }}
+                        />
+                     </FormRow>
+                  ) : null}
                </div>
             </div>
 

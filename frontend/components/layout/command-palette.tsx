@@ -67,6 +67,7 @@ import {
    Users,
    Wrench,
 } from 'lucide-react';
+import { useAiAvailable } from '@/hooks/use-ai-available';
 import { useTranslations } from 'next-intl';
 import { usePathname, useRouter } from 'next/navigation';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -287,6 +288,8 @@ function matches(query: string, ...fields: string[]): boolean {
  */
 export function CommandPalette() {
    const t = useTranslations('navigation.palette');
+   // Chat needs an AI provider; with none connected it is not offered.
+   const aiAvailable = useAiAvailable();
    const [open, setOpen] = useState(false);
    const [route, setRoute] = useState<PaletteRoute>('root');
    const [query, setQuery] = useState('');
@@ -476,16 +479,20 @@ export function CommandPalette() {
 
    // Typing searches every page. Before that, the six that matter most —
    // unless every page was asked for.
+   const offered = useMemo(
+      () => PAGES.filter((page) => aiAvailable === true || page.id !== 'chat'),
+      [aiAvailable]
+   );
    const pages = useMemo(
       () =>
-         PAGES.filter(
+         offered.filter(
             (page) =>
                (searching || showAllPages || page.primary) &&
                matches(trimmed, page.label, ...page.keywords)
          ),
-      [trimmed, searching, showAllPages]
+      [offered, trimmed, searching, showAllPages]
    );
-   const morePages = !searching && !showAllPages && pages.length < PAGES.length;
+   const morePages = !searching && !showAllPages && pages.length < offered.length;
 
    // Members are matched here rather than at the server: the workspace's
    // people are already loaded, and a round trip to find a name that is

@@ -2,6 +2,7 @@
 
 import Link from 'next/link';
 import { useAgentCoverage } from '@/hooks/use-agent-coverage';
+import { useAiAvailable } from '@/hooks/use-ai-available';
 import { agentHasRuntime } from '@/lib/runtimes';
 import { useParams, usePathname, useSearchParams } from 'next/navigation';
 import { useCallback, useEffect, useState } from 'react';
@@ -65,6 +66,9 @@ export default function AgentDetails({ agentId }: { agentId: string }) {
    const searchParams = useSearchParams();
    const t = useTranslations('agentsChat.detail');
    const coverage = useAgentCoverage();
+   // Berry has no model of its own: with no AI provider connected in the
+   // workspace, no agent can run, whatever its runtime.
+   const aiAvailable = useAiAvailable();
    const admin = useTranslations('workspaceAdmin.agents');
 
    const storedAgent = useAgentsStore((state) => state.getAgentById(agentId));
@@ -205,6 +209,7 @@ export default function AgentDetails({ agentId }: { agentId: string }) {
    const managed = isOrchestrator(agent);
    const locked = readOnly || archived || managed;
    const needsRuntime = roster !== undefined && !agentHasRuntime(coverage, agentId) && !archived;
+   const needsAiProvider = aiAvailable === false && !archived;
 
    const tabLabel: Record<DetailTab, string> = {
       settings: t('tabGeneral'),
@@ -249,12 +254,22 @@ export default function AgentDetails({ agentId }: { agentId: string }) {
                   <h1 className="truncate leading-tight">{agent.name}</h1>
                   <div className="flex flex-wrap items-center gap-1.5">
                      <AgentWorkloadChip roster={roster} />
-                     <AgentModelChip agent={agent} />
+                     {aiAvailable === true ? <AgentModelChip agent={agent} /> : null}
                      {needsRuntime ? (
                         <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-status-warning/40 bg-status-warning/10 px-2 py-0.5 leading-none text-status-warning">
                            <TriangleAlert className="size-3" aria-hidden />
                            {t('bannerNoRuntime')}
                         </span>
+                     ) : null}
+                     {needsAiProvider ? (
+                        <Link
+                           href={`/${orgId}/settings/runtimes`}
+                           title={t('badgeNoAiProviderHint')}
+                           className="inline-flex shrink-0 items-center gap-1 rounded-full border border-status-warning/40 bg-status-warning/10 px-2 py-0.5 leading-none text-status-warning hover:bg-status-warning/15"
+                        >
+                           <TriangleAlert className="size-3" aria-hidden />
+                           {t('badgeNoAiProvider')}
+                        </Link>
                      ) : null}
                   </div>
                   {agent.description ? (

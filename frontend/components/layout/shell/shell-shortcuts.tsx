@@ -1,5 +1,6 @@
 'use client';
 
+import { useAiAvailable } from '@/hooks/use-ai-available';
 import { useRouter } from 'next/navigation';
 
 import { useShortcut } from '@/components/layout/shortcut-provider';
@@ -22,6 +23,7 @@ import { useShellStore } from '@/store/shell-store';
  */
 export function ShellShortcuts({ orgId }: { orgId: string }) {
    const router = useRouter();
+   const aiAvailable = useAiAvailable();
    const isMobile = useIsMobile();
    const toggleRail = useShellStore((state) => state.toggleRail);
    const toggleRailOverlay = useShellStore((state) => state.toggleRailOverlay);
@@ -49,7 +51,9 @@ export function ShellShortcuts({ orgId }: { orgId: string }) {
 
    useShortcut('goto.myIssues', () => go('/tasks'));
    useShortcut('goto.inbox', () => go('/inbox'));
-   useShortcut('goto.chat', () => go('/chat'));
+   useShortcut('goto.chat', () => {
+      if (aiAvailable === true) go('/chat');
+   });
    useShortcut('goto.projects', () => go('/projects'));
    useShortcut('goto.cycles', () => go('/cycles'));
    useShortcut('goto.loops', () => go('/loops'));

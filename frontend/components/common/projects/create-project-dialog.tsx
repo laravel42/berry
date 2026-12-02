@@ -7,6 +7,7 @@ import { PickerChipButton } from '@/components/common/pickers/option-picker';
 import { PriorityPicker } from '@/components/common/pickers/priority-picker';
 import { StatusPicker } from '@/components/common/pickers/status-picker';
 import { AgentDraftPanel } from '@/components/common/projects/create-project/agent-draft-panel';
+import { useAiAvailable } from '@/hooks/use-ai-available';
 import { ProjectDateSelector } from '@/components/common/projects/create-project/date-selector';
 import {
    defaultProjectCreateStatus,
@@ -120,6 +121,9 @@ export function CreateProjectDialog() {
    const [pending, setPending] = useState(false);
    // Folded away by default: the form is the product, the assistant an offer.
    const [assistant, setAssistant] = useState(false);
+   // The assistant and the milestones drafted from a brief call a model; with
+   // no AI provider connected neither is offered.
+   const aiAvailable = useAiAvailable() === true;
 
    const createDefaultForm = useCallback(
       (): ProjectFormState => ({
@@ -179,7 +183,7 @@ export function CreateProjectDialog() {
          toast.success('Project created');
          closeModal();
          const brief = form.description.trim();
-         if (brief) {
+         if (brief && aiAvailable) {
             void generateProjectMilestones(project.id)
                .then((nodes) => {
                   for (const node of nodes) {
@@ -381,7 +385,7 @@ export function CreateProjectDialog() {
 
                   <DialogFooter className="flex-row items-center justify-end gap-2 border-t px-6 py-3">
                      {/* Open, the assistant panel is the agent; the button would only repeat it. */}
-                     {assistant ? null : (
+                     {assistant || !aiAvailable ? null : (
                         <span className="ai-animated-border mr-auto h-7">
                            <Button
                               type="button"
@@ -407,7 +411,7 @@ export function CreateProjectDialog() {
                </form>
             </div>
 
-            {assistant ? (
+            {assistant && aiAvailable ? (
                <AgentDraftPanel
                   draft={toDraftFields(form)}
                   onPatch={(patch) => setForm((current) => applyDraftPatch(current, patch))}
