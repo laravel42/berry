@@ -10,6 +10,7 @@ export const AI_RUNTIME_IDS = [
    'xai',
    'anthropic',
    'gemini',
+   'bedrock',
    'lmstudio',
 ] as const;
 
@@ -299,6 +300,23 @@ export const AI_RUNTIME_CATALOG: readonly AiRuntimeDefinition[] = [
       installation: 'Create an API token in Google AI Studio and paste it here. Berry stores it sealed.',
       officialSources: ['https://ai.google.dev/api/models'],
    }),
+   apiTokenRuntime({
+      id: 'bedrock',
+      name: 'Amazon Bedrock',
+      publisher: 'AWS',
+      product: 'Amazon Bedrock API',
+      description: 'Models from Anthropic, Amazon, Meta, Mistral and others on AWS. Paste a Bedrock API key and its Region. Berry seals the key, lists models, and runs work on the compute host.',
+      provider: 'Amazon Bedrock',
+      billingDetail: 'The key is billed to the AWS account that issued it, at Bedrock’s on-demand rates for the Region.',
+      connectionMethods: ['Bedrock API key', 'AWS Region'],
+      installation: 'Generate an API key in the Amazon Bedrock console (API keys), in the Region you will use, for an identity allowed to call bedrock:CallWithBearerToken, invoke models and list them. Paste it here with that Region. Berry stores it sealed.',
+      officialSources: [
+         'https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html',
+         'https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html',
+         'https://docs.aws.amazon.com/bedrock/latest/APIReference/API_ListFoundationModels.html',
+         'https://docs.aws.amazon.com/bedrock/latest/APIReference/API_ListInferenceProfiles.html',
+      ],
+   }),
    {
       ...apiTokenRuntime({
          id: 'lmstudio',
@@ -386,6 +404,20 @@ export function isApiTokenRuntime(id: string): boolean {
 /** A runtime reached at an address the person chose, with an optional token. */
 export function takesBaseUrl(id: string): boolean {
    return id === 'lmstudio';
+}
+
+/** A runtime whose endpoint is in the AWS Region the person named. */
+export function takesRegion(id: string): boolean {
+   return id === 'bedrock';
+}
+
+/**
+ * An AWS Region code such as `us-east-1` or `ap-southeast-2`. The Region
+ * becomes part of a hostname, so nothing else passes.
+ */
+export function awsRegion(value: string): string | null {
+   const region = value.trim().toLowerCase();
+   return /^[a-z]{2}(?:-[a-z]+)+-\d{1,2}$/.test(region) ? region : null;
 }
 
 /** Adapter `checkAvailability` for a workstation CLI, or nothing when it was not probed. */

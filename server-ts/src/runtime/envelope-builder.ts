@@ -1,4 +1,3 @@
-import { platformModelFallback, platformModelFor } from './platform-model.ts';
 import { z } from 'zod';
 import type { Sql } from '../db/pool.ts';
 import type { RunMemory } from '../agentcore/memory.ts';
@@ -167,8 +166,6 @@ export interface TaskRow {
 }
 
 export interface AgentConfig {
-   /** The workspace's Orchestrator, which runs on Berry's platform model. */
-   orchestrator?: boolean;
    maxTurns?: number;
    maxOutputTokens?: number;
    id: string;
@@ -247,26 +244,12 @@ export async function loadTask(sql: Sql, runId: string): Promise<TaskRow> {
       SELECT id, workspace_id, agent_id, issue_id, board_id, chat_session_id, kind, source,
              prompt, completion_spec, runtime_id, origin, ai_runtime_key, ai_model_id,
              ai_runtime_agent, ai_runtime_connection_id, ai_runtime_user_id, ai_runtime_account_id,
-             ai_runtime_account_name, requested_by,
-             (SELECT protected FROM agents WHERE agents.id = runs.agent_id) AS orchestrator
+             ai_runtime_account_name, requested_by
         FROM runs WHERE id = ${runId}`;
    if (!row) throw new Error(`run ${runId} does not exist`);
    const origin = row.origin;
    const completionSpec = (row.completion_spec as CompletionSpec | null) ?? null;
-   // An AI helper or Orchestrator run always goes to Berry's Bedrock model
-   // when the deployment has one, so whatever provider the row carries (a
-   // retained selection, a run queued before the switch, a chat with a model
-   // picked) is dropped here: the envelope, the host the executor picks, a
-   // resume and a stop all see a run with no provider.
-   const onPlatformModel =
-      platformModelFor({
-         kind: row.kind as TaskRow['kind'],
-         purpose: completionSpec?.purpose,
-         chatSessionId: (row.chat_session_id as string | null) ?? null,
-         issueId: (row.issue_id as string | null) ?? null,
-         orchestrator: row.orchestrator === true,
-      }) !== null;
-   const provider = (value: unknown): string | null => (onPlatformModel ? null : ((value as string | null) ?? null));
+   const provider = (value: unknown): string | null => (value as string | null) ?? null;
    const namedRepository =
       typeof origin === 'object' && origin !== null ? (origin as { repository?: unknown }).repository : null;
    return {
@@ -328,19 +311,7 @@ export class EnvelopeBuilder {
       const { task } = input;
       const agent = await this.#underLoopPolicy(task.runId, await this.#agent(task.agentId));
       const profile = await this.#profile(agent.runtimeProfileId, task.workspaceId);
-      // The AI helpers (chat and the product's single calls) and everything
-      // the Orchestrator does always run on Berry's Bedrock model when the
-      // deployment has one, even when the run carries a provider (a retry
-      // that kept its selection, a run queued before the switch, a chat with
-      // a model picked): that provider is not looked at.
-      const required = platformModelFor({
-         kind: task.kind,
-         purpose: task.completionSpec?.purpose,
-         chatSessionId: task.chatSessionId,
-         issueId: task.issueId,
-         orchestrator: agent.orchestrator === true,
-      });
-      const runtime = required ? null : await this.#runtime(task);
+      const runtime = await this.#runtime(task);
       const baseSessionKey = sessionKeyFor({
          kind: task.kind, runId: task.runId, agentId: task.agentId, issueId: task.issueId, chatSessionId: task.chatSessionId,
          ...(task.fresh ? { fresh: true } : {}),
@@ -351,14 +322,9 @@ export class EnvelopeBuilder {
       const sessionKey = runtime && task.aiRuntimeConnectionId
          ? `${baseSessionKey}:connection:${task.aiRuntimeConnectionId}`
          : baseSessionKey;
-      // Any other task no provider was chosen for runs there too: the runtime
-      // image has no model of its own.
-      const platform = required ?? (runtime ? null : platformModelFallback());
       const { model, tier, fallback } = runtime
          ? { model: runtime.model, tier: null, fallback: null }
-         : platform
-           ? { model: platform.model, tier: null, fallback: null }
-           : await this.#model(task, agent, profile.model);
+         : await this.#model(task, agent, profile.model);
       // An agent task carries its extensions; a completion is one model call
       // and carries none.
       const extensions =
@@ -375,7 +341,6 @@ export class EnvelopeBuilder {
       const base = {
          runId: task.runId,
          ...(runtime ? { runtime } : {}),
-         ...(platform ? { platformModel: platform } : {}),
          sessionKey,
          runtimeSessionId: runtimeSessionIdFor(sessionKey),
          agent: {
@@ -792,7 +757,7 @@ export class EnvelopeBuilder {
 
    async #agent(agentId: string): Promise<AgentConfig> {
       const [row] = await this.#deps.sql`
-         SELECT id, name, instructions, model_name, model_provider, model_tier, fallback_model, permissions, runtime_profile_id, role_key, role_contract, manifest_limits, protected
+         SELECT id, name, instructions, model_name, model_provider, model_tier, fallback_model, permissions, runtime_profile_id, role_key, role_contract, manifest_limits
            FROM agents WHERE id = ${agentId} AND archived_at IS NULL`;
       if (!row) throw new Error(`agent ${agentId} does not exist`);
       const name = row.name as string;
@@ -807,7 +772,6 @@ export class EnvelopeBuilder {
          ...(turns.length ? { maxTurns: Math.min(...turns) } : {}),
          ...(output.length ? { maxOutputTokens: Math.min(...output) } : {}),
          id: row.id as string,
-         orchestrator: row.protected === true,
          name,
          instructions:
             ((row.instructions as string | null) ?? '').trim() ||

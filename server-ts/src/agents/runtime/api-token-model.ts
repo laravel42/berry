@@ -36,6 +36,8 @@ export interface ApiTokenModelOptions {
    token: string;
    /** A self-hosted server's `/v1` base URL. Required for LM Studio. */
    baseUrl?: string | undefined;
+   /** The AWS Region a Bedrock key calls. Required for Amazon Bedrock. */
+   region?: string | undefined;
    maxTokens?: number | undefined;
    temperature?: number | undefined;
    fetchImpl?: FetchLike;
@@ -72,6 +74,7 @@ export function apiTokenModelFactory(
          model,
          token: runtime.credential.token,
          baseUrl: runtime.credential.baseUrl,
+         region: runtime.credential.region,
          maxTokens: spec.maxTokens,
          temperature: spec.temperature,
          fetchImpl,
@@ -84,6 +87,7 @@ export class ApiTokenModel extends Model<BaseModelConfig> {
    readonly #model: string;
    readonly #token: string;
    readonly #baseUrl: string | undefined;
+   readonly #region: string | undefined;
    readonly #maxTokens: number | undefined;
    readonly #temperature: number | undefined;
    readonly #fetch: FetchLike;
@@ -94,6 +98,7 @@ export class ApiTokenModel extends Model<BaseModelConfig> {
       this.#model = options.model;
       this.#token = options.token;
       this.#baseUrl = options.baseUrl;
+      this.#region = options.region;
       this.#maxTokens = options.maxTokens;
       this.#temperature = options.temperature;
       this.#fetch = options.fetchImpl ?? fetch;
@@ -116,6 +121,7 @@ export class ApiTokenModel extends Model<BaseModelConfig> {
             model: this.#model,
             token: this.#token,
             baseUrl: this.#baseUrl,
+            region: this.#region,
             maxTokens: this.#maxTokens,
             temperature: this.#temperature,
             fetchImpl: this.#fetch,
@@ -136,7 +142,7 @@ interface ProviderReply {
 
 async function invokeProvider(
    options: Required<Pick<ApiTokenModelOptions, 'runtimeId' | 'model' | 'token' | 'fetchImpl'>> &
-      Pick<ApiTokenModelOptions, 'baseUrl' | 'maxTokens' | 'temperature'>,
+      Pick<ApiTokenModelOptions, 'baseUrl' | 'region' | 'maxTokens' | 'temperature'>,
    messages: Message[],
    stream?: StreamOptions
 ): Promise<ProviderReply> {
@@ -204,7 +210,7 @@ async function invokeProvider(
 
 export function buildRequest(
    options: Required<Pick<ApiTokenModelOptions, 'runtimeId' | 'model' | 'token'>> &
-      Pick<ApiTokenModelOptions, 'baseUrl' | 'maxTokens' | 'temperature'>,
+      Pick<ApiTokenModelOptions, 'baseUrl' | 'region' | 'maxTokens' | 'temperature'>,
    messages: Message[],
    stream?: StreamOptions
 ): { url: string; headers: Record<string, string>; body: Record<string, unknown> } {
@@ -228,6 +234,8 @@ export function buildRequest(
       }
       case 'anthropic':
          return anthropicRequest(options, messages, stream);
+      case 'bedrock':
+         return bedrockRequest(options, messages, stream);
       default:
          throw new ApiTokenCallError('That runtime does not take an API token.');
    }
@@ -244,6 +252,8 @@ export function readReply(runtimeId: string, body: unknown): ProviderReply {
          return readOpenAi(body);
       case 'anthropic':
          return readAnthropic(body);
+      case 'bedrock':
+         return readBedrock(body);
       default:
          throw new ApiTokenCallError('That runtime does not take an API token.');
    }
@@ -355,6 +365,90 @@ function anthropicRequest(
       headers: { 'x-api-key': options.token, 'anthropic-version': '2023-06-01' },
       body,
    };
+}
+
+/**
+ * Bedrock's Converse API, with the key as a bearer token. Strands' messages
+ * are Converse's own shape, so blocks pass through with only the fields
+ * Converse takes.
+ */
+function bedrockRequest(
+   options: Required<Pick<ApiTokenModelOptions, 'model' | 'token'>> &
+      Pick<ApiTokenModelOptions, 'region' | 'maxTokens' | 'temperature'>,
+   messages: Message[],
+   stream?: StreamOptions
+): { url: string; headers: Record<string, string>; body: Record<string, unknown> } {
+   const region = options.region ?? '';
+   if (!/^[a-z]{2}(?:-[a-z]+)+-\d{1,2}$/.test(region)) {
+      throw new ApiTokenCallError('Reconnect Amazon Bedrock with the AWS Region its key is for.');
+   }
+   const tools = (stream?.toolSpecs ?? []).map((spec) => ({
+      toolSpec: {
+         name: spec.name,
+         description: spec.description,
+         inputSchema: { json: spec.inputSchema ?? { type: 'object', properties: {} } },
+      },
+   }));
+   const inference: Record<string, unknown> = {};
+   if (options.maxTokens) inference.maxTokens = options.maxTokens;
+   if (options.temperature !== undefined) inference.temperature = options.temperature;
+   const system = systemText(stream?.systemPrompt);
+   const body: Record<string, unknown> = {
+      messages: bedrockMessages(messages),
+      ...(system ? { system: [{ text: system }] } : {}),
+      ...(Object.keys(inference).length > 0 ? { inferenceConfig: inference } : {}),
+      ...(tools.length > 0 ? { toolConfig: { tools, ...bedrockToolChoice(stream) } } : {}),
+   };
+   return {
+      url: `https://bedrock-runtime.${region}.amazonaws.com/model/${encodeURIComponent(options.model)}/converse`,
+      headers: bearer(options.token),
+      body,
+   };
+}
+
+function bedrockMessages(messages: Message[]): Array<{ role: string; content: Array<Record<string, unknown>> }> {
+   const out: Array<{ role: string; content: Array<Record<string, unknown>> }> = [];
+   for (const message of messages) {
+      const data = message.toJSON();
+      const content: Array<Record<string, unknown>> = [];
+      for (const block of data.content) {
+         if ('text' in block && typeof block.text === 'string' && block.text !== '') {
+            content.push({ text: block.text });
+         }
+         if ('toolUse' in block && block.toolUse) {
+            content.push({
+               toolUse: {
+                  toolUseId: block.toolUse.toolUseId,
+                  name: block.toolUse.name,
+                  input: asObject(block.toolUse.input),
+               },
+            });
+         }
+         if ('toolResult' in block && block.toolResult) {
+            content.push({
+               toolResult: {
+                  toolUseId: block.toolResult.toolUseId,
+                  content: [{ text: toolResultText(block.toolResult.content) }],
+                  status: block.toolResult.status === 'error' ? 'error' : 'success',
+               },
+            });
+         }
+      }
+      if (content.length === 0) continue;
+      const role = data.role === 'assistant' ? 'assistant' : 'user';
+      const last = out.at(-1);
+      if (last && last.role === role) last.content.push(...content);
+      else out.push({ role, content });
+   }
+   return out;
+}
+
+function bedrockToolChoice(stream?: StreamOptions): Record<string, unknown> {
+   const choice = stream?.toolChoice;
+   if (!choice) return {};
+   if ('any' in choice) return { toolChoice: { any: {} } };
+   if ('tool' in choice) return { toolChoice: { tool: { name: choice.tool.name } } };
+   return { toolChoice: { auto: {} } };
 }
 
 function geminiContents(messages: Message[]): Array<{ role: string; parts: Record<string, unknown>[] }> {
@@ -707,6 +801,39 @@ function readAnthropic(body: unknown): ProviderReply {
             : {}),
       },
       blocked: text(root?.stop_reason) === 'refusal',
+   };
+}
+
+function readBedrock(body: unknown): ProviderReply {
+   const root = asRecord(body);
+   const usage = asRecord(root?.usage);
+   const message = asRecord(asRecord(root?.output)?.message);
+   const tools: ProviderReply['tools'] = [];
+   const texts: string[] = [];
+   for (const block of arrayOf(message?.content)) {
+      const value = text(block.text);
+      if (value) texts.push(value);
+      const use = asRecord(block.toolUse);
+      const name = text(use?.name);
+      if (!use || !name) continue;
+      tools.push({
+         id: text(use.toolUseId) ?? `call_${tools.length + 1}`,
+         name,
+         input: asObject(use.input),
+      });
+   }
+   const stop = text(root?.stopReason);
+   return {
+      text: texts.join(''),
+      tools,
+      usage: {
+         inputTokens: number(usage?.inputTokens),
+         outputTokens: number(usage?.outputTokens),
+         ...(number(usage?.cacheReadInputTokens) > 0
+            ? { cacheReadInputTokens: number(usage?.cacheReadInputTokens) }
+            : {}),
+      },
+      blocked: stop === 'guardrail_intervened' || stop === 'content_filtered',
    };
 }
 

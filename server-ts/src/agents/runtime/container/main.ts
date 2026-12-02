@@ -22,17 +22,6 @@ const secretAccessKey = (env.BERRY_AGENTCORE_SECRET_ACCESS_KEY ?? env.BERRY_BEDR
 const sessionToken = (env.BERRY_AGENTCORE_SESSION_TOKEN ?? env.BERRY_BEDROCK_SESSION_TOKEN ?? '').trim();
 const credentials: AwsCredentials | null =
    accessKeyId && secretAccessKey ? { accessKeyId, secretAccessKey, ...(sessionToken ? { sessionToken } : {}) } : null;
-// Berry's own Bedrock model signs with the Bedrock pair first: an AgentCore
-// invoker key may start AgentCore sessions and nothing else. Neither set (a
-// host with a role) leaves it to the default chain.
-const bedrockKeyId = (env.BERRY_BEDROCK_ACCESS_KEY_ID ?? '').trim();
-const bedrockSecret = (env.BERRY_BEDROCK_SECRET_ACCESS_KEY ?? '').trim();
-const bedrockToken = (env.BERRY_BEDROCK_SESSION_TOKEN ?? '').trim();
-const bedrockCredentials: AwsCredentials | null =
-   bedrockKeyId && bedrockSecret
-      ? { accessKeyId: bedrockKeyId, secretAccessKey: bedrockSecret, ...(bedrockToken ? { sessionToken: bedrockToken } : {}) }
-      : credentials;
-
 const modelFactory: ModelFactory = nativeModelUnavailable;
 
 const workRoot = env.BERRY_RUNTIME_WORK_ROOT ?? '/mnt/workspace';
@@ -68,7 +57,6 @@ const server = createRuntimeServer({
    modelFactory,
    region,
    credentials,
-   bedrockCredentials,
    workRoot,
    ...(isolate ? { identities: new SessionIdentities(workRoot) } : {}),
    repository: snapshotRepository(),

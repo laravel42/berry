@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
 import { closeDatabase, openDatabase, type Sql } from '../db/pool.ts';
-import { configurePlatformModel } from '../runtime/platform-model.ts';
 import { cleanupFixture, createIssue, seedFixture, type Fixture } from '../runtime/test-fixture.ts';
 import { holdsTask } from './held.ts';
 import { RunLedger } from './ledger.ts';
@@ -33,13 +32,14 @@ describe('a task held by a failure that repeats', { skip: url ? false : 'BERRY_T
       sql = openDatabase({ url: url! });
       ledger = new RunLedger({ sql });
       fixture = await seedFixture(sql, 'held');
-      // The test database connects no AI provider; with Berry's own model
-      // named, pickup can queue a run, as it does on a deployment.
-      configurePlatformModel({ provider: 'bedrock', model: 'test-model', region: 'us-east-1' });
+      // Admitting a run needs an AI provider connected for the workspace.
+      await sql`
+         INSERT INTO ai_runtime_connections (id, workspace_id, user_id, runtime_key, auth_method, status)
+         VALUES (${randomUUID()}, ${fixture.workspaceId}, ${fixture.userId}, 'claude', 'workstation', 'connected')`;
    });
 
    after(async () => {
-      configurePlatformModel(null);
+      if (fixture) await sql`DELETE FROM ai_runtime_connections WHERE workspace_id = ${fixture.workspaceId}`;
       await cleanupFixture(sql, fixture);
       await closeDatabase(sql);
    });

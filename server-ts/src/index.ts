@@ -21,6 +21,7 @@ import {
    agentExecutionAvailable,
    configureTaskExecution,
    requestedExecutionWorkspaceId,
+   workspaceHasExecutableSubscription,
    WORKSTATION_RUNTIME_KEYS,
 } from './runs/execution-policy.ts';
 import { loadConfig } from './config/config.ts';
@@ -172,7 +173,7 @@ import { registerMilestoneTool } from './runtime/agent-tools/milestone-tool.ts';
 import { agentToolMounts } from './runtime/agent-tools/mount.ts';
 import { agentCoreTransport } from './runtime/agentcore-transport.ts';
 import { EnvelopeBuilder } from './runtime/envelope-builder.ts';
-import { isApiTokenRuntime, takesBaseUrl } from './runtime/ai-runtime-catalog.ts';
+import { AI_RUNTIME_IDS, awsRegion, isApiTokenRuntime, takesBaseUrl, takesRegion } from './runtime/ai-runtime-catalog.ts';
 import { lmStudioBaseUrl } from './runtime/lmstudio-endpoint.ts';
 import { CLAUDE_CLI_LOGIN, CODEX_CLI_LOGIN, CURSOR_CLI_LOGIN, GROK_CLI_LOGIN, KIMI_CLI_LOGIN, KIRO_CLI_LOGIN, LMSTUDIO_NO_TOKEN, QODER_CLI_LOGIN, type RuntimeControlRequest } from './runtime/envelope.ts';
 import { httpTransport } from './runtime/http-transport.ts';
@@ -182,7 +183,6 @@ import { routingTransport, type RuntimeTarget } from './runtime/transport.ts';
 import { workstationKiro } from './runtime/workstation-kiro.ts';
 import { runtimeMounts } from './mounts/runtimes.ts';
 import { organizationMounts } from './mounts/organization.ts';
-import { configurePlatformModel } from './runtime/platform-model.ts';
 import { syncPlatformRuntime, type RuntimeHosts } from './runtime/runtimes.ts';
 import { ensureDiscovery } from './organization/discovery.ts';
 import { ensureOrganizationEverywhere } from './organization/provision.ts';
@@ -641,9 +641,6 @@ const runtimeHosts: RuntimeHosts = {
    ],
 };
 
-// Chat and the product's own single calls run on Berry's Bedrock model, when
-// the deployment names one; agent work stays on the workspace's providers.
-configurePlatformModel(config.bedrock ? { provider: 'bedrock', ...config.bedrock } : null);
 configureTaskExecution({ nativeExecution: defaultTarget !== null, workstationKeys: WORKSTATION_RUNTIME_KEYS });
 const hasAgentExecution = (workspaceId: string): Promise<boolean> =>
    agentExecutionAvailable(sql, {
@@ -657,8 +654,8 @@ const hasAgentExecution = (workspaceId: string): Promise<boolean> =>
  * subscription does not make execution true here, and an anonymous read
  * with no native host stays false.
  */
-const executionForRequest = async (request: Request): Promise<boolean> => {
-   if (defaultTarget) return true;
+/** The workspace a config read is about, when the reader may read it. */
+const configWorkspace = async (request: Request): Promise<string | null> => {
    let fallback: string | null = null;
    let userId: string | null = null;
    try {
@@ -669,13 +666,29 @@ const executionForRequest = async (request: Request): Promise<boolean> => {
       userId = null;
    }
    const workspaceId = requestedExecutionWorkspaceId(request, userId ? fallback : null);
-   if (!workspaceId || !userId) return false;
+   if (!workspaceId || !userId) return null;
    try {
       await resolveWorkspaceContext(sql, userId, workspaceId, 'workspace.read');
    } catch {
-      return false;
+      return null;
    }
-   return hasAgentExecution(workspaceId);
+   return workspaceId;
+};
+const executionForRequest = async (request: Request): Promise<boolean> => {
+   if (defaultTarget) return true;
+   const workspaceId = await configWorkspace(request);
+   return workspaceId ? hasAgentExecution(workspaceId) : false;
+};
+/**
+ * Whether the workspace has an AI provider connected that can run here: a
+ * workstation CLI anywhere, an API-key provider only with a runtime target
+ * (`taskExecutionAllowed`). Berry has no model of its own, so this is what
+ * decides whether chat and the AI helpers are offered at all.
+ */
+const aiProvidersForRequest = async (request: Request): Promise<boolean> => {
+   const workspaceId = await configWorkspace(request);
+   if (!workspaceId) return false;
+   return workspaceHasExecutableSubscription(sql, workspaceId, defaultTarget ? AI_RUNTIME_IDS : WORKSTATION_RUNTIME_KEYS);
 };
 
 /**
@@ -816,11 +829,18 @@ const executor = new RuntimeTaskExecutor({
                  if (!sealer || !sealed) {
                     throw new Error('the personal AI runtime connection is no longer usable');
                  }
+                 // Amazon Bedrock is called in the Region its key was made for.
+                 const stored = connection.metadata?.region;
+                 const region = takesRegion(runtimeId) && typeof stored === 'string' ? awsRegion(stored) : null;
+                 if (takesRegion(runtimeId) && region === null) {
+                    throw new Error('the personal AI runtime connection is no longer usable');
+                 }
                  return {
                     type: 'api_key',
                     token: sealer.open(sealed),
                     accountId: connection.external_account_id,
                     accountName: connection.external_account_name,
+                    ...(region ? { region } : {}),
                  };
               }
               if (
@@ -1613,6 +1633,7 @@ registry.registerAll(
          // is about. Refreshed per read so connecting a runtime takes effect.
          // Another workspace's connection does not count.
          agentExecution: executionForRequest,
+         aiProviders: aiProvidersForRequest,
          metrics: true,
          // The event streams are served here now. The relay is not wired, so
          // a fact published by another process arrives on the next poll
@@ -1761,9 +1782,6 @@ logger.info('Berry server listening', {
    // Named at boot because recall is invisible from outside: an agent with no
    // memory and an agent whose store is misconfigured both just start fresh.
    runMemory: runMemory ? 'agentcore' : 'off',
-   // Named at boot: without it chat and the editors' AI help need a provider
-   // connected in every workspace.
-   platformModel: config.bedrock ? `bedrock ${config.bedrock.model} (${config.bedrock.region})` : 'off',
    // Named at boot so an operator can see whether a run can reach a
    // repository, without reading the environment back.
    integrations: connections

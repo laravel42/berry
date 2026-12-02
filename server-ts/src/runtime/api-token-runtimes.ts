@@ -1,3 +1,4 @@
+import { awsRegion } from './ai-runtime-catalog.ts';
 import { LMSTUDIO_DEFAULT_BASE_URL } from './lmstudio-endpoint.ts';
 
 /**
@@ -135,8 +136,10 @@ export async function listApiTokenModels(
    runtimeId: string,
    token: string | null,
    fetchImpl: FetchLike = fetch,
-   baseUrl?: string
+   baseUrl?: string,
+   region?: string
 ): Promise<ApiTokenModel[]> {
+   if (runtimeId === 'bedrock') return listBedrockModels(token, region, fetchImpl);
    const probe = PROBES[runtimeId];
    if (!probe) {
       throw new ApiTokenError('AI_RUNTIME_AUTH_UNAVAILABLE', 'That runtime does not take an API token.');
@@ -181,6 +184,79 @@ export async function listApiTokenModels(
          'AI_RUNTIME_AUTH_FAILED',
          probe.empty ?? 'That token did not return any models Berry can place.'
       );
+   }
+   return models;
+}
+
+/** Bedrock's lists can be long; inference profiles and on-demand models together. */
+const BEDROCK_LIMIT = 200;
+
+/**
+ * Lists what a Bedrock API key may call in one Region: the cross-Region
+ * inference profiles (how most current models are called) and the text
+ * models offered on demand. The key is a bearer token on the control plane,
+ * as on the runtime (`bedrock:CallWithBearerToken`).
+ */
+async function listBedrockModels(
+   token: string | null,
+   region: string | undefined,
+   fetchImpl: FetchLike
+): Promise<ApiTokenModel[]> {
+   if (!token) throw new ApiTokenError('AI_RUNTIME_AUTH_FAILED', 'Paste a Bedrock API key.');
+   const place = region === undefined ? null : awsRegion(region);
+   if (place === null) {
+      throw new ApiTokenError('AI_RUNTIME_AUTH_FAILED', 'Name the AWS Region the key is for, such as us-east-1.');
+   }
+   const origin = `https://bedrock.${place}.amazonaws.com`;
+   const unreachable = `Amazon Bedrock could not be reached in ${place}.`;
+   const ask = async (path: string): Promise<unknown> => {
+      let response: Response;
+      try {
+         response = await fetchImpl(`${origin}${path}`, {
+            method: 'GET',
+            redirect: 'error',
+            signal: AbortSignal.timeout(TIMEOUT_MS),
+            headers: { accept: 'application/json', authorization: `Bearer ${token}` },
+         });
+      } catch {
+         throw new ApiTokenError('AI_RUNTIME_AUTH_UNAVAILABLE', unreachable);
+      }
+      if (response.status === 401 || response.status === 403) {
+         throw new ApiTokenError(
+            'AI_RUNTIME_AUTH_FAILED',
+            `Amazon Bedrock refused that API key in ${place}. Check the Region, and that the key may list and invoke models.`
+         );
+      }
+      if (!response.ok) throw new ApiTokenError('AI_RUNTIME_AUTH_UNAVAILABLE', unreachable);
+      try {
+         return await response.json();
+      } catch {
+         throw new ApiTokenError('AI_RUNTIME_AUTH_UNAVAILABLE', unreachable);
+      }
+   };
+   const profiles = await ask('/inference-profiles?typeEquals=SYSTEM_DEFINED&maxResults=1000');
+   const foundation = await ask('/foundation-models?byOutputModality=TEXT&byInferenceType=ON_DEMAND');
+   const models = [
+      ...fromList(profiles, 'inferenceProfileSummaries', (row) => {
+         if (row.status !== undefined && row.status !== 'ACTIVE') return null;
+         const id = text(row.inferenceProfileId);
+         return id === null ? null : { id, name: text(row.inferenceProfileName) ?? id };
+      }),
+      ...fromList(foundation, 'modelSummaries', (row) => {
+         const lifecycle = row.modelLifecycle as { status?: unknown } | undefined;
+         if (lifecycle?.status !== undefined && lifecycle.status !== 'ACTIVE') return null;
+         const id = text(row.modelId);
+         if (id === null || /embed/i.test(id)) return null;
+         const name = text(row.modelName);
+         const provider = text(row.providerName);
+         return { id, name: name ? (provider ? `${provider} ${name}` : name) : id };
+      }),
+   ]
+      .filter((model, index, all) => all.findIndex((other) => other.id === model.id) === index)
+      .toSorted((left, right) => left.id.localeCompare(right.id))
+      .slice(0, BEDROCK_LIMIT);
+   if (models.length === 0) {
+      throw new ApiTokenError('AI_RUNTIME_AUTH_FAILED', `Amazon Bedrock listed no text models in ${place}.`);
    }
    return models;
 }

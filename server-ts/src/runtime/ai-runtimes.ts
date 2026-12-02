@@ -88,8 +88,7 @@ export class AiRuntimeSelectionError extends Error {
 
 /**
  * Nothing is connected that could run this: no runtime was named and the
- * agent's tier has no connected model. The queue runs such a task on the
- * platform model when the deployment has one; otherwise it is refused.
+ * agent's tier has no connected model. The task is refused.
  */
 export class NoAiRuntimeConnected extends AiRuntimeSelectionError {
    constructor() {

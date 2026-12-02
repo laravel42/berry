@@ -120,6 +120,8 @@ const runtimeCredentialSchema = z.object({
     * Not a secret.
     */
    baseUrl: z.url({ protocol: /^https?$/ }).max(2048).optional(),
+   /** The AWS Region an Amazon Bedrock key calls. Not a secret. */
+   region: z.string().regex(/^[a-z]{2}(?:-[a-z]+)+-\d{1,2}$/).optional(),
 });
 
 export const taskEnvelopeSchema = z.object({
@@ -138,19 +140,6 @@ export const taskEnvelopeSchema = z.object({
          /** Provider agent profile, such as `kiro_default`. Absent uses the CLI default. */
          agent: z.string().min(1).max(80).nullable().optional(),
          credential: runtimeCredentialSchema,
-      })
-      .nullable()
-      .optional(),
-   /**
-    * The model Berry provides (src/runtime/platform-model.ts), for chat and
-    * the product's own single calls. The runtime calls it with the host's
-    * own AWS credentials; nothing secret travels here. Absent otherwise.
-    */
-   platformModel: z
-      .object({
-         provider: z.literal('bedrock'),
-         model: z.string().min(1).max(300),
-         region: z.string().min(1).max(40),
       })
       .nullable()
       .optional(),

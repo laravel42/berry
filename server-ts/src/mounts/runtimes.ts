@@ -12,8 +12,10 @@ import { lifecycleFor } from '../runtime/runtime-control.ts';
 import { ApiTokenError, listApiTokenModels } from '../runtime/api-token-runtimes.ts';
 import {
    isAiRuntimeId,
+   awsRegion,
    isApiTokenRuntime,
    takesBaseUrl,
+   takesRegion,
    findAiRuntime,
    withWorkstationCliPresence,
    type AiRuntimeId,
@@ -357,7 +359,46 @@ export function runtimeMounts(options: {
          name: z.string().trim().min(1).max(80).optional(),
          host: z.string().trim().min(1).max(253).optional(),
          baseUrl: z.string().trim().min(1).max(2048).optional(),
+         region: z.string().trim().min(1).max(40).optional(),
       }));
+      if (takesRegion(runtimeId)) {
+         // Amazon Bedrock: a Bedrock API key, called in the Region it was
+         // made for. The Region becomes a hostname, so it is checked first.
+         if (!body.apiKey) throw ApiError.badRequest('Paste a Bedrock API key.');
+         const region = body.region === undefined ? null : awsRegion(body.region);
+         if (region === null) throw ApiError.badRequest('Name the AWS Region, such as us-east-1.');
+         if (!options.sealer) {
+            throw new ApiError(503, 'SEALING_UNAVAILABLE', 'This deployment cannot store an API token.');
+         }
+         const models = await listApiTokenModels(runtimeId, body.apiKey, fetch, undefined, region).catch(
+            (error: unknown) => {
+               if (error instanceof ApiTokenError) {
+                  const status = error.code === 'AI_RUNTIME_AUTH_FAILED' ? 409 : 503;
+                  throw new ApiError(status, error.code, error.message);
+               }
+               throw error;
+            }
+         );
+         const connected = await aiRuntimes
+            .connect({
+               workspaceId,
+               userId: user.id,
+               runtimeId,
+               authMethod: 'api_token',
+               accountId: null,
+               accountName: `API key · ${region}`,
+               metadata: {
+                  models,
+                  modelCatalogComplete: true,
+                  region,
+                  ...(body.name ? { connectionName: body.name } : {}),
+               },
+               credentialSealed: options.sealer.seal(body.apiKey),
+            })
+            .catch(aiError);
+         await cancelRuns(connected.replacedActiveRunIds);
+         return json(connected.connection, 201);
+      }
       if (takesBaseUrl(runtimeId)) {
          // A server the person runs. The token is optional: LM Studio
          // answers without one until its authentication is turned on.
@@ -696,6 +737,29 @@ export function runtimeMounts(options: {
             }
             throw error;
          });
+         const models = listed.map((model) => ({ ...model, reasoning: null, tools: null, policy: null }));
+         await aiRuntimes.recordModels(connection.id, models).catch(aiError);
+         return json({ nodes: models, complete: true, detail: null });
+      }
+      if (takesRegion(runtimeId)) {
+         // Model access on Bedrock changes in the AWS console; ask again.
+         const region = typeof connection.metadata.region === 'string' ? awsRegion(connection.metadata.region) : null;
+         if (region === null) {
+            throw new ApiError(409, 'AI_RUNTIME_AUTH_REQUIRED', 'Reconnect Amazon Bedrock with its AWS Region.');
+         }
+         const sealed = await aiRuntimes.sealedCredential(workspaceId, user.id, runtimeId, connection.id);
+         if (!sealed) throw new ApiError(409, 'AI_RUNTIME_AUTH_REQUIRED', 'Reconnect Amazon Bedrock with its API key.');
+         if (!options.sealer) {
+            throw new ApiError(503, 'SEALING_UNAVAILABLE', 'This deployment cannot open the stored API token.');
+         }
+         const listed = await listApiTokenModels(runtimeId, options.sealer.open(sealed), fetch, undefined, region).catch(
+            (error: unknown) => {
+               if (error instanceof ApiTokenError) {
+                  throw new ApiError(error.code === 'AI_RUNTIME_AUTH_FAILED' ? 409 : 503, error.code, error.message);
+               }
+               throw error;
+            }
+         );
          const models = listed.map((model) => ({ ...model, reasoning: null, tools: null, policy: null }));
          await aiRuntimes.recordModels(connection.id, models).catch(aiError);
          return json({ nodes: models, complete: true, detail: null });

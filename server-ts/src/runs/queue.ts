@@ -1,4 +1,3 @@
-import { platformModelFallback, platformModelFor } from '../runtime/platform-model.ts';
 import { randomUUID } from 'node:crypto';
 import type { Sql } from '../db/pool.ts';
 import { NotFound } from '../identity/errors.ts';
@@ -7,7 +6,6 @@ import { heldFailure } from './held.ts';
 import { taskExecutionAllowed } from './execution-policy.ts';
 import {
    AiRuntimeSelectionError,
-   NoAiRuntimeConnected,
    resolveAiRuntimeSelection,
    resolveCompletionRuntime,
    retainAiRuntimeSelection,
@@ -63,10 +61,7 @@ export interface EnqueueTaskInput {
    aiRuntime?: AiRuntimeRunSelection;
    /** Preserve an originating native run without re-resolving current overrides. */
    forceNativeRuntime?: boolean;
-   /**
-    * What a completion is for. A purpose the platform model answers runs on
-    * it, not on the workspace's providers (`platformModelFor`).
-    */
+   /** What a completion is for, such as `chat_title` or `editor_assist`. */
    purpose?: string;
    /**
     * The run whose agent started this one (a handoff, an assignment, a
@@ -157,17 +152,6 @@ export async function enqueueTask(sql: Sql, input: EnqueueTaskInput): Promise<{ 
          overrideModelId = (session.ai_model_id as string | null) ?? null;
       }
 
-      // Chat and the product's own single calls run on the platform model when
-      // the deployment has one; no workspace provider is selected for them.
-      const [agentRow] = await tx`SELECT protected FROM agents WHERE id = ${input.agentId}`;
-      const onPlatformModel =
-         platformModelFor({
-            kind: input.kind,
-            purpose: input.purpose,
-            chatSessionId: input.chatSessionId,
-            issueId,
-            orchestrator: agentRow?.protected === true,
-         }) !== null;
       const noRuntime = {
          runtimeId: null,
          modelId: null,
@@ -177,29 +161,23 @@ export async function enqueueTask(sql: Sql, input: EnqueueTaskInput): Promise<{ 
          accountId: null,
          accountName: null,
       };
-      // With nothing connected, a deployment that has Berry's Bedrock model
-      // runs the task on it directly (`platformModelFallback`) rather than
-      // refusing it. A runtime someone named and is not connected still refuses.
-      const orPlatformModel = <T>(selection: Promise<T>): Promise<T | typeof noRuntime> =>
-         selection.catch((cause: unknown) => {
-            if (cause instanceof NoAiRuntimeConnected && platformModelFallback()) return noRuntime;
-            throw cause;
-         });
+      // Every run, chat and the Orchestrator's included, runs on a provider
+      // the workspace connected: Berry has no model of its own.
       const aiRuntime =
-         input.forceNativeRuntime || onPlatformModel
+         input.forceNativeRuntime
             ? noRuntime
             : input.kind === 'completion'
-              ? await orPlatformModel(resolveCompletionRuntime(tx, {
+              ? await resolveCompletionRuntime(tx, {
                    workspaceId: input.workspaceId,
                    berryAgentId: input.agentId,
                    userId: input.runtimeAuthorizedBy ?? null,
-                }))
+                })
             : input.aiRuntime
               ? await retainAiRuntimeSelection(tx, {
                    workspaceId: input.workspaceId,
                    selection: input.aiRuntime,
                 })
-              : await orPlatformModel(resolveAiRuntimeSelection(tx, {
+              : await resolveAiRuntimeSelection(tx, {
                    workspaceId: input.workspaceId,
                    userId: input.runtimeAuthorizedBy ?? null,
                    issueId,
@@ -207,7 +185,7 @@ export async function enqueueTask(sql: Sql, input: EnqueueTaskInput): Promise<{ 
                    overrideModelId,
                    overrideAgentId,
                    berryAgentId: input.agentId,
-                }));
+                });
 
       if (!taskExecutionAllowed(aiRuntime.runtimeId)) {
          throw new AiRuntimeSelectionError('AI_RUNTIME_NOT_CONNECTED', 'No executable runtime is selected. Connect a supported subscription runtime and place its model on the agent tier, or configure a native compute host.');

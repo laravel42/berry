@@ -173,3 +173,67 @@ describe('LM Studio model lists', () => {
       );
    });
 });
+
+describe('Amazon Bedrock model lists', () => {
+   test('lists inference profiles and on-demand text models in the key’s Region, with a bearer token', async () => {
+      const secret = 'bedrock-api-key-secret';
+      const asked: string[] = [];
+      const models = await listApiTokenModels(
+         'bedrock',
+         secret,
+         async (url, init) => {
+            asked.push(url);
+            assert.equal(new Headers(init.headers).get('authorization'), `Bearer ${secret}`);
+            if (url.includes('/inference-profiles')) {
+               return json(200, {
+                  inferenceProfileSummaries: [
+                     { inferenceProfileId: 'us.anthropic.claude-sonnet-4-6', inferenceProfileName: 'US Claude Sonnet 4.6', status: 'ACTIVE' },
+                  ],
+               });
+            }
+            return json(200, {
+               modelSummaries: [
+                  { modelId: 'amazon.nova-lite-v1:0', modelName: 'Nova Lite', providerName: 'Amazon', modelLifecycle: { status: 'ACTIVE' } },
+                  { modelId: 'amazon.titan-embed-text-v2:0', modelName: 'Titan Embeddings', providerName: 'Amazon' },
+                  { modelId: 'old.model-v1', modelName: 'Old', modelLifecycle: { status: 'LEGACY' } },
+               ],
+            });
+         },
+         undefined,
+         'us-east-1'
+      );
+      assert.ok(asked.every((url) => url.startsWith('https://bedrock.us-east-1.amazonaws.com/')));
+      assert.ok(asked.every((url) => !url.includes(secret)));
+      assert.deepEqual(models, [
+         { id: 'amazon.nova-lite-v1:0', name: 'Amazon Nova Lite' },
+         { id: 'us.anthropic.claude-sonnet-4-6', name: 'US Claude Sonnet 4.6' },
+      ]);
+   });
+
+   test('refuses a Region that is not one, before any request', async () => {
+      let called = false;
+      await assert.rejects(
+         () =>
+            listApiTokenModels('bedrock', 'key', async () => {
+               called = true;
+               return json(200, {});
+            }, undefined, 'evil.example.com/x'),
+         (error: unknown) => error instanceof ApiTokenError && error.code === 'AI_RUNTIME_AUTH_FAILED'
+      );
+      assert.equal(called, false);
+   });
+
+   test('a refused key names the Region and not the key', async () => {
+      const secret = 'bedrock-api-key-secret';
+      await assert.rejects(
+         () => listApiTokenModels('bedrock', secret, async () => json(403, { message: secret }), undefined, 'eu-west-1'),
+         (error: unknown) => {
+            assert.ok(error instanceof ApiTokenError);
+            assert.equal(error.code, 'AI_RUNTIME_AUTH_FAILED');
+            assert.match(error.message, /eu-west-1/);
+            assert.equal(error.message.includes(secret), false);
+            return true;
+         }
+      );
+   });
+});

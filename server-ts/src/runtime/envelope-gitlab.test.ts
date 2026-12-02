@@ -7,7 +7,6 @@ import { GitHubClient } from '../integrations/github.ts';
 import type { GitLabClient } from '../integrations/gitlab.ts';
 import { enqueueTask } from '../runs/queue.ts';
 import { EnvelopeBuilder, loadTask } from './envelope-builder.ts';
-import { configurePlatformModel } from './platform-model.ts';
 import { cleanupFixture, createIssue, seedFixture, type Fixture } from './test-fixture.ts';
 import { publishTrustedDelivery } from './trusted-delivery.ts';
 import { registerCoreAgentTools } from './agent-tools/core-tools.ts';
@@ -25,8 +24,6 @@ describe('a task on a nested GitLab project', { skip: url ? false : 'BERRY_TEST_
    before(async () => {
       sql = openDatabase({ url: url! });
       fixture = await seedFixture(sql, 'gitlab');
-      // The test database connects no AI provider; Berry's own model lets a run queue.
-      configurePlatformModel({ provider: 'bedrock', model: 'test-model', region: 'us-east-1' });
       const [project] = await sql`
          INSERT INTO projects (workspace_id, name, gitlab_project_path, gitlab_project_id, created_by)
          VALUES (${fixture.workspaceId}, 'Bozzo', ${PATH}, 99, ${fixture.userId}) RETURNING id`;
@@ -35,7 +32,6 @@ describe('a task on a nested GitLab project', { skip: url ? false : 'BERRY_TEST_
    });
 
    after(async () => {
-      configurePlatformModel(null);
       await sql`DELETE FROM issue_project_links WHERE project_id = ${projectId}`;
       await sql`DELETE FROM projects WHERE id = ${projectId}`;
       await cleanupFixture(sql, fixture);
@@ -68,7 +64,7 @@ describe('a task on a nested GitLab project', { skip: url ? false : 'BERRY_TEST_
       const issueId = await createIssue(sql, f, 'Fix the header');
       await sql`INSERT INTO issue_project_links (workspace_id, issue_id, project_id, linked_by) VALUES (${f.workspaceId}, ${issueId}, ${projectId}, ${f.userId})`;
       await adoptProjectRepositoryForIssue(sql, issueId, null);
-      const { runId } = await enqueueTask(sql, { workspaceId: f.workspaceId, agentId: f.agentId, issueId, kind: 'agent', source: 'mention', prompt: 'go' });
+      const { runId } = await enqueueTask(sql, { workspaceId: f.workspaceId, agentId: f.agentId, issueId, kind: 'agent', source: 'mention', prompt: 'go', forceNativeRuntime: true });
       const task = await loadTask(sql, runId);
 
       const { envelope, delivery } = await builder.build({ task, dispatch: null, token: 'berry_task_x' });
@@ -118,7 +114,7 @@ describe('a task on a nested GitLab project', { skip: url ? false : 'BERRY_TEST_
       await sql`INSERT INTO issue_project_links (workspace_id, issue_id, project_id, linked_by) VALUES (${f.workspaceId}, ${issueId}, ${projectId}, ${f.userId})`;
       // The task names its own repository; the project keeps quattrolinee/ql/bozzo.
       await sql`UPDATE issues SET gitlab_project_id = 100, gitlab_project_path = ${OWN} WHERE id = ${issueId}`;
-      const { runId } = await enqueueTask(sql, { workspaceId: f.workspaceId, agentId: f.agentId, issueId, kind: 'agent', source: 'mention', prompt: 'go' });
+      const { runId } = await enqueueTask(sql, { workspaceId: f.workspaceId, agentId: f.agentId, issueId, kind: 'agent', source: 'mention', prompt: 'go', forceNativeRuntime: true });
       const task = await loadTask(sql, runId);
 
       const { envelope } = await builder.build({ task, dispatch: null, token: 'berry_task_x' });

@@ -232,3 +232,67 @@ test('LM Studio tool calls read like OpenAI tool calls', () => {
    assert.deepEqual(reply.tools, [{ id: '365174485', name: 'read_task', input: { ref: 'BER-42' } }]);
    assert.equal(reply.usage.inputTokens, 120);
 });
+
+test('Amazon Bedrock calls Converse in the key’s Region with the key as a bearer token', () => {
+   const request = buildRequest(
+      { runtimeId: 'bedrock', model: 'us.anthropic.claude-sonnet-4-6', token: TOKEN, region: 'eu-west-1', maxTokens: 512 },
+      [user('list'), assistantTools('list_tasks', 'call_1', { status: 'todo' }), toolResult('call_1', 'none')],
+      {
+         systemPrompt: 'Be brief.',
+         toolSpecs: [{ name: 'list_tasks', description: 'List tasks', inputSchema: { type: 'object', properties: {} } }],
+         toolChoice: { any: {} },
+      }
+   );
+   assert.equal(
+      request.url,
+      'https://bedrock-runtime.eu-west-1.amazonaws.com/model/us.anthropic.claude-sonnet-4-6/converse'
+   );
+   assert.doesNotMatch(request.url, /secret/);
+   assert.equal(request.headers.authorization, `Bearer ${TOKEN}`);
+   assert.deepEqual(request.body.system, [{ text: 'Be brief.' }]);
+   assert.deepEqual(request.body.inferenceConfig, { maxTokens: 512 });
+   assert.deepEqual(request.body.messages, [
+      { role: 'user', content: [{ text: 'list' }] },
+      { role: 'assistant', content: [{ toolUse: { toolUseId: 'call_1', name: 'list_tasks', input: { status: 'todo' } } }] },
+      { role: 'user', content: [{ toolResult: { toolUseId: 'call_1', content: [{ text: 'none' }], status: 'success' } }] },
+   ]);
+   assert.deepEqual(request.body.toolConfig, {
+      tools: [{ toolSpec: { name: 'list_tasks', description: 'List tasks', inputSchema: { json: { type: 'object', properties: {} } } } }],
+      toolChoice: { any: {} },
+   });
+});
+
+test('Amazon Bedrock escapes a model ARN and refuses a missing Region', () => {
+   const arn = 'arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.amazon.nova-lite-v1:0';
+   const request = buildRequest({ runtimeId: 'bedrock', model: arn, token: TOKEN, region: 'us-east-1' }, [user('hi')]);
+   assert.equal(
+      request.url,
+      `https://bedrock-runtime.us-east-1.amazonaws.com/model/${encodeURIComponent(arn)}/converse`
+   );
+   assert.throws(
+      () => buildRequest({ runtimeId: 'bedrock', model: 'm', token: TOKEN }, [user('hi')]),
+      (error: unknown) => error instanceof ApiTokenCallError && /Region/.test(error.message)
+   );
+   assert.throws(
+      () => buildRequest({ runtimeId: 'bedrock', model: 'm', token: TOKEN, region: 'evil.example.com/x' }, [user('hi')]),
+      ApiTokenCallError
+   );
+});
+
+test('Amazon Bedrock reads text, a tool call, usage and a guardrail block', () => {
+   const reply = readReply('bedrock', {
+      output: {
+         message: {
+            role: 'assistant',
+            content: [{ text: 'Looking.' }, { toolUse: { toolUseId: 'tooluse_1', name: 'probe', input: { q: 'x' } } }],
+         },
+      },
+      stopReason: 'tool_use',
+      usage: { inputTokens: 12, outputTokens: 5, totalTokens: 17, cacheReadInputTokens: 4 },
+   });
+   assert.equal(reply.text, 'Looking.');
+   assert.deepEqual(reply.tools, [{ id: 'tooluse_1', name: 'probe', input: { q: 'x' } }]);
+   assert.deepEqual(reply.usage, { inputTokens: 12, outputTokens: 5, cacheReadInputTokens: 4 });
+   assert.equal(reply.blocked, false);
+   assert.equal(readReply('bedrock', { output: { message: { content: [] } }, stopReason: 'guardrail_intervened' }).blocked, true);
+});
