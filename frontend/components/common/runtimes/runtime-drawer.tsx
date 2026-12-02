@@ -279,6 +279,7 @@ function ConnectionDetails({ runtime }: { runtime: AiRuntimeDefinition }) {
    }
 
    const baseUrl = connection.metadata.baseUrl;
+   const region = connection.metadata.region;
    return (
       <SettingsCard>
          <DetailRows
@@ -293,6 +294,11 @@ function ConnectionDetails({ runtime }: { runtime: AiRuntimeDefinition }) {
                {
                   label: td('serverAddress'),
                   value: typeof baseUrl === 'string' && baseUrl !== '' ? baseUrl : null,
+                  mono: true,
+               },
+               {
+                  label: td('region'),
+                  value: typeof region === 'string' && region !== '' ? region : null,
                   mono: true,
                },
                { label: td('signIn'), value: connection.authMethod },

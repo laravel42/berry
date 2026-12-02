@@ -478,7 +478,7 @@ export function aiRuntimeConnectionHost(runtime: AiRuntimeDefinition | undefined
 
 export async function connectAiRuntime(
    runtimeId: string,
-   body: { apiKey?: string; name?: string; host?: string; baseUrl?: string } = {}
+   body: { apiKey?: string; name?: string; host?: string; baseUrl?: string; region?: string } = {}
 ): Promise<AiRuntimeConnection> {
    return parse(
       aiRuntimeConnectionSchema,

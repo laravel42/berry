@@ -65,6 +65,7 @@ const PRICING_PAGES: Readonly<Record<string, string>> = {
    openai: 'https://openai.com/api/pricing/',
    xai: 'https://docs.x.ai/docs/models',
    gemini: 'https://ai.google.dev/gemini-api/docs/pricing',
+   bedrock: 'https://aws.amazon.com/bedrock/pricing/',
 };
 
 /** Price lists keyed by AI runtime id. */
