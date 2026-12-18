@@ -1,13 +1,13 @@
 import { z } from 'zod';
 import type { Sql } from '../db/pool.ts';
 import type { RunMemory } from '../agentcore/memory.ts';
-import { recallPrompt } from '../agentcore/memory.ts';
+import { priorWorkPrompt } from '../agentcore/memory.ts';
 import type { GitHubClient } from '../integrations/github.ts';
 import type { GitLabClient } from '../integrations/gitlab.ts';
 import type { Sealer } from '../integrations/sealing.ts';
 import { branchName, parseRepository, repositoryParts } from '../agents/checkout.ts';
 import { permissionsOf } from '../agents/permissions.ts';
-import { buildMessage, lastRejection } from '../agents/prompt.ts';
+import { buildMessage, lastRejection, runPolicy } from '../agents/prompt.ts';
 import { repositoryForIssue, type RepositoryContext } from '../agents/repository-context.ts';
 import { loadIssue } from '../agents/repository-run.ts';
 import { toolsForAgentRow } from '../organization/enforcement.ts';
@@ -294,6 +294,38 @@ const TIER_BELOW: Record<Tier, Tier> = {
    berry_low: 'berry_low',
 };
 
+/**
+ * The model a merge fix runs on, from the workspace's tier placements
+ * (`workspace_tier_models`, entries `runtime/model`): the first model of the
+ * same runtime on the tier below the agent's.
+ *
+ * Only when the run's model is one the agent's own tier placed on that
+ * runtime: a model a person picked for the task or its project is theirs to
+ * keep. Null — keep the agent's model and tier — when the agent is already
+ * on the lowest tier or the tier below has no model on this runtime, since
+ * the run must stay on the connection it was admitted with.
+ */
+export function mergeFixPlacement(
+   placements: Partial<Record<Tier, unknown>>,
+   runtimeId: string,
+   model: string,
+   tier: Tier
+): { model: string; tier: Tier } | null {
+   const below = TIER_BELOW[tier];
+   if (below === tier) return null;
+   const prefix = `${runtimeId}/`;
+   const onRuntime = (value: unknown): string[] =>
+      (Array.isArray(value) ? value : []).flatMap((entry) =>
+         typeof entry === 'string' && entry.startsWith(prefix) && entry.length > prefix.length ? [entry.slice(prefix.length)] : []
+      );
+   if (!onRuntime(placements[tier]).includes(model)) return null;
+   const cheaper = onRuntime(placements[below])[0];
+   return cheaper ? { model: cheaper, tier: below } : null;
+}
+
+/** People's comments a run's prompt carries; `read_task` returns every comment. */
+const PEOPLE_COMMENTS = 10;
+
 export class EnvelopeBuilder {
    readonly #deps: EnvelopeDeps;
 
@@ -310,8 +342,30 @@ export class EnvelopeBuilder {
    }> {
       const { task } = input;
       const agent = await this.#underLoopPolicy(task.runId, await this.#agent(task.agentId));
-      const profile = await this.#profile(agent.runtimeProfileId, task.workspaceId);
-      const runtime = await this.#runtime(task);
+      // Once the agent is known these depend on nothing of each other, so
+      // they are read together rather than one after another. A completion
+      // carries no transcript, and a fresh continuation restores none.
+      const [profile, selected, extensions, transcript] = await Promise.all([
+         this.#profile(agent.runtimeProfileId, task.workspaceId),
+         this.#runtime(task),
+         task.kind === 'agent' && this.#deps.extensions
+            ? loadAgentExtensions(
+                 { sql: this.#deps.sql, ...this.#deps.extensions },
+                 { workspaceId: task.workspaceId, agentId: task.agentId, issueId: task.issueId }
+              )
+            : null,
+         task.kind === 'completion' || task.fresh
+            ? ([] as TranscriptMessage[])
+            : buildTranscript(this.#deps.sql, {
+                 agentId: task.agentId, issueId: task.issueId, chatSessionId: task.chatSessionId, excludeRunId: task.runId,
+              }),
+      ]);
+      if (extensions && extensions.skipped.length > 0) this.#deps.onSkipped?.(extensions.skipped);
+      const [mergeFix, attached] = await Promise.all([
+         selected ? this.#mergeFixModel(task, agent, selected.id, selected.model) : null,
+         this.#mcpServers(task, extensions?.mcpServers ?? []),
+      ]);
+      const runtime = selected && mergeFix ? { ...selected, model: mergeFix.model } : selected;
       const baseSessionKey = sessionKeyFor({
          kind: task.kind, runId: task.runId, agentId: task.agentId, issueId: task.issueId, chatSessionId: task.chatSessionId,
          ...(task.fresh ? { fresh: true } : {}),
@@ -323,19 +377,10 @@ export class EnvelopeBuilder {
          ? `${baseSessionKey}:connection:${task.aiRuntimeConnectionId}`
          : baseSessionKey;
       const { model, tier, fallback } = runtime
-         ? { model: runtime.model, tier: null, fallback: null }
+         ? { model: runtime.model, tier: mergeFix?.tier ?? null, fallback: null }
          : await this.#model(task, agent, profile.model);
-      // An agent task carries its extensions; a completion is one model call
-      // and carries none.
-      const extensions =
-         task.kind === 'agent' && this.#deps.extensions
-            ? await loadAgentExtensions(
-                 { sql: this.#deps.sql, ...this.#deps.extensions },
-                 { workspaceId: task.workspaceId, agentId: task.agentId, issueId: task.issueId }
-              )
-            : null;
-      if (extensions && extensions.skipped.length > 0) this.#deps.onSkipped?.(extensions.skipped);
-      const attached = await this.#mcpServers(task, extensions?.mcpServers ?? []);
+      // An agent task carries its extensions (loaded above); a completion is
+      // one model call and carries none.
       const instructions = agent.instructions;
 
       const base = {
@@ -381,12 +426,7 @@ export class EnvelopeBuilder {
       }
 
       // A fresh continuation keeps the summary in its instructions and none of
-      // the conversation that filled the limit.
-      const transcript = task.fresh
-         ? []
-         : await buildTranscript(this.#deps.sql, {
-              agentId: task.agentId, issueId: task.issueId, chatSessionId: task.chatSessionId, excludeRunId: task.runId,
-           });
+      // the conversation that filled the limit: `transcript` is empty for it.
 
       if (!task.issueId) {
          // A chat task: the prompt is the message, plus an open-work snapshot
@@ -427,22 +467,27 @@ export class EnvelopeBuilder {
       // builds an envelope without the ledger's claim (a preview, a retry
       // path) still gets the issue prompt rather than a bare message.
       const dispatch = input.dispatch ?? (await this.#readDispatch(task.runId));
-      const [related, reviewFeedback, recalled, loadedComments, dependencies, handoffs, projectResources] = await Promise.all([
+      const [related, reviewFeedback, recalled, loadedComments, dependencies, handoffs, projectResources, checkedOut] = await Promise.all([
          this.#related(dispatch.issueId),
          lastRejection(this.#deps.sql, dispatch.issueId),
-         this.#deps.memory.recall({ agentId: task.agentId, issueId: dispatch.issueId }),
+         // The transcript already carries this agent's earlier turns on the
+         // task; recalled memory would say the same things a second time.
+         transcript.length > 0 ? [] : this.#deps.memory.recall({ agentId: task.agentId, issueId: dispatch.issueId }),
          this.#comments(dispatch.issueId),
          this.#dependencies(dispatch.issueId),
          this.#handoffs(dispatch.issueId),
          this.#projectResources(dispatch.issueId, task.workspaceId),
+         input.companion
+            ? { repo: null, delivery: null, empty: false as const, checkout: null }
+            : this.#repository(task, dispatch, agent),
       ]);
-      const priorWork = recallPrompt(recalled);
-      const { repo, delivery, empty, checkout } = input.companion ? { repo: null, delivery: null, empty: false, checkout: null } : await this.#repository(task, dispatch, agent);
+      const priorWork = priorWorkPrompt(recalled, transcript);
+      const { repo, delivery, empty, checkout } = checkedOut;
       const note = dependencyNote(dependencies, checkout ?? null);
       const handed = dependencyHandoffs(handoffs);
       // A person's comment written after the last run is already the review
       // feedback; it is not carried twice.
-      const { comments, people } = loadedComments;
+      const { comments, people, olderPeople } = loadedComments;
       const direction = people.filter((comment) => !(reviewFeedback && reviewFeedback.includes(comment.body.trim())));
       return {
          model,
@@ -450,6 +495,8 @@ export class EnvelopeBuilder {
          delivery,
          envelope: {
             ...base,
+            // The run's fixed policy ends the system prompt, where it is cached across runs.
+            agent: { ...base.agent, instructions: base.agent.instructions + runPolicy({ repository: dispatch.repository, repositoryEmpty: empty, repositoryReadOnly: repo?.readOnly }) },
             kind: 'agent',
             task: {
                prompt: buildMessage({
@@ -479,6 +526,7 @@ export class EnvelopeBuilder {
                   ...(direction.length > 0
                      ? { comments: direction.map(({ author, body, createdAt }) => ({ author, body, createdAt })) }
                      : {}),
+                  ...(olderPeople ? { olderComments: true } : {}),
                }),
                issue: {
                   id: dispatch.issueId,
@@ -691,6 +739,16 @@ export class EnvelopeBuilder {
       };
    }
 
+   /** A merge fix's cheaper model (`mergeFixPlacement`), or null to keep the run's own. */
+   async #mergeFixModel(task: TaskRow, agent: AgentConfig, runtimeId: string, model: string): Promise<{ model: string; tier: Tier } | null> {
+      if (task.kind !== 'agent' || task.source !== 'merge_fix') return null;
+      const [row] = await this.#deps.sql`
+         SELECT berry_max, berry_xhigh, berry_high, berry_mid, berry_low FROM workspace_tier_models
+          WHERE workspace_id = ${task.workspaceId}`;
+      if (!row) return null;
+      return mergeFixPlacement(row as Partial<Record<Tier, unknown>>, runtimeId, model, agent.tier);
+   }
+
    /**
     * The model a native task would run on: the completion's own model, else
     * the agent's, else its runtime profile's, else the server default.
@@ -805,12 +863,15 @@ export class EnvelopeBuilder {
 
    /**
     * The latest comments, oldest first, for the envelope, and the latest that
-    * people wrote, for the prompt. Each window is the last 30: a run of agent
-    * reports must not push a person's correction out of the prompt's window.
+    * people wrote, for the prompt. The envelope's window is the last 30; the
+    * prompt's is the last `PEOPLE_COMMENTS` people wrote, counted apart so a
+    * run of agent reports cannot push a person's correction out of it. Older
+    * ones are a `read_task` away, and `olderPeople` says there are some.
     */
    async #comments(issueId: string): Promise<{
       comments: TaskEnvelope['task']['comments'];
       people: TaskEnvelope['task']['comments'];
+      olderPeople: boolean;
    }> {
       const [rows, people] = await Promise.all([
          this.#deps.sql`
@@ -826,14 +887,18 @@ export class EnvelopeBuilder {
               FROM comments AS c
               LEFT JOIN users AS u ON u.id = c.author_id
              WHERE c.issue_id = ${issueId} AND c.author_type = 'user'
-             ORDER BY c.created_at DESC LIMIT 30`,
+             ORDER BY c.created_at DESC LIMIT ${PEOPLE_COMMENTS + 1}`,
       ]);
       const shape = (row: (typeof rows)[number]) => ({
          author: row.author as string,
          body: row.body as string,
          createdAt: new Date(row.created_at as string).toISOString(),
       });
-      return { comments: rows.reverse().map(shape), people: people.reverse().map(shape) };
+      return {
+         comments: rows.reverse().map(shape),
+         people: people.slice(0, PEOPLE_COMMENTS).reverse().map(shape),
+         olderPeople: people.length > PEOPLE_COMMENTS,
+      };
    }
 
    /**
@@ -1045,15 +1110,27 @@ export class EnvelopeBuilder {
       // more than one GitHub account gets the first account's token otherwise,
       // and that token answers 404 for every other account's repositories.
       const { owner, name } = parseRepository(repository.fullName);
-      const credential = await this.#deps.gitCredential(task.workspaceId, owner);
-      const remote = await this.#deps.github(credential.password).repository(owner, name);
+      const gitCredential = this.#deps.gitCredential;
+      // The issue (for the branch name) is read while the credential is
+      // minted and the repository looked up: neither waits on the other.
+      const [{ credential, client, remote }, issue] = await Promise.all([
+         (async () => {
+            const credential = await gitCredential(task.workspaceId, owner);
+            const client = this.#deps.github(credential.password);
+            return { credential, client, remote: await client.repository(owner, name) };
+         })(),
+         loadIssue(this.#deps.sql, dispatch.issueId),
+      ]);
       if (!readOnly && !(credential.canPush ?? remote.canPush)) {
          throw new Error(`the GitHub connection cannot push to ${repository.fullName}`);
       }
-      const issue = await loadIssue(this.#deps.sql, dispatch.issueId);
       const branch = branchName(agent.name, issue.reference, issue.title);
-      const client = this.#deps.github(credential.password);
-      const existingHead = await client.branchHead(owner, name, remote.defaultBranch);
+      // Both heads at once. The task branch's head does not depend on the
+      // default branch's: in an empty repository it is simply absent.
+      const [existingHead, branchHead] = await Promise.all([
+         client.branchHead(owner, name, remote.defaultBranch),
+         readOnly ? null : client.branchHead(owner, name, branch),
+      ]);
       // A repository with no commits has nothing to check out, and a run that
       // only reads has nothing to read: it works without a checkout and is
       // told why, rather than failing. Research and specs are what such a run
@@ -1061,7 +1138,14 @@ export class EnvelopeBuilder {
       if (!existingHead && readOnly) return { repo: null, delivery: null, empty: true };
       const defaultCommit =
          existingHead ?? (await initialiseRepository(client, { owner, name, fullName: repository.fullName, branch: remote.defaultBranch }));
-      const expectedHead = readOnly ? null : await client.branchHead(owner, name, branch);
+      // Seeding an empty repository creates only its default branch, so a task
+      // branch read before it is still the answer — unless the task branch is
+      // the default branch, which the seed just created.
+      const expectedHead = readOnly
+         ? null
+         : existingHead || branch !== remote.defaultBranch
+           ? branchHead
+           : await client.branchHead(owner, name, branch);
       // A branch that conflicts with the default branch gets a run that can
       // resolve it. Decided here, from the repository itself, rather than from
       // who sent the task back or why: whatever brought the run about, the
@@ -1146,18 +1230,30 @@ export class EnvelopeBuilder {
       if (!this.#deps.gitlab) throw new Error('no GitLab connection is configured for this deployment');
       const readOnly = !permissions.has('create_branches');
       const { owner, name } = repositoryParts('gitlab', repository.fullName);
-      const client = await this.#deps.gitlab(task.workspaceId);
-      const remote = await client.repository(owner, name);
+      const gitlab = this.#deps.gitlab;
+      const [{ client, remote }, issue] = await Promise.all([
+         (async () => {
+            const client = await gitlab(task.workspaceId);
+            return { client, remote: await client.repository(owner, name) };
+         })(),
+         loadIssue(this.#deps.sql, dispatch.issueId),
+      ]);
       if (!readOnly && !remote.canPush) {
          throw new Error(`the GitLab connection cannot push to ${repository.fullName}`);
       }
-      const issue = await loadIssue(this.#deps.sql, dispatch.issueId);
       const branch = branchName(agent.name, issue.reference, issue.title);
-      const existingHead = await client.branchHead(owner, name, remote.defaultBranch);
+      const [existingHead, branchHead] = await Promise.all([
+         client.branchHead(owner, name, remote.defaultBranch),
+         readOnly ? null : client.branchHead(owner, name, branch),
+      ]);
       if (!existingHead && readOnly) return { repo: null, delivery: null, empty: true };
       const defaultCommit =
          existingHead ?? (await client.seedEmptyBranch({ owner, name, branch: remote.defaultBranch }));
-      const expectedHead = readOnly ? null : await client.branchHead(owner, name, branch);
+      const expectedHead = readOnly
+         ? null
+         : existingHead || branch !== remote.defaultBranch
+           ? branchHead
+           : await client.branchHead(owner, name, branch);
       await this.#deps.sql`INSERT INTO run_repository_snapshots (run_id, repository, provider, branch, base_commit, default_commit, expected_head, read_only, merge_parent, merge_base)
          VALUES (${task.runId}, ${repository.fullName}, 'gitlab', ${branch}, ${expectedHead ?? defaultCommit}, ${defaultCommit}, ${expectedHead}, ${readOnly},
                  ${null}, ${null})

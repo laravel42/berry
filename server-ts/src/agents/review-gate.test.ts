@@ -8,18 +8,23 @@ import { RunLedger } from '../runs/ledger.ts';
 import { isMergeConflict, type GitHubClient } from '../integrations/github.ts';
 import {
    consultReviewer,
+   gateOnChecks,
+   gateVerdictOnChecks,
    INCONCLUSIVE_REVIEW,
    inconclusiveReason,
+   rankReviewers,
    reviewPrompt,
    ReviewGate,
    reviewResponse,
    selectDiff,
+   storedFindings,
    VERDICT,
+   type ReviewerCandidate,
    type ReviewMaterial,
 } from './review-gate.ts';
 import { MAX_READ_ROUNDS, type ReviewFiles } from './review-files.ts';
 import type { RuntimeCompletion } from '../runtime/completion.ts';
-import { lastRejection } from './prompt.ts';
+import { lastRejection, rejectionText } from './prompt.ts';
 import { catalogRole } from '../organization/catalog.ts';
 import { adoptProjectRepositoryForIssue } from '../core/issue-repository.ts';
 
@@ -259,6 +264,111 @@ test('a reviewer that reads and then decides gives its decision', async () => {
    assert.equal(decision.status, 'changes_requested');
 });
 
+
+test('an approval does not stand over a failing check', () => {
+   const approved = { status: 'approved' as const, reason: 'Looks right.', findings: [] };
+   const failing = { passed: false, complete: true, results: [{ command: 'pnpm test', exitCode: 1, passed: false }] };
+   const decision = gateOnChecks(approved, failing);
+   assert.equal(decision.status, 'changes_requested');
+   assert.match(decision.status === 'changes_requested' ? decision.reason : '', /`pnpm test`[\s\S]*blocks approval[\s\S]*Looks right\./);
+   assert.equal(decision.status === 'changes_requested' && decision.findings[0]?.severity, 'high');
+
+   // A failure verification recorded as present before this change does not count against it.
+   const preExisting = { ...failing, results: [{ ...failing.results[0]!, preExisting: true }] };
+   assert.equal(gateOnChecks(approved, preExisting).status, 'approved');
+   // Passing checks, no checks, and a rejection are left as they are.
+   assert.equal(gateOnChecks(approved, { passed: true, complete: true, results: [] }).status, 'approved');
+   assert.equal(gateOnChecks(approved, null).status, 'approved');
+   const rejected = { status: 'changes_requested' as const, reason: 'No.', findings: [] };
+   assert.equal(gateOnChecks(rejected, failing), rejected);
+   // A verdict submitted through submit_review is held to the same rule.
+   assert.equal(gateVerdictOnChecks({ approved: true, reason: 'ok', findings: [] }, failing).approved, false);
+});
+
+test('the reviewer is shown the recorded checks, with a failure that predates the change marked', () => {
+   const prompt = reviewPrompt(material, null);
+   assert.match(prompt, /failed \(exit 1\): pnpm test/);
+   const flagged = reviewPrompt({ ...material, verified: { passed: false, complete: true, results: [{ command: 'pnpm lint', exitCode: 2, passed: false, preExisting: true }] } }, null);
+   assert.match(flagged, /failed \(exit 2\), and fails on the base commit too: pnpm lint/);
+});
+
+test('a peer reviewer is picked by role and then by tier, not by name', () => {
+   const agent = (over: Partial<ReviewerCandidate>): ReviewerCandidate => ({
+      id: over.name ?? 'x', name: 'x', model_name: null, model_tier: null, role_key: null, role_contract: null, capabilities: [], ...over,
+   });
+   const ranked = rankReviewers([
+      agent({ name: 'a-code-reviewer' }),
+      agent({ name: 'Backend Engineer', role_key: 'backend-engineer' }),
+      agent({ name: 'QA Engineer', role_key: 'qa-engineer' }),
+      agent({ name: 'Reviewer', role_key: 'reviewer' }),
+   ]);
+   assert.deepEqual(ranked.map((row) => row.name), ['Reviewer', 'QA Engineer', 'a-code-reviewer', 'Backend Engineer']);
+
+   // Two reviewers: the higher tier wins, whatever the names say.
+   const tiers = rankReviewers([
+      agent({ name: 'A', role_key: 'reviewer', model_tier: 'berry_low' }),
+      agent({ name: 'B', role_key: 'reviewer', model_tier: 'berry_max' }),
+      agent({ name: 'C', role_key: 'reviewer' }),
+   ]);
+   assert.deepEqual(tiers.map((row) => row.name), ['B', 'C', 'A'], 'C is on its role\'s catalogue tier, above BerryLow');
+});
+
+test('findings kept on a row are bounded', () => {
+   const many = Array.from({ length: 50 }, (_, index) => ({ severity: 'low' as const, path: null, message: `${index} ${'x'.repeat(2000)}` }));
+   const kept = storedFindings({ findings: many });
+   assert.equal(kept.length, 30);
+   assert.equal(kept[0]!.message.length, 1000);
+});
+
+test('a rejection reaches the next run as its reason and a numbered checklist, each finding once', () => {
+   const text = rejectionText([
+      {
+         who: 'qa-engineer',
+         reason: 'The handler is untested.\n- high · `src/a.ts`: no test covers the error path',
+         findings: [{ severity: 'high', path: 'src/a.ts', message: 'no test covers the error path' }],
+      },
+      { who: 'security-engineer', reason: 'Input reaches SQL.', findings: [{ severity: 'medium', path: null, message: 'sanitise the name' }] },
+   ]);
+   assert.equal(
+      text,
+      [
+         'qa-engineer: The handler is untested.',
+         'security-engineer: Input reaches SQL.',
+         'Findings to answer, by number:\n1. [high] `src/a.ts` no test covers the error path\n2. [medium] sanitise the name',
+      ].join('\n\n')
+   );
+   // A legacy peer's single reason, without findings, reads as it always has.
+   assert.equal(rejectionText([{ who: null, reason: 'The clip has no sound.', findings: [] }]), 'The clip has no sound.');
+});
+
+test('a read round sends only files not already sent', async () => {
+   const reads: string[][] = [];
+   const counting: ReviewFiles = { ...files, paths: ['src/a.ts', 'src/b.ts'], async read(paths) {
+      reads.push([...paths]);
+      return paths.map((path) => ({ path, text: `// ${path}`, note: null }));
+   } };
+   let round = 0;
+   const prompts: string[] = [];
+   const completion = {
+      async structured(input: { user: string; schema: { parse: (raw: unknown) => unknown } }) {
+         round += 1;
+         prompts.push(input.user);
+         const value = round === 1
+            ? { status: 'needs_context', read: ['src/a.ts'] }
+            : round === 2
+              ? { status: 'needs_context', read: ['./src/a.ts', 'src/b.ts'] }
+              : { status: 'approved', reason: 'fine' };
+         return { value: input.schema.parse(value), text: '', usage: null } as never;
+      },
+   } as Pick<RuntimeCompletion, 'structured'>;
+   const decision = await consultReviewer(completion, consultMaterial, call, 'review it', counting, () => []);
+   assert.equal(decision.status, 'approved');
+   assert.deepEqual(reads, [['src/a.ts'], ['src/b.ts']]);
+   assert.match(prompts[2]!, /Already sent in an earlier round[^\n]*src\/a\.ts/);
+   assert.doesNotMatch(prompts[2]!, /\/\/ src\/a\.ts/);
+   assert.match(prompts[0]!, /^review it/, 'the first prompt is the stable one');
+});
+
 const url = process.env.BERRY_TEST_DATABASE_URL;
 /** GitHub's pull request id. One per state read, so releases do not collapse onto one row. */
 let nextPullRequestId = 1000;
@@ -285,6 +395,10 @@ describe('the gate, end to end', { skip: url ? false : 'BERRY_TEST_DATABASE_URL 
          RETURNING id`;
       workspaceId = workspace!.id as string;
       await sql`INSERT INTO workspace_memberships (workspace_id, user_id, role) VALUES (${workspaceId}, ${userId}, 'owner')`;
+      // Admitting a run needs an AI provider connected for the workspace.
+      await sql`
+         INSERT INTO ai_runtime_connections (id, workspace_id, user_id, runtime_key, auth_method, status)
+         VALUES (${randomUUID()}, ${workspaceId}, ${userId}, 'claude', 'workstation', 'connected')`;
       const [board] = await sql`
          INSERT INTO boards (id, workspace_id, name, slug, created_by)
          VALUES (${randomUUID()}, ${workspaceId}, 'Gate board', ${`gt-${suffix}`}, ${userId}) RETURNING id`;
@@ -312,6 +426,7 @@ describe('the gate, end to end', { skip: url ? false : 'BERRY_TEST_DATABASE_URL 
       await sql`DELETE FROM comments WHERE issue_id IN (SELECT id FROM issues WHERE board_id = ${boardId})`;
       await sql`DELETE FROM issues WHERE board_id = ${boardId}`;
       await sql`DELETE FROM projects WHERE workspace_id = ${workspaceId}`;
+      await sql`DELETE FROM ai_runtime_connections WHERE workspace_id = ${workspaceId}`;
       await closeDatabase(sql);
    });
 
@@ -796,6 +911,54 @@ describe('the gate, end to end', { skip: url ? false : 'BERRY_TEST_DATABASE_URL 
       // what the rerun answers. A comment on the task from before the last
       // run finished is history, not a review of the run that followed it.
       assert.equal(await lastRejection(sql, issueId), 'The clip has no sound.');
+   });
+
+   test('a rejection keeps its findings, and the next run is asked to answer each one', async () => {
+      const { issueId, runId } = await delivered('Answer the findings');
+      const { gate: g } = gate([{
+         approved: false,
+         reason: 'The error path is not handled.',
+         findings: [{ severity: 'high', path: 'src/a.ts', message: 'throws on an empty body' }],
+      }]);
+      await g.review(runId);
+      const [row] = await sql`SELECT findings FROM issue_auto_reviews WHERE run_id = ${runId}`;
+      assert.deepEqual(row!.findings, [{ severity: 'high', path: 'src/a.ts', message: 'throws on an empty body' }]);
+      assert.equal(
+         await lastRejection(sql, issueId),
+         'The error path is not handled.\n\nFindings to answer, by number:\n1. [high] `src/a.ts` throws on an empty body'
+      );
+   });
+
+   test('a failing check sends approved work back, with the check named', async () => {
+      const issueId = randomUUID();
+      const [counter] = await sql`UPDATE boards SET issue_counter = issue_counter + 1 WHERE id = ${boardId} RETURNING issue_counter`;
+      await sql`
+         INSERT INTO issues (id, board_id, number, title, status, priority, created_by, assignee_type, assignee_id, auto_gate)
+         VALUES (${issueId}, ${boardId}, ${Number(counter!.issue_counter)}, 'Checks fail', 'todo', 'medium', ${userId}, 'agent', ${author}, true)`;
+      await sql`INSERT INTO issue_project_links (workspace_id, issue_id, project_id, linked_by) VALUES (${workspaceId}, ${issueId}, ${projectId}, ${userId})`;
+      await adoptProjectRepositoryForIssue(sql, issueId, null);
+      const run = await new RunRepository(sql).admit({ issueId, boardId, workspaceId, agentId: author, requestedBy: userId, instructions: null });
+      const ledger = new RunLedger({ sql });
+      await ledger.claimDispatch(run.id);
+      await ledger.markRunning(run.id);
+      await ledger.appendVerified(run.id, {
+         passed: false, complete: true, durationMs: 1,
+         results: [{ command: 'pnpm test', exitCode: 1, passed: false, durationMs: 1, error: null }],
+      });
+      await ledger.appendDelivered(run.id, {
+         committed: true, commit: 'abc', branch: 'coder/gt-1', filesChanged: 1, insertions: 1, deletions: 0,
+         files: ['src/a.ts'], pullRequest: { number: 7, url: 'https://github.com/berry/frontend/pull/7', created: true },
+         mergeRequiresApproval: true,
+      });
+      await ledger.completeSuccess({ runId: run.id, summary: 'Done.', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, costMicros: null, currency: null } });
+
+      const { gate: g } = gate([{ approved: true, reason: 'Looks right.' }]);
+      const outcome = await g.review(run.id);
+      assert.equal(outcome.kind === 'reviewed' && outcome.approved, false);
+      const state = await issueState(issueId);
+      assert.equal(state.status, 'todo');
+      assert.match(state.verdicts[0]!.reason as string, /`pnpm test`/);
+      assert.match(await lastRejection(sql, issueId), /1\. \[high\] The check `pnpm test` failed/);
    });
 
    describe('an organization author', () => {
