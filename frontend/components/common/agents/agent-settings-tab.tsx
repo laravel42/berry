@@ -257,7 +257,7 @@ export default function AgentSettingsTab({
             ) : null}
          </div>
 
-         {!readOnly && combinedDirty ? (
+         {(!readOnly || tierEditable) && combinedDirty ? (
             <UnsavedChangesBar
                busy={combinedBusy}
                onDiscard={discard}
