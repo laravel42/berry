@@ -12,24 +12,24 @@ import {
 
 describe('AI runtime catalog', () => {
    test('lists only connectable runtimes, each exactly once', () => {
-      assert.equal(AI_RUNTIME_CATALOG.length, 13);
+      assert.equal(AI_RUNTIME_CATALOG.length, 14);
       assert.deepEqual(
          [...AI_RUNTIME_CATALOG.map((runtime) => runtime.id)].sort(),
          [...AI_RUNTIME_IDS].sort()
       );
-      assert.equal(new Set(AI_RUNTIME_CATALOG.map((runtime) => runtime.id)).size, 13);
+      assert.equal(new Set(AI_RUNTIME_CATALOG.map((runtime) => runtime.id)).size, 14);
    });
 
    test('advertises only a fully implemented integration', () => {
       assert.deepEqual(
          AI_RUNTIME_CATALOG.map((runtime) => runtime.id),
-         ['claude', 'codex', 'cursor', 'grok', 'kiro', 'qoder', 'kimi', 'openai', 'xai', 'anthropic', 'gemini', 'bedrock', 'lmstudio']
+         ['claude', 'codex', 'cursor', 'grok', 'kiro', 'qoder', 'mistral', 'kimi', 'openai', 'xai', 'anthropic', 'gemini', 'bedrock', 'lmstudio']
       );
       for (const runtime of AI_RUNTIME_CATALOG) {
          assert.equal(runtime.availability, 'available', runtime.id);
          assert.equal(runtime.unavailableReason, null, runtime.id);
       }
-      for (const id of ['claude', 'codex', 'cursor', 'grok', 'kiro', 'qoder', 'kimi']) {
+      for (const id of ['claude', 'codex', 'cursor', 'grok', 'kiro', 'mistral', 'qoder', 'kimi']) {
          const runtime = AI_RUNTIME_CATALOG.find((entry) => entry.id === id);
          assert.equal(runtime?.executionMode, 'agent_process', id);
          assert.equal(runtime?.billing, 'subscription', id);
@@ -52,7 +52,7 @@ describe('AI runtime catalog', () => {
       assert.equal(lmstudio?.capabilities.tools, 'supported');
       assert.equal(isApiTokenRuntime('lmstudio'), true);
       assert.equal(takesBaseUrl('lmstudio'), true);
-      for (const id of ['claude', 'codex', 'cursor', 'grok', 'kiro', 'qoder', 'kimi']) {
+      for (const id of ['claude', 'codex', 'cursor', 'grok', 'kiro', 'mistral', 'qoder', 'kimi']) {
          assert.equal(isApiTokenRuntime(id), false, id);
       }
    });

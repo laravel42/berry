@@ -175,7 +175,7 @@ import { agentCoreTransport } from './runtime/agentcore-transport.ts';
 import { EnvelopeBuilder } from './runtime/envelope-builder.ts';
 import { AI_RUNTIME_IDS, awsRegion, isApiTokenRuntime, takesBaseUrl, takesRegion } from './runtime/ai-runtime-catalog.ts';
 import { lmStudioBaseUrl } from './runtime/lmstudio-endpoint.ts';
-import { CLAUDE_CLI_LOGIN, CODEX_CLI_LOGIN, CURSOR_CLI_LOGIN, GROK_CLI_LOGIN, KIMI_CLI_LOGIN, KIRO_CLI_LOGIN, LMSTUDIO_NO_TOKEN, QODER_CLI_LOGIN, type RuntimeControlRequest } from './runtime/envelope.ts';
+import { CLAUDE_CLI_LOGIN, CODEX_CLI_LOGIN, CURSOR_CLI_LOGIN, GROK_CLI_LOGIN, KIMI_CLI_LOGIN, KIRO_CLI_LOGIN, LMSTUDIO_NO_TOKEN, MISTRAL_CLI_LOGIN, QODER_CLI_LOGIN, type RuntimeControlRequest } from './runtime/envelope.ts';
 import { httpTransport } from './runtime/http-transport.ts';
 import { awsMicrovmApi, microvmHealth, microvmTransport, postgresMicrovmSessions } from './runtime/microvm-transport.ts';
 import { RuntimeTaskExecutor, type UsageRecorder, resolveTarget } from './runtime/task-executor.ts';
@@ -850,7 +850,8 @@ const executor = new RuntimeTaskExecutor({
                  runtimeId === 'kimi' ||
                  runtimeId === 'kiro' ||
                  runtimeId === 'grok' ||
-                 runtimeId === 'qoder'
+                 runtimeId === 'qoder' ||
+                 runtimeId === 'mistral'
               ) {
                  return {
                     type: 'oauth',
@@ -867,7 +868,9 @@ const executor = new RuntimeTaskExecutor({
                                   ? GROK_CLI_LOGIN
                                   : runtimeId === 'qoder'
                                     ? QODER_CLI_LOGIN
-                                    : CLAUDE_CLI_LOGIN,
+                                    : runtimeId === 'mistral'
+                                      ? MISTRAL_CLI_LOGIN
+                                      : CLAUDE_CLI_LOGIN,
                     accountId: connection.external_account_id,
                     accountName: connection.external_account_name,
                  };
@@ -1336,7 +1339,8 @@ registry.registerAll(
             request.runtimeId === 'cursor' ||
             request.runtimeId === 'kimi' ||
             request.runtimeId === 'grok' ||
-            request.runtimeId === 'qoder'
+            request.runtimeId === 'qoder' ||
+            request.runtimeId === 'mistral'
          ) {
             return kiroOnWorkstation.control(request, signal ?? AbortSignal.timeout(120_000));
          }

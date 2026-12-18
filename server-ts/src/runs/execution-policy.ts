@@ -6,7 +6,7 @@ import { isApiTokenRuntime } from '../runtime/ai-runtime-catalog.ts';
  * process has no native compute host. One list, so a runtime the dispatcher
  * can run is not refused at the chat door.
  */
-export const WORKSTATION_RUNTIME_KEYS = ['kiro', 'claude', 'codex', 'cursor', 'kimi', 'grok', 'qoder'] as const;
+export const WORKSTATION_RUNTIME_KEYS = ['kiro', 'claude', 'codex', 'cursor', 'kimi', 'grok', 'qoder', 'mistral'] as const;
 
 const WORKSPACE_ID =
    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;

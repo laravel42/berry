@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CURSOR_CLI_LOGIN } from '../../../runtime/envelope.ts';
@@ -175,7 +175,7 @@ export class CursorAgentAdapter implements AgentProcessAdapter {
       const home = await mkdtemp(join(tmpdir(), 'berry-cursor-models-'));
       const child = this.#launch({
          command: this.#command,
-         args: ['models'],
+         args: ['models', '--format', 'json'],
          cwd: home,
          env: childEnvironment(),
          stdin: '',
@@ -280,11 +280,14 @@ export class CursorAgentAdapter implements AgentProcessAdapter {
 
    async #loginStatus(): Promise<'account' | 'missing'> {
       this.#assertIsolated();
-      const home = await mkdtemp(join(tmpdir(), 'berry-cursor-auth-'));
+      // Run in the user's home so the CLI finds any project-local config
+      // (e.g. .cursor/) it may consult alongside $HOME/.cursor/.
+      const cwd = homedir();
+      // Prefer JSON output (stable across versions); fall back to text.
       const child = this.#launch({
          command: this.#command,
-         args: ['status'],
-         cwd: home,
+         args: ['status', '--format', 'json'],
+         cwd,
          env: childEnvironment(),
          stdin: '',
       });
@@ -297,10 +300,12 @@ export class CursorAgentAdapter implements AgentProcessAdapter {
          throw cause;
       }
       const exit = await child.exited;
-      await rm(home, { recursive: true, force: true });
       if (exit.error && (exit.error as NodeJS.ErrnoException).code === 'ENOENT') {
          throw new RuntimeAdapterError('RUNTIME_NOT_INSTALLED', 'cursor-agent is not installed on this workstation.', false);
       }
+      // If --format json is unsupported by an older CLI, fall back to text status.
+      const jsonResult = readLoginJson(stdout);
+      if (jsonResult !== null) return jsonResult;
       return readLogin(`${stdout}\n${exit.stderr}`);
    }
 
@@ -446,6 +451,31 @@ function readLogin(report: string): 'account' | 'missing' {
    }
    if (/logged in|signed in|authenticated/i.test(report)) return 'account';
    return 'missing';
+}
+
+/**
+ * Parses `cursor-agent status --format json` output. Returns null when the
+ * output is not JSON (e.g. an older CLI that ignores --format), so the caller
+ * falls back to the text parser.
+ */
+function readLoginJson(body: string): 'account' | 'missing' | null {
+   const trimmed = body.trim();
+   if (!trimmed.startsWith('{')) return null;
+   let parsed: unknown;
+   try {
+      parsed = JSON.parse(trimmed);
+   } catch {
+      return null;
+   }
+   if (!parsed || typeof parsed !== 'object') return null;
+   const record = parsed as Record<string, unknown>;
+   const loggedIn = record.loggedIn ?? record.logged_in ?? record.authenticated;
+   if (loggedIn === true) return 'account';
+   if (loggedIn === false) return 'missing';
+   const status = typeof record.status === 'string' ? record.status : '';
+   if (/authenticated|logged.?in|active/i.test(status)) return 'account';
+   if (/not.?logged|unauthenticated|missing|none/i.test(status)) return 'missing';
+   return null;
 }
 
 function listedModels(body: string): RuntimeModel[] {

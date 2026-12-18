@@ -77,6 +77,14 @@ function QoderLogo({ className }: LogoProps) {
    );
 }
 
+function MistralLogo({ className }: LogoProps) {
+   return (
+      <svg viewBox="0 0 24 24" className={className} fill="currentColor" aria-hidden>
+         <path d="M3 21V3h4.2l4.8 8.4L16.8 3H21v18h-4.2v-9.6l-4.8 8.4-4.8-8.4V21H3z" />
+      </svg>
+   );
+}
+
 function AwsLogo({ className }: LogoProps) {
    return (
       <svg viewBox="0 0 24 24" className={className} fill="currentColor" aria-hidden>
@@ -91,6 +99,7 @@ const RUNTIME_LOGOS: Record<string, (props: LogoProps) => ReactNode> = {
    kiro: KiroLogo,
    kimi: KimiLogo,
    qoder: QoderLogo,
+   mistral: MistralLogo,
    openai: OpenAiLogo,
    anthropic: INTEGRATION_LOGOS.claude,
    gemini: GeminiLogo,

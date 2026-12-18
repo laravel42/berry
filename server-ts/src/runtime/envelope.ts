@@ -283,6 +283,14 @@ export const CURSOR_CLI_LOGIN = 'cursor-cli';
 export const QODER_CLI_LOGIN = 'qoder-cli';
 
 /**
+ * Marks a Mistral run whose login stays inside the Vibe CLI. The CLI signs in
+ * with `vibe auth login` (OIDC device flow) and keeps the account token in its
+ * own local store. Berry does not store or read that credential. The value is
+ * not a secret.
+ */
+export const MISTRAL_CLI_LOGIN = 'mistral-cli';
+
+/**
  * Marks an LM Studio connection whose server has authentication off. The
  * runtime sends no Authorization header. The value is not a secret.
  */

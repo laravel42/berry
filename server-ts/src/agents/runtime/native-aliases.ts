@@ -5,6 +5,7 @@ import { CURSOR_ALIAS_DICTIONARY } from './alias-dictionaries/cursor.ts';
 import { GROK_ALIAS_DICTIONARY } from './alias-dictionaries/grok.ts';
 import { KIMI_ALIAS_DICTIONARY } from './alias-dictionaries/kimi.ts';
 import { KIRO_ALIAS_DICTIONARY } from './alias-dictionaries/kiro.ts';
+import { MISTRAL_ALIAS_DICTIONARY } from './alias-dictionaries/mistral.ts';
 import { QODER_ALIAS_DICTIONARY } from './alias-dictionaries/qoder.ts';
 import type { AliasRoute } from './alias-dictionaries/route.ts';
 import { TOOL_PERMISSIONS } from './plugins/permissions.ts';
@@ -76,6 +77,7 @@ const DICTIONARIES: Readonly<Record<string, readonly AliasDictionaryEntry[]>> = 
    grok: GROK_ALIAS_DICTIONARY,
    kimi: KIMI_ALIAS_DICTIONARY,
    qoder: QODER_ALIAS_DICTIONARY,
+   mistral: MISTRAL_ALIAS_DICTIONARY,
 };
 
 export function dictionaryFor(runtimeId: string | null | undefined): readonly AliasDictionaryEntry[] | null {

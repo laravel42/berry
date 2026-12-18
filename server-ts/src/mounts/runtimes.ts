@@ -23,7 +23,7 @@ import {
 } from '../runtime/ai-runtime-catalog.ts';
 import { computerHost } from '../runtime/computer-host.ts';
 import { LMSTUDIO_DEFAULT_BASE_URL, lmStudioBaseUrl, lmStudioEndpointLabel } from '../runtime/lmstudio-endpoint.ts';
-import { CLAUDE_CLI_LOGIN, CODEX_CLI_LOGIN, CURSOR_CLI_LOGIN, GROK_CLI_LOGIN, KIMI_CLI_LOGIN, KIRO_CLI_LOGIN, QODER_CLI_LOGIN } from '../runtime/envelope.ts';
+import { CLAUDE_CLI_LOGIN, CODEX_CLI_LOGIN, CURSOR_CLI_LOGIN, GROK_CLI_LOGIN, KIMI_CLI_LOGIN, KIRO_CLI_LOGIN, MISTRAL_CLI_LOGIN, QODER_CLI_LOGIN } from '../runtime/envelope.ts';
 import { listKiroAgents } from '../runtime/kiro-agents.ts';
 import {
    AiRuntimeConnectionNotFound,
@@ -63,6 +63,7 @@ const WORKSTATION_CLI_LOGINS = {
    kiro: { label: 'Kiro', token: KIRO_CLI_LOGIN, authMethod: 'kiro_cli', defaultAccountName: 'Kiro' },
    grok: { label: 'Grok', token: GROK_CLI_LOGIN, authMethod: 'grok_cli', defaultAccountName: 'Grok' },
    qoder: { label: 'Qoder', token: QODER_CLI_LOGIN, authMethod: 'qoder_cli', defaultAccountName: 'Qoder' },
+   mistral: { label: 'Mistral', token: MISTRAL_CLI_LOGIN, authMethod: 'mistral_cli', defaultAccountName: 'Mistral' },
 } as const;
 
 /** `--version` is quick; the workstation host spawn is the cost. Don't stall Settings. */
@@ -489,7 +490,8 @@ export function runtimeMounts(options: {
          runtimeId === 'kimi' ||
          runtimeId === 'kiro' ||
          runtimeId === 'grok' ||
-         runtimeId === 'qoder'
+         runtimeId === 'qoder' ||
+         runtimeId === 'mistral'
       ) {
          // Each keeps its login inside the CLI on this workstation. Berry
          // forwards no API key: the oauth token is a non-secret sentinel.
@@ -700,7 +702,8 @@ export function runtimeMounts(options: {
             runtimeId === 'cursor' ||
             runtimeId === 'kimi' ||
             runtimeId === 'grok' ||
-            runtimeId === 'qoder')
+            runtimeId === 'qoder' ||
+            runtimeId === 'mistral')
       ) {
          const credential = {
             type: 'oauth' as const,
