@@ -264,21 +264,14 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
       const socketPath = join(process.platform === 'win32' ? tmpdir() : '/tmp', `berry-vibe-${randomSuffix()}.sock`);
       const host = new BerryMcpHost(socketPath, input.tools, input.workingDirectory, input.signal);
       await host.listen();
-      // Vibe reads MCP servers and tool config from `~/.vibe/config.toml`.
-      // Writing one into the working directory would put the socket path into
-      // the tree Berry commits, so Berry builds a private VIBE_HOME under the
-      // run's state directory: Berry's MCP server config is written there,
-      // and the user's own auth files are NOT copied (the CLI inherits
-      // VIBE_HOME pointing here, so we must NOT override it — instead we
-      // pass the real home's auth via the inherited environment and only
-      // override the config). Actually Vibe uses one VIBE_HOME for both
-      // auth and config, so Berry passes the user's real VIBE_HOME and
-      // registers the MCP server via the `--enabled-tools`/`--disabled-tools`
-      // CLI flags plus an MCP config file in the real home is not safe.
-      // Instead, Berry writes config.toml in the private home and symlinks
-      // the auth mechanism file.
-      const vibeHome = join(input.stateDirectory, 'vibe-home');
-      await this.#prepareHome(vibeHome, socketPath);
+      // Vibe reads MCP server config from the project's `.vibe/config.toml`
+      // (with --trust) or the user's `~/.vibe/config.toml`. Berry must not
+      // touch the user's real config, so it writes `.vibe/config.toml` into
+      // the run's checkout and removes it when the run ends. The checkout is
+      // a per-run worktree, so a temp file there never reaches a commit.
+      const projectVibeDir = join(input.workingDirectory, '.vibe');
+      const projectConfigPath = join(projectVibeDir, 'config.toml');
+      await this.#writeProjectConfig(projectVibeDir, projectConfigPath, socketPath);
       const promptPath = join(input.stateDirectory, 'prompt.txt');
       const prompt = promptFor(input);
       logRuntimePrompt(input.emit, 'user', prompt);
@@ -289,7 +282,8 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
          '',
          '--prompt-file', promptPath,
          '--output', 'streaming',
-         '--workdir', input.workingDirectory,
+         // Trust the working directory so its .vibe/config.toml is read.
+         '--trust',
          // Disable every built-in tool that can write, run a command, or
          // reach the network. Only Berry's MCP tools remain.
          ...MISTRAL_DISABLED_TOOLS.flatMap((tool) => ['--disabled-tools', tool]),
@@ -303,7 +297,7 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
          command: this.#command,
          args,
          cwd: input.workingDirectory,
-         env: childEnvironment(vibeHome),
+         env: childEnvironment(),
          stdin: '',
       });
       const tracked = resume ?? input.envelope.runId;
@@ -335,30 +329,19 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
       } finally {
          input.signal.removeEventListener('abort', stop);
          this.#active.delete(tracked);
+         await rm(projectConfigPath, { force: true }).catch(() => undefined);
+         await rm(projectVibeDir, { force: true }).catch(() => undefined);
          await host.close();
       }
       return { text, sessionId: sessionId || input.envelope.runId };
    }
 
    /**
-    * Builds a private VIBE_HOME for one run: Berry's MCP server config, plus
-    * a copy of the user's auth mechanism file so the CLI stays signed in.
-    * Berry copies only `auth_mechanism.json` (a non-secret flag file); the
-    * actual OIDC token stays in the system keyring, which the CLI reads
-    * from the real environment.
+    * Writes `.vibe/config.toml` into the run's checkout so Vibe (with --trust)
+    * loads Berry's MCP server. The file is removed when the run ends.
     */
-   async #prepareHome(vibeHome: string, socketPath: string): Promise<void> {
-      await rm(vibeHome, { recursive: true, force: true });
-      await mkdir(vibeHome, { recursive: true, mode: 0o700 });
-      // Copy the auth mechanism marker so the CLI in the private home still
-      // knows it is signed in via OIDC. The token itself is in the keyring.
-      const realHome = realVibeHome();
-      try {
-         const mechanism = await readFile(join(realHome, 'auth_mechanism.json'), 'utf8');
-         await writeFile(join(vibeHome, 'auth_mechanism.json'), mechanism);
-      } catch {
-         // No auth file — the run will fail with an auth error, which is correct.
-      }
+   async #writeProjectConfig(dir: string, path: string, socketPath: string): Promise<void> {
+      await mkdir(dir, { recursive: true, mode: 0o700 });
       const argv = tomlArray([process.execPath, '--experimental-strip-types', BRIDGE, socketPath]);
       // Vibe expects [[mcp_servers]] with a `transport` discriminator field.
       const toml = [
@@ -367,10 +350,9 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
          'transport = "stdio"',
          `command = ${tomlString(process.execPath)}`,
          `args = ${argv}`,
-         'enabled = true',
          '',
       ].join('\n');
-      await writeFile(join(vibeHome, 'config.toml'), toml);
+      await writeFile(path, toml);
    }
 
    #assertLogin(credential: RuntimeCredential | null): asserts credential is RuntimeCredential {
