@@ -313,8 +313,8 @@ const DEPENDS_ON = z
  * rather than whole: two raw fetches at the old 200,000-character ceiling
  * added about 120k tokens to one Sonnet run's every call.
  */
-const MAX_PAGE_TEXT = 30_000;
-const MAX_RAW_TEXT = 40_000;
+const MAX_PAGE_TEXT = 12_000;
+const MAX_RAW_TEXT = 12_000;
 
 /**
  * `text` from `from`, at most `max` characters, and where the next slice starts
@@ -324,7 +324,9 @@ const MAX_RAW_TEXT = 40_000;
 export function textSlice(text: string, from: number, max: number, marker = true): { text: string; nextFrom?: number } {
    const slice = text.slice(from, from + max);
    const end = from + slice.length;
-   return end < text.length ? { text: marker ? `${slice}\n[truncated]` : slice, nextFrom: end } : { text: slice };
+   return end < text.length
+      ? { text: marker ? `${slice}\n[truncated: ${text.length - end} more characters; fetch again with from ${end} for the next slice]` : slice, nextFrom: end }
+      : { text: slice };
 }
 
 export function registerCoreAgentTools(): void {

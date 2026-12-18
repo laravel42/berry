@@ -41,6 +41,8 @@ async function post(path: string, body: unknown) {
 const status = await adapter.connectionStatus(credential);
 if (status.status !== 'connected') throw new Error('Sign in with the official subscription CLI before starting the bridge.');
 await post('/connect', { id: settings.id, workspaceId: settings.workspaceId, runtimeId: settings.runtimeId, models: await adapter.discoverModels(credential), accountId: status.accountId, accountName: status.accountName });
+/** How long an idle bridge waits between claims. */
+const CLAIM_POLL_MS = 1_000;
 const claimSchema = z.object({ run: z.object({ runId: z.uuid(), claim: z.uuid(), folder: z.string(), leaseMs: z.number(), envelope: taskEnvelopeSchema }).nullable() });
 while (!stopping) {
    const { run } = claimSchema.parse(await post('/claim', { id: settings.id, folders: settings.folders }));
@@ -48,7 +50,9 @@ while (!stopping) {
       if (run) await post(`/${run.runId}/events`, { claim: run.claim, sequence: 0, event: { type: 'task.failed', failure: { code: 'COMPANION_STOPPED', message: 'The person stopped the workstation bridge.', retryable: false } } });
       break;
    }
-   if (!run) { await new Promise(resolve => setTimeout(resolve, 2000)); continue; }
+   // Each claim is one short request, so an idle bridge asks every second:
+   // a run waits at most that long to start on this workstation.
+   if (!run) { await new Promise(resolve => setTimeout(resolve, CLAIM_POLL_MS)); continue; }
    const controller = new AbortController();
    active = controller;
    const registry = new SessionRegistry();
@@ -70,6 +74,8 @@ while (!stopping) {
    let sequence = 0;
    let writes = Promise.resolve();
    const send = (event: LifecycleEvent) => {
+      // Liveness is the heartbeat below; a progress beat is not a step of the run.
+      if (event.type === 'task.progress') return;
       const current = sequence++;
       writes = writes.then(async () => {
          // Retry the same sequence after a lost response; the server deduplicates it.

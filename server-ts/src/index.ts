@@ -100,6 +100,8 @@ import { RunRepository } from './runs/repository.ts';
 import { RunLedger, RunTerminal } from './runs/ledger.ts';
 import { Dispatcher } from './runs/dispatcher.ts';
 import { FollowupWorker } from './runs/followups.ts';
+import { listenForRunEvents } from './runs/event-stream.ts';
+import { snapshotCache } from './runtime/agent-tools/snapshot-cache.ts';
 import { publishRunArtifacts } from './runs/publish-artifacts.ts';
 import {
    agentCompletion,
@@ -1301,6 +1303,7 @@ companionSweep.unref();
 registerMilestoneTool({ sql, milestones, boards, scm: scmSync });
 // Berry's tools for a running task, behind its task token (not a session).
 registry.registerAll(agentToolMounts({ sql, storage, issues, projects,
+   snapshotCache: config.runtime.snapshotCache ? snapshotCache(config.runtime.snapshotCache) : null,
    ...(scm.provisioning ? { github: async (workspaceId: string, owner?: string | null) => new GitHubClient({ token: (await scm.gitCredential(workspaceId, owner)).password }) } : {}),
    ...(gitlabClient ? { gitlab: gitlabClient } : {}),
    // `link_project_repository`: the same resolution a person's repository
@@ -1679,10 +1682,20 @@ const dispatcher = new Dispatcher({
    executor,
    logger,
    concurrency: config.runtime.concurrency,
+   interactiveConcurrency: config.runtime.interactiveConcurrency,
    // Without a compute host this process can only run the workstation CLIs.
    ...(defaultTarget ? {} : { onlyAiRuntimeKeys: [...WORKSTATION_RUNTIME_KEYS] }),
 });
 dispatcher.start();
+
+// Run streams read the moment their run's events commit, through one shared
+// LISTEN, instead of each polling the database eight times a second.
+const stopRunEventListener = listenForRunEvents(sql, {
+   onError: (error) =>
+      logger.error('run streams could not listen for events; polling only', {
+         error: error instanceof Error ? error.message : String(error),
+      }),
+});
 
 /**
  * Publish, then review.
@@ -1724,8 +1737,9 @@ const followupWorker = reviewGate
         logger,
         // Review completions use dispatcher slots too. Cap them at half the
         // configured local throughput, never above eight, so publication and
-        // review cannot crowd all implementation work out of the queue.
-        concurrency: Math.max(1, Math.min(8, Math.ceil(config.runtime.concurrency / 2))),
+        // review cannot crowd all implementation work out of the queue. Never
+        // below two, so one slow review does not hold up every other one.
+        concurrency: Math.max(2, Math.min(8, Math.ceil(config.runtime.concurrency / 2))),
      })
    : null;
 followupWorker?.start();
@@ -1835,6 +1849,7 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
          // process that is on its way out.
          void Promise.all([
             dispatcher ? dispatcher.stop() : Promise.resolve(),
+            stopRunEventListener.then((stop) => stop()).catch(() => undefined),
             followupWorker ? followupWorker.stop() : Promise.resolve(),
             autopilotScheduler ? autopilotScheduler.stop() : Promise.resolve(),
             loopWorker.stop(),

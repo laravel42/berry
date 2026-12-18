@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { readSkillTool } from './skill-tool.ts';
+import { readSkillTool, skillTools } from './skill-tool.ts';
 
 const skills = [
    { name: 'systematic-debugging', files: [{ path: 'SKILL.md', content: '---\nname: systematic-debugging\n---\nReproduce first.' }, { path: 'checklist.md', content: '- logs' }] },
@@ -34,4 +34,9 @@ test('the tool description names the skills, so the model knows before the promp
    const t = readSkillTool(skills) as unknown as { description: string };
    assert.match(t.description, /systematic-debugging/);
    assert.match((readSkillTool([]) as unknown as { description: string }).description, /no skills/);
+});
+
+test('read_skill is registered only for an agent that carries a skill', () => {
+   assert.deepEqual(skillTools([]), []);
+   assert.deepEqual(skillTools([{ name: 'tdd', files: [{ path: 'SKILL.md', content: '# TDD' }] }]).map((entry) => entry.name), ['read_skill']);
 });

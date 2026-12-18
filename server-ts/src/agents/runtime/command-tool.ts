@@ -5,11 +5,42 @@ import { ExecutionUnavailable } from '../../execution/driver.ts';
 import type { RunLedger } from '../../runs/ledger.ts';
 import { splitUtf8 } from './output-buffer.ts';
 
-/** The three ledger writes a command makes. The runtime passes an emitter instead. */
+/**
+ * The three ledger writes a command makes, and an optional liveness beat. The
+ * runtime passes an emitter instead.
+ */
 export type CommandLedger = Pick<
    RunLedger,
    'appendCommandStarted' | 'appendCommandOutput' | 'appendCommandCompleted'
->;
+> & {
+   /**
+    * Says the run is still working while a command writes nothing: a quiet
+    * build or test run. Liveness only, never a recorded event.
+    */
+   appendProgress?(runId: string): Promise<void>;
+};
+
+/** How often a command or verification that is still running says so. */
+export const PROGRESS_INTERVAL_MS = 30_000;
+
+/**
+ * Calls `beat` every `intervalMs` until the returned stop is called.
+ *
+ * The control plane fails a run whose stream is silent for five minutes, and
+ * a command may run for thirty and print nothing until it ends. A failed beat
+ * is ignored: the next one is 30 seconds away, and the command is unaffected.
+ */
+export function progressHeartbeat(beat: () => Promise<void> | void, intervalMs = PROGRESS_INTERVAL_MS): () => void {
+   const timer = setInterval(() => {
+      try {
+         void Promise.resolve(beat()).catch(() => undefined);
+      } catch {
+         // As above.
+      }
+   }, intervalMs);
+   timer.unref?.();
+   return () => clearInterval(timer);
+}
 
 /**
  * The tool that makes a run something you can watch.
@@ -116,6 +147,8 @@ export interface CommandToolScope {
    clock?: () => Date;
    /** A command's time limit when the agent asks for none; ten minutes by default. */
    timeoutMs?: number;
+   /** Test seam: how often a running command beats; `PROGRESS_INTERVAL_MS` by default. */
+   progressIntervalMs?: number;
 }
 
 /** How long a command may run unless the agent asks for longer, and the most it may ask for. */
@@ -275,6 +308,10 @@ export async function runInWorkspace(
    const tail = new HeadAndTail(MODEL_HEAD_BYTES, MODEL_TAIL_BYTES);
    let exitCode: number | null = null;
    let failure: string | null = null;
+   const progress = scope.ledger.appendProgress;
+   const stopBeating = progress
+      ? progressHeartbeat(() => progress.call(scope.ledger, scope.runId), scope.progressIntervalMs)
+      : () => undefined;
 
    try {
       const options = {
@@ -308,6 +345,8 @@ export async function runInWorkspace(
          : error instanceof Error
            ? error.message
            : String(error);
+   } finally {
+      stopBeating();
    }
    // A command stopped at its limit ends however the workspace ends a
    // killed process; what the agent needs to know is that it ran out of time.

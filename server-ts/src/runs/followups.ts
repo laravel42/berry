@@ -35,15 +35,22 @@ export async function scheduleMention(
    return row.id as string;
 }
 
+/** How often an idle worker looks for work when no notification woke it. */
+const POLL_MS = 2_000;
+/** How often the leases of the jobs in hand are renewed; well inside their five minutes. */
+const HEARTBEAT_MS = 15_000;
+
 /**
  * Downstream work owns its capacity; it never occupies an execution slot while
  * waiting for a completion.
  *
- * A tick claims a bounded batch and runs it concurrently. The old one-row claim
- * made all post-run work global-serial: a two-minute QA review blocked every
- * other review, publication and mention in every workspace. Eight is small
- * enough not to consume a 16-slot dispatcher with review completions, while
- * turning review throughput into the slowest job rather than the sum of them.
+ * A pool of `concurrency` slots, refilled the moment one frees. The old one-row
+ * claim made all post-run work global-serial; the batch that replaced it waited
+ * for its slowest job before claiming the next, so one two-minute QA review
+ * held seven idle slots. A new job is also taken as soon as it is scheduled:
+ * `berry_run_followup` (migration 267) wakes the worker, and the poll stays as
+ * the net for a lost notification. Eight slots by default is small enough not
+ * to consume a 16-slot dispatcher with review completions.
  */
 export class FollowupWorker {
    readonly #sql: Sql;
@@ -51,9 +58,15 @@ export class FollowupWorker {
    readonly #logger: Logger;
    readonly #workspaceIds: readonly string[] | null;
    readonly #concurrency: number;
-   #timer: ReturnType<typeof setTimeout> | undefined;
+   readonly #pollMs: number;
    #running = false;
-   #working: Promise<void> | null = null;
+   #loop: Promise<void> | null = null;
+   /** The jobs in hand: id to the claim that holds it, and the work. */
+   readonly #active = new Map<string, { claim: string; work: Promise<void> }>();
+   #heartbeat: ReturnType<typeof setInterval> | undefined;
+   #wake: (() => void) | null = null;
+   #woken = false;
+   #unlisten: (() => Promise<void>) | null = null;
 
    constructor(options: {
       sql: Sql;
@@ -61,43 +74,77 @@ export class FollowupWorker {
       logger: Logger;
       workspaceIds?: readonly string[];
       concurrency?: number;
+      pollMs?: number;
    }) {
       this.#sql = options.sql;
       this.#review = options.review;
       this.#logger = options.logger;
       this.#workspaceIds = options.workspaceIds ?? null;
       this.#concurrency = Math.max(1, Math.floor(options.concurrency ?? 8));
+      this.#pollMs = options.pollMs ?? POLL_MS;
    }
 
    start(): void {
       if (this.#running) return;
       this.#running = true;
-      const poll = () => {
-         if (!this.#running) return;
-         this.#working = this.tick()
-            .catch((error: unknown) => {
-               this.#logger.error('followup worker failed', {
-                  error: error instanceof Error ? error.message : String(error),
-               });
-            })
-            .finally(() => {
-               this.#working = null;
-               if (this.#running) {
-                  this.#timer = setTimeout(poll, 2_000);
-                  this.#timer.unref();
-               }
-            });
-      };
-      poll();
+      this.#listen();
+      this.#loop = this.#run();
    }
 
    async stop(): Promise<void> {
       this.#running = false;
-      clearTimeout(this.#timer);
-      await this.#working;
+      await this.#unlisten?.().catch(() => undefined);
+      this.#unlisten = null;
+      this.#wake?.();
+      await this.#loop?.catch(() => undefined);
+      this.#loop = null;
+      await Promise.allSettled([...this.#active.values()].map((job) => job.work));
    }
 
+   /** Looks for work now rather than at the next poll. */
+   nudge(): void {
+      this.#woken = true;
+      this.#wake?.();
+   }
+
+   #listen(): void {
+      const listen = (this.#sql as { listen?: Sql['listen'] }).listen;
+      if (typeof listen !== 'function') return;
+      listen
+         .call(this.#sql, 'berry_run_followup', () => this.nudge())
+         .then((subscription) => {
+            if (!this.#running) return subscription.unlisten();
+            this.#unlisten = () => subscription.unlisten();
+         })
+         .catch((error: unknown) => {
+            this.#logger.error('followup worker could not listen; polling only', {
+               error: error instanceof Error ? error.message : String(error),
+            });
+         });
+   }
+
+   async #run(): Promise<void> {
+      while (this.#running) {
+         try {
+            await this.#fill();
+         } catch (error) {
+            this.#logger.error('followup worker failed', {
+               error: error instanceof Error ? error.message : String(error),
+            });
+         }
+         await this.#sleep(this.#pollMs);
+      }
+   }
+
+   /**
+    * Claims what fits in the free slots and starts it; returns the work. Used
+    * by the pool on every wake, and by `tick`, which waits for it.
+    */
    async tick(): Promise<void> {
+      await Promise.all(await this.#fill());
+   }
+
+   async #fill(): Promise<Array<Promise<void>>> {
       const sql = this.#sql;
       const scope = this.#workspaceIds
          ? sql`AND r.workspace_id IN ${sql([...this.#workspaceIds])}`
@@ -106,8 +153,10 @@ export class FollowupWorker {
          FROM runs AS r WHERE f.run_id = r.id AND f.status = 'pending'
            AND r.status IN ('failed', 'cancelled') ${scope}`;
 
-      // One claim id for the batch lets one heartbeat renew every job without
-      // one timer and one database write per review.
+      const free = this.#concurrency - this.#active.size;
+      if (free <= 0) return [];
+      // One claim id per fill; the heartbeat renews every claim in hand with
+      // one write, not one timer and one write per review.
       const claim = randomUUID();
       const jobs = await sql`
          WITH picked AS MATERIALIZED (
@@ -115,26 +164,62 @@ export class FollowupWorker {
              WHERE r.status = 'succeeded' AND f.available_at <= now()
                ${scope}
                AND (f.status = 'pending' OR (f.status = 'running' AND f.lease_until < now()))
-             ORDER BY f.created_at LIMIT ${this.#concurrency}
+               ${this.#active.size > 0 ? sql`AND f.id NOT IN ${sql([...this.#active.keys()])}` : sql``}
+             ORDER BY f.created_at LIMIT ${free}
              FOR UPDATE OF f SKIP LOCKED
          )
          UPDATE run_followups AS f SET status = 'running', claim_id = ${claim},
             attempts = attempts + 1, lease_until = now() + interval '5 minutes'
          FROM picked WHERE f.id = picked.id RETURNING f.*`;
-      if (jobs.length === 0) return;
-
-      const heartbeat = setInterval(() => {
-         void sql`UPDATE run_followups SET lease_until = now() + interval '5 minutes'
-            WHERE claim_id = ${claim} AND status = 'running'`.catch(() => undefined);
-      }, 15_000);
-      heartbeat.unref();
-      try {
-         await Promise.all(
-            jobs.map((job) => this.#process(job as Record<string, unknown>, claim))
-         );
-      } finally {
-         clearInterval(heartbeat);
+      const started: Array<Promise<void>> = [];
+      for (const job of jobs) {
+         const id = job.id as string;
+         const work = this.#process(job as Record<string, unknown>, claim).finally(() => {
+            this.#active.delete(id);
+            if (this.#active.size === 0) this.#beat(false);
+            // A freed slot takes the next job now, not at the next poll.
+            this.nudge();
+         });
+         this.#active.set(id, { claim, work });
+         started.push(work);
       }
+      if (this.#active.size > 0) this.#beat(true);
+      return started;
+   }
+
+   /** Renews the leases of every job in hand while there is one. */
+   #beat(on: boolean): void {
+      if (!on) {
+         clearInterval(this.#heartbeat);
+         this.#heartbeat = undefined;
+         return;
+      }
+      if (this.#heartbeat !== undefined) return;
+      this.#heartbeat = setInterval(() => {
+         const claims = [...new Set([...this.#active.values()].map((job) => job.claim))];
+         if (claims.length === 0) return;
+         void this.#sql`UPDATE run_followups SET lease_until = now() + interval '5 minutes'
+            WHERE claim_id IN ${this.#sql(claims)} AND status = 'running'`.catch(() => undefined);
+      }, HEARTBEAT_MS);
+      this.#heartbeat.unref?.();
+   }
+
+   #sleep(ms: number): Promise<void> {
+      if (this.#woken) {
+         this.#woken = false;
+         return Promise.resolve();
+      }
+      return new Promise<void>((resolve) => {
+         const finish = (): void => {
+            clearTimeout(timer);
+            this.#wake = null;
+            this.#woken = false;
+            resolve();
+         };
+         const timer = setTimeout(finish, ms);
+         timer.unref?.();
+         this.#wake = finish;
+      });
    }
 
    async #process(job: Record<string, unknown>, claim: string): Promise<void> {

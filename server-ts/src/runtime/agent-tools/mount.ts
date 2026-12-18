@@ -15,6 +15,7 @@ import type { GitHubClient } from '../../integrations/github.ts';
 import { parseRepository, repositoryParts } from '../../agents/checkout.ts';
 import type { GitLabClient } from '../../integrations/gitlab.ts';
 import { mergeArchive, planMerge } from '../merge-plan.ts';
+import type { SnapshotCache } from './snapshot-cache.ts';
 
 /**
  * `/api/v1/agent-tools`: the only way an agent in a runtime acts on Berry.
@@ -35,6 +36,8 @@ export function agentToolMounts(options: {
    repositories?: RepositoryLinker | null;
    /** Test seam: `fetch_url`'s bounds. */
    fetchLimits?: FetchLimits;
+   /** Repository archives kept on disk by repository and commit; absent fetches every time. */
+   snapshotCache?: SnapshotCache | null;
 }): Mount[] {
    registerCoreAgentTools();
    const route = new Hono<{ Variables: { task: TaskClaims; allowed: Set<string> | null } }>();
@@ -72,14 +75,24 @@ export function agentToolMounts(options: {
       if (!snapshot) throw ApiError.notFound('Repository snapshot');
       const provider = snapshot.provider === 'gitlab' ? 'gitlab' : 'github';
       const { owner, name } = repositoryParts(provider, snapshot.repository as string);
-      const client =
-         provider === 'gitlab'
-            ? options.gitlab ? await options.gitlab(task.workspaceId) : null
-            : options.github ? await options.github(task.workspaceId, owner) : null;
-      if (!client) throw ApiError.notFound('Repository snapshot');
-      const response = await client.archive(owner, name, snapshot.commit as string);
+      if (provider === 'gitlab' ? !options.gitlab : !options.github) throw ApiError.notFound('Repository snapshot');
+      const fetchArchive = async (): Promise<Response> => {
+         const client =
+            provider === 'gitlab'
+               ? options.gitlab ? await options.gitlab(task.workspaceId) : null
+               : options.github ? await options.github(task.workspaceId, owner) : null;
+         if (!client) throw ApiError.notFound('Repository snapshot');
+         return client.archive(owner, name, snapshot.commit as string);
+      };
+      // A commit's archive never changes, so a retry or a continuation at the
+      // same commit is served from disk without asking the host again (and
+      // without minting a token for it). Authorization was decided above.
+      const body = options.snapshotCache
+         ? await options.snapshotCache.open({ workspaceId: task.workspaceId, provider, repository: `${owner}/${name}`, commit: snapshot.commit as string }, fetchArchive)
+         : (await fetchArchive()).body;
+      if (!body) throw ApiError.notFound('Repository snapshot');
       // Never relay upstream headers, redirect URLs, or credentials to the runtime.
-      return new Response(response.body, { headers: { 'content-type': 'application/gzip', 'cache-control': 'no-store' } });
+      return new Response(body, { headers: { 'content-type': 'application/gzip', 'cache-control': 'no-store' } });
    });
 
    /**

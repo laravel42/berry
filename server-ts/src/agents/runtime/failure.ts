@@ -18,6 +18,8 @@ const TRANSIENT_NAMES = new Set([
    'ServiceUnavailableException',
    'InternalServerException',
    'TooManyRequestsException',
+   // AbortSignal.timeout's DOMException: a direct provider call ran past its budget.
+   'TimeoutError',
 ]);
 
 /**
@@ -53,6 +55,9 @@ export function httpStatus(error: unknown): number | null {
  */
 export function isTransient(error: unknown): boolean {
    if (error instanceof ModelThrottledError) return true;
+   // An error that already knows: the direct provider client (api-token-model)
+   // marks a throttle, a provider 5xx, a timeout or a lost connection.
+   if ((error as { transient?: unknown })?.transient === true) return true;
    const name = (error as { name?: unknown })?.name;
    if (typeof name === 'string' && TRANSIENT_NAMES.has(name)) return true;
    if (isNetworkFault(error)) return true;
@@ -86,7 +91,7 @@ const NETWORK_CODES = new Set([
    'UND_ERR_HEADERS_TIMEOUT',
    'UND_ERR_BODY_TIMEOUT',
 ]);
-const NETWORK_TEXT = /Stream timed out because of no activity|socket hang up|timed out while sending the response|sent nothing for \d+s/i;
+const NETWORK_TEXT = /Stream timed out because of no activity|socket hang up|timed out while sending the response|sent nothing for \d+s|^fetch failed$/i;
 
 function isNetworkFault(error: unknown): boolean {
    const code = (error as { code?: unknown })?.code;
@@ -185,6 +190,18 @@ export function classify(error: unknown): Failure {
          retryable: false,
       };
    }
+   // The reply hit its output ceiling. Retrying the same call writes the same
+   // too-long reply, so it is final, and the message says what to change.
+   if (chainHas(error, (link) => (link as { name?: unknown })?.name === 'MaxTokensError')) {
+      return {
+         code: 'OUTPUT_TOKEN_LIMIT',
+         message:
+            "The model's reply reached its output token ceiling before it finished, so it was not used (a tool call cut " +
+            "off mid-argument would run with the wrong input). Raise the agent's max tokens, or split the task into " +
+            'smaller steps.',
+         retryable: false,
+      };
+   }
    if (isContentBlocked(error)) {
       return {
          code: 'CONTENT_BLOCKED',
@@ -203,7 +220,7 @@ export function classify(error: unknown): Failure {
         ? 'UPSTREAM_UNAVAILABLE'
         : status !== null
           ? 'UPSTREAM_REJECTED'
-          : chainHas(error, isNetworkFault)
+          : chainHas(error, isNetworkFault) || chainHas(error, (link) => (link as { name?: unknown })?.name === 'TimeoutError')
             ? 'UPSTREAM_UNAVAILABLE'
             : 'RUNTIME_ERROR';
    return {

@@ -294,7 +294,8 @@ export class QoderAgentAdapter implements AgentProcessAdapter {
             abort();
          }, this.#deadlineMs);
          deadline.unref?.();
-         const cold = transcriptContext(input.envelope.transcript);
+         // Every Qoder session is new: it is told the agent's instructions, and the run policy at their end.
+         const cold = `${instructionsContext(input.envelope.agent.instructions)}${transcriptContext(input.envelope.transcript)}`;
          const prompt = `${cold}${input.envelope.task.prompt}${runtimeTurnNoteFor(input.envelope, 'list_run_tools')}`;
          logRuntimePrompt(input.emit, 'user', prompt);
          const result = await client.request(
@@ -626,4 +627,10 @@ function contentText(content: { type?: unknown; text?: unknown } | Array<{ type?
 function recordedName(update: unknown, input: unknown, tools?: ReadonlySet<string>): string {
    const name = acpToolName(update);
    return name === null ? 'tool' : ledgerToolName('qoder', name, input, tools);
+}
+
+/** The agent's instructions, for a CLI that takes no system prompt of its own. */
+function instructionsContext(instructions: string): string {
+   const text = instructions.trim();
+   return text === '' ? '' : `${text}\n\n`;
 }

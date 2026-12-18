@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { GitHubClient, TreeEntry } from '../integrations/github.ts';
-import { filesText, listingText, openReviewFiles } from './review-files.ts';
+import { filesText, listingText, newlyRequested, openReviewFiles } from './review-files.ts';
 
 /** A repository of `files` on GitHub, read-only; every call is recorded. */
 function client(files: Record<string, string | Buffer>) {
@@ -91,4 +91,12 @@ test('review reads stay on the delivered commit even when the live PR head chang
    const files = await openReviewFiles(fake, 'berry/site', 7, 'reviewed-commit');
    assert.equal(files?.commit, 'reviewed-commit');
    assert.deepEqual(calls, ['tree reviewed-commit'], 'never resolve the mutable PR head for pinned review reads');
+});
+
+test('a later round asks only for files not already sent, and is told which it already has', () => {
+   const split = newlyRequested(['./src/a.ts', 'src/b.ts', ' src/b.ts ', ''], new Set(['src/a.ts']));
+   assert.deepEqual(split, { fresh: ['src/b.ts'], repeated: ['src/a.ts'] });
+   const text = filesText([{ path: 'src/b.ts', text: 'b', note: null }], 1, split.repeated);
+   assert.match(text, /Already sent in an earlier round, and not repeated here; read them above: src\/a\.ts\./);
+   assert.doesNotMatch(filesText([], 1), /Already sent/);
 });

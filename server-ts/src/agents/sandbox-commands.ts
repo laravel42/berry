@@ -18,7 +18,7 @@ export function berryFileToolsContract(): string {
       '- collect_file: save a file a command produced (a clip, a build, an archive) onto the task, by its path in the workspace. The workspace is gone when the run ends, and only a collected file survives it.\n' +
       '- attach_file: attach a binary, as base64, only when you have no workspace. A file already in the workspace goes on the task with collect_file.\n' +
       '- read_skill: open a skill named in this task, by `name`.\n' +
-      '- browse_repository and read_repository_file: read the repository when you have no shell. Neither writes.\n' +
+      '- browse_repository and read_repository_file: read the repository when you have no shell, a long file a page at a time (pass the result\'s nextFromLine as fromLine). Neither writes.\n' +
       '- check_page: the page at phone, tablet and desktop, with the console errors it met. check_performance: its scores and budget. Both serve a folder for you. Do not start a web server.\n'
    );
 }

@@ -10,9 +10,11 @@ import { runCommandTool, WORKDIR_KEY } from '../command-tool.ts';
 import { withRuntimeAliases } from '../runtime-aliases.ts';
 import { pageTools } from '../page-tools.ts';
 import { repositoryTools } from '../repository-tools.ts';
-import { readSkillTool } from '../skill-tool.ts';
+import { skillTools } from '../skill-tool.ts';
 import { permissionsOf, type Permission } from '../../permissions.ts';
-import { buildRunAgent } from '../agent.ts';
+import { buildRunAgent, pinnedUserMessage, unpinAll } from '../agent.ts';
+import { verify } from '../../verification.ts';
+import { plannedChecks, readPackageChecks, runChecks } from './package-checks.ts';
 import { logRuntimePrompt } from '../prompt-log.ts';
 import { classify } from '../failure.ts';
 import { nativeModelUnavailable, type ModelFactory } from '../model.ts';
@@ -268,33 +270,48 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
          });
          return;
       }
-      // The agent's skills, under `.berry/skills/` so Claude, Codex and
-      // Kiro do not attach every file to the model prompt. Bedrock and
-      // Kilo read a skill only through `read_skill`. MCP servers become
-      // Strands clients beside Berry's own tools.
-      if (deps.workspaceDirectory) {
-         await writeSkills(join(deps.workRoot, key), envelope.agent.skills);
-      } else {
-         await writeSkills(workspace.root, envelope.agent.skills, (target, content) => workspace.writeFile(target, content));
-      }
-      // Injected loaders keep their single-arg shape; the production loader
-      // bounds each connect and reports a server it had to drop.
-      const warn = deps.warn ?? consoleWarn;
-      mcpClients = deps.loadMcp
-         ? await deps.loadMcp(envelope.agent.mcpServers)
-         : await loadMcpClients(envelope.agent.mcpServers, undefined, warn);
-      // Whatever the loader threw, a task that cannot read its tools never
-      // runs toolless: it fails retryable, as Berry being unreachable.
+      // The checkout is the slow part of starting: it is fetched while the
+      // skills are written and the MCP servers and Berry's tools load, and
+      // both are waited for before anything reads either. Settled, not raced,
+      // so a failure on one side never leaves the other writing into a
+      // workspace that is being stopped.
+      const preparing = deps.repository
+         ? deps.repository.prepare({ envelope, session: workspace, warm, emit, signal })
+         : Promise.resolve(null);
       const session = async (): Promise<ExecutionSession> => workspace;
+      const warn = deps.warn ?? consoleWarn;
       // Whether the run commits its checkout is known once it is prepared;
       // a file tool reads it when it is called, not when it is loaded.
       const mirror: WorkspaceMirror = { session, warn, committed: false };
-      const remote = await (deps.loadTools ?? loadRemoteTools)(api, mirror).catch((cause: unknown) => {
-         if (cause instanceof RemoteToolsUnavailable) throw cause;
-         throw new RemoteToolsUnavailable(
-            `could not load Berry's tools: ${cause instanceof Error ? cause.message : String(cause)}`
-         );
-      });
+      const loading = (async () => {
+         // The agent's skills, under `.berry/skills/` so Claude, Codex and
+         // Kiro do not attach every file to the model prompt. Bedrock and
+         // Kilo read a skill only through `read_skill`. MCP servers become
+         // Strands clients beside Berry's own tools.
+         const skillsWritten = deps.workspaceDirectory
+            ? writeSkills(join(deps.workRoot, key), envelope.agent.skills)
+            : writeSkills(workspace.root, envelope.agent.skills, (target, content) => workspace.writeFile(target, content));
+         // Injected loaders keep their single-arg shape; the production loader
+         // bounds each connect and reports a server it had to drop.
+         const connecting = (deps.loadMcp
+            ? deps.loadMcp(envelope.agent.mcpServers)
+            : loadMcpClients(envelope.agent.mcpServers, undefined, warn)
+         ).then((clients) => {
+            mcpClients = clients;
+            return clients;
+         });
+         // Whatever the loader threw, a task that cannot read its tools never
+         // runs toolless: it fails retryable, as Berry being unreachable.
+         const remoteLoading = (deps.loadTools ?? loadRemoteTools)(api, mirror).catch((cause: unknown) => {
+            if (cause instanceof RemoteToolsUnavailable) throw cause;
+            throw new RemoteToolsUnavailable(
+               `could not load Berry's tools: ${cause instanceof Error ? cause.message : String(cause)}`
+            );
+         });
+         const [, , remoteTools] = await settledAll([skillsWritten, connecting, remoteLoading]);
+         return remoteTools;
+      })();
+      const [remote, directory] = await settledAll([loading, preparing]);
       const handoff: Handoff = { open: false, summary: null, blocked: null };
       const budget = new StepBudgetPlugin({ maxTurns: envelope.agent.maxTurns, handoff });
       const dependsOn = envelope.task.dependencies.filter((dependency) => dependency.direction === 'depends_on');
@@ -322,7 +339,7 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
          ...pageTools({ ledger: sink, runId: envelope.runId, session, newId: randomUUID }),
          collectFileTool(api, session),
          ...repositoryTools(session),
-         readSkillTool(envelope.agent.skills),
+         ...skillTools(envelope.agent.skills),
          // Not `attach_file`: here every file is in the workspace, and
          // `collect_file` puts it on the task without passing it through the
          // model. Offered both, agents base64-encoded screenshots and typed
@@ -346,9 +363,10 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
          ...mcp.tools.map((entry) => entry.name),
       ]);
       // An agent process has no step counter and nothing that opens summarize,
-      // so it is not offered there. The native loop is offered every tool and
-      // PermissionPlugin refuses a call with its reason; both declare only what
-      // the run can call, which is what list_run_tools is for.
+      // so it is not offered there. Either way the model is offered only what
+      // the run can call: a tool it would be refused cost its schema on every
+      // step and invited calls that only came back refused. PermissionPlugin
+      // still guards every call, a name the model makes up included.
       const agentProcess = envelope.runtime?.executionMode === 'agent_process';
       const visible = [...tools, ...mcp.tools].filter((entry) => !agentProcess || entry.name !== 'summarize');
       const callable = authorizedAgentTools(visible, envelope, table, exempt);
@@ -357,9 +375,6 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
          envelope.runtime?.id
       );
 
-      const directory = deps.repository
-         ? await deps.repository.prepare({ envelope, session: workspace, warm, emit, signal })
-         : null;
       const delivers = directory !== null && envelope.repo !== null && envelope.repo !== undefined && !envelope.repo.readOnly;
       mirror.committed = delivers;
 
@@ -378,8 +393,12 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
             delivers && deps.repository?.describe
                ? await deps.repository.describe({ session: workspace, directory }).catch(() => '')
                : '';
+         const configured = envelope.repo?.verifyCommands ?? [];
+         const checks = delivers && directory
+            ? plannedChecks(configured, configured.length === 0 ? await readPackageChecks(directory).catch(() => null) : null)
+            : [];
          // No step-budget contract: nothing on this path counts steps or opens summarize.
-         const prompt = envelope.task.prompt + restoredNote(restored) + toolchain;
+         const prompt = envelope.task.prompt + restoredNote(restored) + toolchain + checksNote(checks, false);
          const processEnvelope: TaskEnvelope = {
             ...envelope,
             task: { ...envelope.task, prompt },
@@ -425,6 +444,7 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
       }
 
       const thinking = thinkingReporter(emit);
+      const systemPrompt = envelope.agent.instructions + budgetContract(envelope.agent.maxTurns);
       const agent = buildRunAgent(
          {
             agentName: envelope.agent.name,
@@ -432,8 +452,10 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
             region: deps.region,
             // The runtime's execution role; there is no key in the envelope.
             credentials: null,
-            systemPrompt: envelope.agent.instructions,
-            tools: [declaration, ...visible],
+            // The step budget is the same on every run of this agent, so it goes
+            // with the instructions, where the prompt cache keeps it.
+            systemPrompt,
+            tools: [declaration, ...callable],
             plugins: [
                ledger,
                accounting,
@@ -472,16 +494,56 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
             ? await deps.repository.describe({ session: workspace, directory }).catch(() => '')
             : '';
 
-      const prompt = envelope.task.prompt + restoredNote(restored) + toolchain + budgetContract(envelope.agent.maxTurns);
-      logRuntimePrompt(emit, 'system', envelope.agent.instructions);
+      // Found on the checkout as it was prepared, before the agent can change
+      // the scripts that define them.
+      const configured = envelope.repo?.verifyCommands ?? [];
+      const found = delivers && directory && configured.length === 0 ? await readPackageChecks(directory).catch(() => null) : null;
+      const planned = delivers ? plannedChecks(configured, found) : [];
+      const prompt =
+         envelope.task.prompt + restoredNote(restored) + toolchain + checksNote(planned, true);
+      logRuntimePrompt(emit, 'system', systemPrompt);
       logRuntimePrompt(emit, 'user', prompt);
-      const result = await agent.invoke(prompt, {
+      // The task message is pinned: when the window cuts the conversation, the
+      // task stays at its head instead of being the first thing to go.
+      unpinAll(agent.messages);
+      let result = await agent.invoke([pinnedUserMessage(prompt)], {
          cancelSignal: signal,
          limits: {
             ...(envelope.agent.maxTurns ? { turns: envelope.agent.maxTurns } : {}),
             ...(envelope.agent.maxOutputTokens ? { outputTokens: envelope.agent.maxOutputTokens } : {}),
          },
       });
+      // The checks, inside the run: a failure goes back to the agent while it
+      // still has the context to fix it, rather than to a reviewer afterwards.
+      for (let round = 1; round <= MAX_REPAIR_ROUNDS && planned.length > 0; round += 1) {
+         if (result.stopReason !== 'endTurn' || signal.aborted || budget.summary() || budget.blocked() || outcome.fatal()) break;
+         const left = budget.stepsLeft();
+         if (budget.wrappingUp() || (left !== null && left <= REPAIR_MIN_STEPS)) break;
+         if (!directory) break;
+         const commands = await runChecks(directory, configured, found).catch(() => []);
+         if (commands.length === 0) break;
+         const report = await verify({
+            session: workspace,
+            directory,
+            commands,
+            commandTimeoutMs: IN_RUN_CHECK_COMMAND_MS,
+            totalBudgetMs: IN_RUN_CHECK_TOTAL_MS,
+            onProgress: () => emit({ type: 'task.progress' }),
+         });
+         signal.throwIfAborted();
+         const repair = repairMessage(report.results, round);
+         if (repair === null) break;
+         logRuntimePrompt(emit, 'user', repair);
+         result = await agent.invoke(repair, {
+            cancelSignal: signal,
+            limits: {
+               ...(left !== null ? { turns: left } : {}),
+               ...(envelope.agent.maxOutputTokens
+                  ? { outputTokens: Math.max(1, envelope.agent.maxOutputTokens - accounting.snapshot().usage.outputTokens) }
+                  : {}),
+            },
+         });
+      }
       thinking.flush();
       await ledger.flush();
       const blocked = budget.blocked();
@@ -562,6 +624,79 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
 }
 
 const NOTHING_RESTORED: RestoredFiles = { placed: [], skipped: [] };
+
+/** How many times a run is sent back to fix its failing checks before it is delivered as it is. */
+export const MAX_REPAIR_ROUNDS = 2;
+/** Fewer steps left than this, and the run is delivered as it is: a repair needs room to read, fix and rerun. */
+const REPAIR_MIN_STEPS = 6;
+/** The checks inside a run are bounded tighter than at delivery: the run is still waiting on them. */
+const IN_RUN_CHECK_COMMAND_MS = 5 * 60_000;
+const IN_RUN_CHECK_TOTAL_MS = 10 * 60_000;
+/** What of the failing output goes back to the agent: the end, where a failure is reported. */
+export const REPAIR_OUTPUT_BYTES = 4 * 1024;
+
+/**
+ * The checks, named in the task message. `enforced` when Berry runs them at
+ * the end of the turn and sends a failure back; an agent process is only told.
+ */
+export function checksNote(commands: readonly string[], enforced: boolean): string {
+   if (commands.length === 0) return '';
+   return (
+      '\n\nChecks\n' +
+      "The repository's checks are:\n" +
+      commands.map((command) => `- ${command}`).join('\n') +
+      '\nInstall the dependencies first, run them before you finish, and fix what fails. ' +
+      (enforced
+         ? 'When you end your turn Berry runs them in your checkout and sends you any failure to fix.\n'
+         : 'They run again when your work is delivered, and a reviewer sees the result.\n')
+   );
+}
+
+/**
+ * What the agent is told when its checks failed, or null when there is
+ * nothing it can fix: every check passed, or the ones that did not pass never
+ * ran (a broken substrate is not the work's failure).
+ */
+export function repairMessage(
+   results: ReadonlyArray<{ command: string; exitCode: number | null; passed: boolean; output: string; error: string | null }>,
+   round: number
+): string | null {
+   const failed = results.filter((entry) => !entry.passed && entry.error === null);
+   if (failed.length === 0) return null;
+   const share = Math.max(256, Math.floor(REPAIR_OUTPUT_BYTES / failed.length));
+   const blocks = failed.map(
+      (entry) => `$ ${entry.command} (exit ${entry.exitCode ?? 'none'})\n${tailBytes(entry.output.trim(), share)}`
+   );
+   const output = tailBytes(blocks.join('\n\n'), REPAIR_OUTPUT_BYTES);
+   return (
+      `Berry ran the repository's checks in your checkout after you ended your turn, and ${failed.length === 1 ? 'one failed' : `${failed.length} failed`}. ` +
+      'The end of the output:\n' +
+      `<check_output>\n${output.replaceAll('</check_output>', '</ check_output>')}\n</check_output>\n` +
+      'Fix the failures this task caused, run the checks again, and end with your complete report: your final message ' +
+      'replaces the one before it. When a failure is not caused by this task and cannot be fixed within it, leave it, and ' +
+      `say so in the report with the evidence. (Check round ${round} of ${MAX_REPAIR_ROUNDS}.)`
+   );
+}
+
+/** The last `maxBytes` of a string, on a character boundary. */
+function tailBytes(value: string, maxBytes: number): string {
+   const buffer = Buffer.from(value, 'utf8');
+   if (buffer.length <= maxBytes) return value;
+   let start = buffer.length - maxBytes;
+   while (start < buffer.length && (buffer[start]! & 0xc0) === 0x80) start += 1;
+   return `[…]\n${buffer.subarray(start).toString('utf8')}`;
+}
+
+/**
+ * Every promise settled before any failure is thrown, the first in order:
+ * one side of the setup failing never leaves the other still writing into a
+ * workspace that is being stopped.
+ */
+async function settledAll<T extends readonly unknown[]>(promises: readonly [...T]): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }> {
+   const results = await Promise.allSettled(promises);
+   for (const result of results) if (result.status === 'rejected') throw result.reason;
+   return results.map((result) => (result as PromiseFulfilledResult<unknown>).value) as { -readonly [K in keyof T]: Awaited<T[K]> };
+}
 
 /** A restore that threw is reported to the agent, never fatal to the run. */
 function restoreFailed(cause: unknown): RestoredFiles {

@@ -1,8 +1,10 @@
 import {
    Agent,
+   Message,
    SlidingWindowConversationManager,
+   TextBlock,
+   ToolResultBlock,
    type ConversationManagerReduceOptions,
-   type Message,
    type MessageData,
    type Plugin,
    type ToolList,
@@ -76,7 +78,89 @@ export class DeepCutConversationManager extends SlidingWindowConversationManager
          if (!super.reduce(options) || messages.length >= before) break;
          reduced = true;
       }
+      // At the cut and only there, so the prefix the cache holds changes once
+      // per cut, as the cut itself does, and not on every step.
+      if (reduced) stubOldToolResults(messages);
       return reduced;
+   }
+}
+
+/** Messages at the end of the conversation whose tool results are kept whole: about ten turns. */
+export const FULL_RESULT_MESSAGES = 20;
+
+/** A tool result shorter than this is kept: its stub would save nothing. */
+const STUB_MIN_CHARS = 400;
+
+/**
+ * Old tool results, replaced with a line that says what they were.
+ *
+ * A file read forty steps ago is still in the window after a cut, and every
+ * step pays for it again. Past the newest `FULL_RESULT_MESSAGES` messages, a
+ * long result becomes a stub naming its tool; the toolUse and its result stay
+ * paired (the result keeps its id and status), so the model sees what it
+ * called and that it can call it again. Idempotent: a stub is short, and is
+ * left alone the next time.
+ */
+export function stubOldToolResults(messages: Message[], keepWhole = FULL_RESULT_MESSAGES): number {
+   const names = new Map<string, string>();
+   for (const message of messages) {
+      for (const block of message.content) {
+         if (block.type === 'toolUseBlock') names.set(block.toolUseId, block.name);
+      }
+   }
+   let stubbed = 0;
+   for (let index = 0; index < messages.length - keepWhole; index += 1) {
+      const message = messages[index]!;
+      if (!message.content.some((block) => block.type === 'toolResultBlock' && resultChars(block) >= STUB_MIN_CHARS)) continue;
+      const content = message.content.map((block) => {
+         if (block.type !== 'toolResultBlock' || resultChars(block) < STUB_MIN_CHARS) return block;
+         stubbed += 1;
+         const name = names.get(block.toolUseId) ?? 'this tool';
+         return new ToolResultBlock({
+            toolUseId: block.toolUseId,
+            status: block.status,
+            content: [new TextBlock(`[output of ${name} omitted to save room; call it again if you need it]`)],
+         });
+      });
+      messages[index] = new Message({
+         role: message.role,
+         content,
+         ...(message.metadata ? { metadata: message.metadata } : {}),
+         trackingId: message.trackingId,
+      });
+   }
+   return stubbed;
+}
+
+function resultChars(block: ToolResultBlock): number {
+   let chars = 0;
+   for (const item of block.content) {
+      if (item.type === 'textBlock') chars += item.text.length;
+      else if (item.type === 'jsonBlock') chars += JSON.stringify(item.json).length;
+      else chars += STUB_MIN_CHARS; // An image or a document: always worth a stub.
+   }
+   return chars;
+}
+
+/**
+ * The task message, pinned so the window never cuts it.
+ *
+ * The SDK keeps a pinned message when it trims and anchors the tool pairs
+ * after it on it, so the conversation still opens on a user turn and every
+ * toolUse keeps its result. Without it, a long run's first cut dropped the
+ * task itself, and the agent went on from whatever tool output was left.
+ */
+export function pinnedUserMessage(text: string): MessageData {
+   return { role: 'user', content: [{ text }], metadata: { custom: { pinned: true } } };
+}
+
+/** Unpins every message: a warm conversation's earlier task is no longer the task. */
+export function unpinAll(messages: Array<Message | MessageData>): void {
+   for (const message of messages) {
+      const custom = message.metadata?.custom;
+      if (!custom || custom.pinned !== true) continue;
+      const { pinned: _pinned, ...rest } = custom;
+      message.metadata = { ...message.metadata, custom: rest };
    }
 }
 

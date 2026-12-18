@@ -104,6 +104,68 @@ export interface RuntimeTaskExecutorOptions {
     * as idle (retryable). Defaults to five minutes.
     */
    streamIdleMs?: number;
+   /**
+    * Which hosts recently said a personal runtime's adapter is there. One per
+    * executor by default; a test passes its own to control the clock.
+    */
+   availabilityCache?: AvailabilityCache;
+   /**
+    * How long output deltas are held to be written as one: a run's log
+    * otherwise rewrote `runs.output` in its own transaction once per delta.
+    * Defaults to one second, and a quarter of that for a chat reply someone
+    * is reading as it arrives.
+    */
+   outputFlushMs?: number;
+}
+
+/** Failures that say the host no longer has what its availability check reported. */
+const STALE_AVAILABILITY = new Set(['RUNTIME_NOT_INSTALLED', 'AI_RUNTIME_INCOMPATIBLE']);
+
+/**
+ * Hosts that recently said a personal runtime's adapter is installed, by host
+ * and runtime. Every run used to start its own VM session just to ask, before
+ * the task's own; a yes is now believed for ten minutes. Only a yes is kept:
+ * a host that said no is asked again. In memory and bounded, oldest out first.
+ */
+export class AvailabilityCache {
+   readonly #ttlMs: number;
+   readonly #max: number;
+   readonly #clock: () => number;
+   readonly #until = new Map<string, number>();
+
+   constructor(options: { ttlMs?: number; max?: number; clock?: () => number } = {}) {
+      this.#ttlMs = options.ttlMs ?? 10 * 60_000;
+      this.#max = Math.max(1, options.max ?? 256);
+      this.#clock = options.clock ?? Date.now;
+   }
+
+   has(key: string): boolean {
+      const until = this.#until.get(key);
+      if (until === undefined) return false;
+      if (until > this.#clock()) return true;
+      this.#until.delete(key);
+      return false;
+   }
+
+   remember(key: string): void {
+      this.#until.delete(key);
+      this.#until.set(key, this.#clock() + this.#ttlMs);
+      while (this.#until.size > this.#max) {
+         const oldest = this.#until.keys().next().value;
+         if (oldest === undefined) break;
+         this.#until.delete(oldest);
+      }
+   }
+
+   forget(key: string): void {
+      this.#until.delete(key);
+   }
+}
+
+/** The cache key for a runtime on a host; null `target` is this workstation. */
+export function availabilityKeyFor(target: RuntimeTarget | null, aiRuntimeId: string): string {
+   if (!target) return JSON.stringify(['workstation', aiRuntimeId]);
+   return JSON.stringify([target.id, target.driver, target.arn, target.qualifier, target.region, target.endpointUrl, aiRuntimeId]);
 }
 
 /** What finishing a run needs that only its envelope build knew; kept on the row for a resume. */
@@ -132,6 +194,92 @@ interface Consuming extends Resumable {
 
 /** How often the frame count is saved while a stream flows: a crash replays at most this much. */
 const CURSOR_SAVE_MS = 500;
+
+/** How long output deltas are held to be written together, on a task run and on a chat reply. */
+const OUTPUT_FLUSH_MS = 1_000;
+const CHAT_OUTPUT_FLUSH_MS = 250;
+/** Held output is written once it reaches this many bytes, whatever its age. */
+const OUTPUT_FLUSH_BYTES = 4 * 1024;
+/** At most one liveness write per this long, however many commands are beating. */
+const PROGRESS_TOUCH_MS = 10_000;
+
+/**
+ * Output deltas held to be written as one.
+ *
+ * Writes go through one chain, so a flush the timer starts and one a later
+ * frame starts land in order; a delta of another channel writes what is held
+ * first. `advance` runs once per delta, after the write that carried it.
+ */
+export class OutputCoalescer {
+   readonly #write: (channel: string, text: string) => Promise<void>;
+   readonly #advance: () => Promise<void>;
+   readonly #flushMs: number;
+   readonly #flushBytes: number;
+   #channel: string | null = null;
+   #text = '';
+   #bytes = 0;
+   #frames = 0;
+   #timer: ReturnType<typeof setTimeout> | undefined;
+   #chain: Promise<void> = Promise.resolve();
+
+   constructor(options: {
+      write: (channel: string, text: string) => Promise<void>;
+      advance: () => Promise<void>;
+      flushMs: number;
+      flushBytes?: number;
+   }) {
+      this.#write = options.write;
+      this.#advance = options.advance;
+      this.#flushMs = options.flushMs;
+      this.#flushBytes = options.flushBytes ?? OUTPUT_FLUSH_BYTES;
+   }
+
+   async add(channel: string, text: string): Promise<void> {
+      if (this.#channel !== null && this.#channel !== channel) await this.flush();
+      this.#channel = channel;
+      this.#text += text;
+      this.#bytes += Buffer.byteLength(text, 'utf8');
+      this.#frames += 1;
+      if (this.#bytes >= this.#flushBytes || this.#flushMs <= 0) {
+         await this.flush();
+         return;
+      }
+      if (this.#timer === undefined) {
+         this.#timer = setTimeout(() => {
+            this.#timer = undefined;
+            // A failed write surfaces on the next flush the stream awaits.
+            void this.flush().catch(() => undefined);
+         }, this.#flushMs);
+         this.#timer.unref?.();
+      }
+   }
+
+   /** Writes what is held, after everything already on its way. */
+   flush(): Promise<void> {
+      clearTimeout(this.#timer);
+      this.#timer = undefined;
+      if (this.#frames > 0 && this.#channel !== null) {
+         const channel = this.#channel;
+         const text = this.#text;
+         const frames = this.#frames;
+         this.#channel = null;
+         this.#text = '';
+         this.#bytes = 0;
+         this.#frames = 0;
+         this.#chain = this.#chain.then(async () => {
+            await this.#write(channel, text);
+            for (let index = 0; index < frames; index += 1) await this.#advance();
+         });
+      }
+      return this.#chain;
+   }
+
+   /** Stops the timer; whatever is still held is dropped. */
+   close(): void {
+      clearTimeout(this.#timer);
+      this.#timer = undefined;
+   }
+}
 
 /**
  * How long a run's runtime stream may go without a single frame before the
@@ -217,12 +365,14 @@ export class RuntimeTaskExecutor implements Executor {
    }
 
    readonly #streamIdleMs: number;
+   readonly #availability: AvailabilityCache;
 
    constructor(options: RuntimeTaskExecutorOptions) {
       this.#o = options;
       this.#ledger = options.ledger ?? new RunLedger({ sql: options.sql });
       this.#memory = options.memory ?? nullRunMemory();
       this.#streamIdleMs = options.streamIdleMs ?? STREAM_IDLE_MS;
+      this.#availability = options.availabilityCache ?? new AvailabilityCache();
    }
 
    /** Prepare a pull delivery without probing or invoking a compute host. */
@@ -269,6 +419,12 @@ export class RuntimeTaskExecutor implements Executor {
       if (!target) {
          return this.#fail(task, recorder, usage, { code: 'RUNTIME_UNCONFIGURED', message: 'No agent runtime is configured for this workspace.', retryable: false });
       }
+      // A personal runtime's adapter is checked on its host before the task
+      // runs there. A host that said yes recently is believed (`#availability`);
+      // otherwise the check runs beside the token and the envelope build rather
+      // than before them, and is awaited before anything is invoked.
+      let preflight: Promise<Failure | null> = Promise.resolve(null);
+      let availabilityKey: string | null = null;
       if (task.aiRuntimeId && !isApiTokenRuntime(task.aiRuntimeId)) {
          const workstation = this.#o.workstation;
          const control = this.#o.transport.control;
@@ -286,42 +442,51 @@ export class RuntimeTaskExecutor implements Executor {
                retryable: false,
             });
          }
-         let checked: RuntimeControlResponse;
-         try {
-            const request = {
-               runtimeSessionId: runtimeSessionIdFor(`adapter-preflight:${runId}`),
-               operation: 'availability' as const,
-               runtimeId: task.aiRuntimeId,
-               credential: null,
-            };
-            checked = onWorkstation && workstation
-               ? await workstation.control(request, abort)
-               : await control!({
-                    target,
-                    request,
-                    signal: abort,
-                 });
-         } catch (error) {
-            return this.#fail(task, recorder, usage, {
-               code: 'AI_RUNTIME_UNAVAILABLE',
-               message: error instanceof Error ? error.message : 'The selected runtime host could not be verified.',
-               retryable: true,
-            });
-         }
-         const availability = 'error' in checked ? null : checked.availability;
-         if (
-            'error' in checked ||
-            !availability?.available ||
-            availability.protocolVersion !== AI_RUNTIME_ADAPTER_PROTOCOL_VERSION ||
-            availability.principalIsolation === 'shared_process'
-         ) {
-            return this.#fail(task, recorder, usage, {
-               code: 'AI_RUNTIME_INCOMPATIBLE',
-               message:
-                  ('error' in checked ? checked.error.message : availability?.reason) ??
-                  'The selected compute host does not provide the required isolated AI runtime adapter protocol.',
-               retryable: false,
-            });
+         const key = availabilityKeyFor(onWorkstation ? null : target, task.aiRuntimeId);
+         availabilityKey = key;
+         if (!this.#availability.has(key)) {
+            const aiRuntimeId = task.aiRuntimeId;
+            preflight = (async (): Promise<Failure | null> => {
+               let checked: RuntimeControlResponse;
+               try {
+                  const request = {
+                     runtimeSessionId: runtimeSessionIdFor(`adapter-preflight:${runId}`),
+                     operation: 'availability' as const,
+                     runtimeId: aiRuntimeId,
+                     credential: null,
+                  };
+                  checked = onWorkstation && workstation
+                     ? await workstation.control(request, abort)
+                     : await control!({
+                          target,
+                          request,
+                          signal: abort,
+                       });
+               } catch (error) {
+                  return {
+                     code: 'AI_RUNTIME_UNAVAILABLE',
+                     message: error instanceof Error ? error.message : 'The selected runtime host could not be verified.',
+                     retryable: true,
+                  };
+               }
+               const availability = 'error' in checked ? null : checked.availability;
+               if (
+                  'error' in checked ||
+                  !availability?.available ||
+                  availability.protocolVersion !== AI_RUNTIME_ADAPTER_PROTOCOL_VERSION ||
+                  availability.principalIsolation === 'shared_process'
+               ) {
+                  return {
+                     code: 'AI_RUNTIME_INCOMPATIBLE',
+                     message:
+                        ('error' in checked ? checked.error.message : availability?.reason) ??
+                        'The selected compute host does not provide the required isolated AI runtime adapter protocol.',
+                     retryable: false,
+                  };
+               }
+               this.#availability.remember(key);
+               return null;
+            })();
          }
       }
 
@@ -338,6 +503,9 @@ export class RuntimeTaskExecutor implements Executor {
          try {
             built = await this.#o.builder.build({ task, dispatch: task.issueId ? (dispatch as Dispatch) : null, token });
          } catch (error) {
+            // The host's answer comes first, as it did when it was asked first.
+            const refused = await preflight;
+            if (refused) return await this.#fail(task, recorder, usage, refused);
             return await this.#fail(
                task,
                recorder,
@@ -351,6 +519,8 @@ export class RuntimeTaskExecutor implements Executor {
                     }
             );
          }
+         const refused = await preflight;
+         if (refused) return await this.#fail(task, recorder, usage, refused);
          const { envelope, delivery, model, tier } = built;
          envelopeSession = envelope.runtimeSessionId;
          const resumable: Resumable = { delivery, model, tier: tier ?? null };
@@ -387,6 +557,11 @@ export class RuntimeTaskExecutor implements Executor {
             stream
          );
          if (outcome === null) detached = true;
+         // A host that said the adapter was there and then could not find it
+         // is asked again next time, not believed for the rest of the TTL.
+         if (availabilityKey && outcome?.failure && STALE_AVAILABILITY.has(outcome.failure.code)) {
+            this.#availability.forget(availabilityKey);
+         }
          return outcome;
       } catch (error) {
          if (isDetached(abort)) {
@@ -552,7 +727,16 @@ export class RuntimeTaskExecutor implements Executor {
       }
    }
 
-   /** The frames, recorded in order; `advance` after each one that does not end the run. */
+   /**
+    * The frames, recorded in order; `advance` after each one that does not end
+    * the run, once what it carried is written.
+    *
+    * Output deltas are held briefly and written as one (`#outputFlushMs`, or
+    * 4 KiB): each delta was its own transaction rewriting `runs.output`. Any
+    * other frame writes what is held first, so the log keeps its order, and
+    * the cursor only counts a delta once it is written, so a resume never
+    * skips text that was held when the process went.
+    */
    async #record(run: Consuming, events: AsyncIterable<LifecycleEvent>, advance: () => Promise<void>, partial = false): Promise<TaskOutcome | null> {
       const { sql } = this.#o;
       const { task, recorder, usage, target, abort, log, delivery, model, tier } = run;
@@ -560,73 +744,89 @@ export class RuntimeTaskExecutor implements Executor {
       let verified: Extract<TaskMessage, { kind: 'verified' }> | null = null;
       const usageEvents = run.usageEvents ?? new Set<string>();
       let frame = run.cursor;
-      // The idle deadline keys off *recorded* events, not raw stream frames: a
-      // runtime can trickle frames (the prompt, model notices) while recording
-      // nothing, and that is exactly the stuck case the deadline exists for.
-      // Total frame silence is caught by the race in #idleGuard instead.
-      const idleMs = this.#streamIdleMs;
-      let lastRecordedAt = Date.now();
-      for await (const event of events) {
-         log?.event(event);
-         if (abort.aborted) break;
-         if (Date.now() - lastRecordedAt > idleMs) {
-            run.onIdle?.();
-            throw new StreamIdleTimeout();
-         }
-         const frameIndex = frame++;
-         let recorded = false;
-         if (event.type === 'task.started') {
-            // A resumed run started long ago; only a fresh one is moved to running.
-            if (!run.resumed) await recorder.started();
-            recorded = true;
-         } else if (event.type === 'task.prompt') {
-            this.#o.logger?.info('runtime prompt', { runId, role: event.prompt.role, prompt: event.prompt.text });
-         } else if (event.type === 'task.message') {
-            if (event.message.kind === 'verified') verified = event.message;
-            await recorder.message(event.message);
-            recorded = true;
-         } else if (event.type === 'task.usage') {
-            const eventId = usageEventIdentity(event.usage.eventId, run.session, frameIndex);
-            if (!usageEvents.has(eventId)) {
-               usageEvents.add(eventId);
-               usage.inputTokens += event.usage.inputTokens;
-               usage.outputTokens += event.usage.outputTokens;
-               usage.totalTokens = usage.inputTokens + usage.outputTokens;
-               await this.#o
-                  .recordUsage(sql, {
-                     runId, workspaceId: task.workspaceId, agentId: task.agentId,
-                     eventId,
-                     ...(target.id ? { runtimeId: target.id } : {}),
-                     model: event.usage.model || model,
-                     inputTokens: event.usage.inputTokens, outputTokens: event.usage.outputTokens,
-                     cacheReadTokens: event.usage.cacheReadTokens, cacheWriteTokens: event.usage.cacheWriteTokens,
-                     ...(event.usage.reportedCostMicros === undefined ? {} : { reportedCostMicros: event.usage.reportedCostMicros }),
-                     ...(tier ? { tier } : {}),
-                     ...(event.usage.fellBack ? { fellBack: true } : {}),
-                  })
-                  .catch((error: unknown) => {
-                     this.#o.onUsageError?.(error);
-                     throw new RuntimeUnavailable('Usage could not be recorded; execution accounting is incomplete');
-                  });
+      const output = new OutputCoalescer({
+         write: (channel, text) => recorder.message({ kind: 'output', channel, text }),
+         advance,
+         flushMs: this.#o.outputFlushMs ?? (task.issueId ? OUTPUT_FLUSH_MS : CHAT_OUTPUT_FLUSH_MS),
+      });
+      let touchedAt = 0;
+      try {
+         for await (const event of events) {
+            if (event.type === 'task.progress') {
+               // Liveness, not a frame: no cursor, no log, no event. The idle
+               // guard already saw it; the sweep reads `last_event_at`.
+               const now = Date.now();
+               if (now - touchedAt >= PROGRESS_TOUCH_MS) {
+                  touchedAt = now;
+                  await this.#ledger.appendProgress(runId).catch(() => undefined);
+               }
+               continue;
             }
-            recorded = true;
-         } else if (event.type === 'task.failed') {
-            const reported = {
-               code: event.failure.code,
-               message: event.failure.message,
-               retryable: event.failure.retryable,
-               ...(event.failure.summary ? { summary: event.failure.summary } : {}),
-            };
-            const failure =
-               event.delivery && delivery
-                  ? await this.#checkpoint(task, delivery, event.delivery, reported)
-                  : reported;
-            return await this.#fail(task, recorder, usage, failure);
-         } else if (event.type === 'task.completed') {
-            return await this.#succeed(task, recorder, usage, event.result, delivery, verified);
+            log?.event(event);
+            if (abort.aborted) break;
+            const frameIndex = frame++;
+            if (event.type === 'task.message' && event.message.kind === 'output') {
+               await output.add(event.message.channel, event.message.text);
+               continue;
+            }
+            await output.flush();
+            if (event.type === 'task.started') {
+               // A resumed run started long ago; only a fresh one is moved to running.
+               if (!run.resumed) await recorder.started();
+            } else if (event.type === 'task.prompt') {
+               this.#o.logger?.info('runtime prompt', { runId, role: event.prompt.role, prompt: event.prompt.text });
+            } else if (event.type === 'task.message') {
+               if (event.message.kind === 'verified') verified = event.message;
+               await recorder.message(event.message);
+            } else if (event.type === 'task.usage') {
+               const eventId = usageEventIdentity(event.usage.eventId, run.session, frameIndex);
+               if (!usageEvents.has(eventId)) {
+                  usageEvents.add(eventId);
+                  usage.inputTokens += event.usage.inputTokens;
+                  usage.outputTokens += event.usage.outputTokens;
+                  usage.totalTokens = usage.inputTokens + usage.outputTokens;
+                  await this.#o
+                     .recordUsage(sql, {
+                        runId, workspaceId: task.workspaceId, agentId: task.agentId,
+                        eventId,
+                        ...(target.id ? { runtimeId: target.id } : {}),
+                        model: event.usage.model || model,
+                        inputTokens: event.usage.inputTokens, outputTokens: event.usage.outputTokens,
+                        cacheReadTokens: event.usage.cacheReadTokens, cacheWriteTokens: event.usage.cacheWriteTokens,
+                        ...(event.usage.reportedCostMicros === undefined ? {} : { reportedCostMicros: event.usage.reportedCostMicros }),
+                        ...(tier ? { tier } : {}),
+                        ...(event.usage.fellBack ? { fellBack: true } : {}),
+                     })
+                     .catch((error: unknown) => {
+                        this.#o.onUsageError?.(error);
+                        throw new RuntimeUnavailable('Usage could not be recorded; execution accounting is incomplete');
+                     });
+               }
+            } else if (event.type === 'task.failed') {
+               const reported = {
+                  code: event.failure.code,
+                  message: event.failure.message,
+                  retryable: event.failure.retryable,
+                  ...(event.failure.summary ? { summary: event.failure.summary } : {}),
+               };
+               const failure =
+                  event.delivery && delivery
+                     ? await this.#checkpoint(task, delivery, event.delivery, reported)
+                     : reported;
+               return await this.#fail(task, recorder, usage, failure);
+            } else if (event.type === 'task.completed') {
+               return await this.#succeed(task, recorder, usage, event.result, delivery, verified);
+            }
+            await advance();
          }
-         if (recorded) lastRecordedAt = Date.now();
-         await advance();
+         await output.flush();
+      } catch (error) {
+         // What was held is still the run's: written before the error ends it,
+         // when it can be. The error, not a failed write, is what is reported.
+         await output.flush().catch(() => undefined);
+         throw error;
+      } finally {
+         output.close();
       }
       if (partial) return null;
       if (isDetached(abort)) throw abort.reason;

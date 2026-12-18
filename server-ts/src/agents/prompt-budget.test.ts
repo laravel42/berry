@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildMessage } from './prompt.ts';
+import { buildMessage, runPolicy } from './prompt.ts';
 
 const base = {
    issueIdentifier: 'L42-7',
@@ -22,7 +22,7 @@ test('a 70,000-character description does not push out the instructions, the rev
       skills: [{ name: 'SKILL_NAME', description: 'Use it.' }],
       merge: 'MERGE_REQUIREMENT: reconcile src/cache.ts.',
    });
-   assert.ok(Buffer.byteLength(message, 'utf8') <= 64 * 1024);
+   assert.ok(Buffer.byteLength(message, 'utf8') <= 32 * 1024);
    for (const marker of ['RUN_INSTRUCTION', 'REVIEW_FINDING', 'PARENT_CONTEXT', 'PRIOR_WORK', 'SKILL_NAME', 'MERGE_REQUIREMENT']) {
       assert.match(message, new RegExp(marker), `${marker} survives`);
    }
@@ -32,9 +32,9 @@ test('a 70,000-character description does not push out the instructions, the rev
    assert.equal(message.split('<issue_description>').length, 2);
    assert.equal(message.split('</issue_description>').length, 2);
    assert.match(message, /The description was cut to \d+ of \d+ characters\. read_task returns all of it\./);
-   // The contracts at the end are all there.
-   assert.match(message, /Reporting your result/);
-   assert.match(message, /Delivering your work/);
+   // The handoff's path, the one per-task line of the contracts, is at the end.
+   assert.match(message, /Your handoff: write it with write_file at \.handoffs\/L42-7/);
+   assert.match(runPolicy({ repository: 'acme/app' }), /Delivering your work/);
 });
 
 test('a description that fits is carried whole, with no note about cutting it', () => {
@@ -57,7 +57,7 @@ test('every evidence block oversized at once still leaves the requirements and t
       reviewFeedback: huge('REVIEW'),
       merge: 'MERGE_REQUIREMENT: reconcile src/cache.ts.',
    });
-   assert.ok(Buffer.byteLength(message, 'utf8') <= 64 * 1024);
+   assert.ok(Buffer.byteLength(message, 'utf8') <= 32 * 1024);
    for (const tag of ['issue_description', 'task_comments', 'related_tasks', 'prior_work', 'dependency_handoffs', 'run_instructions', 'review_feedback']) {
       assert.equal(message.split(`<${tag}>`).length, 2, `${tag} opens once`);
       assert.equal(message.split(`</${tag}>`).length, 2, `${tag} closes`);
@@ -71,6 +71,5 @@ test('every evidence block oversized at once still leaves the requirements and t
    assert.doesNotMatch(message, /PRIOR_START/);
    assert.match(message, /Your earlier work on this issue was cut to \d+ of \d+ characters, keeping the newest\./);
    assert.match(message, /MERGE_REQUIREMENT/);
-   assert.match(message, /Reporting your result/);
-   assert.match(message, /Delivering your work/);
+   assert.match(message, /Your handoff: write it with write_file at \.handoffs\/L42-7/);
 });

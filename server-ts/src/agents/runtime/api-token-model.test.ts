@@ -249,17 +249,225 @@ test('Amazon Bedrock calls Converse in the key’s Region with the key as a bear
    );
    assert.doesNotMatch(request.url, /secret/);
    assert.equal(request.headers.authorization, `Bearer ${TOKEN}`);
-   assert.deepEqual(request.body.system, [{ text: 'Be brief.' }]);
+   // Claude caches: a cache point after the system prompt, after the tools,
+   // and at the end of the conversation.
+   assert.deepEqual(request.body.system, [{ text: 'Be brief.' }, { cachePoint: { type: 'default' } }]);
    assert.deepEqual(request.body.inferenceConfig, { maxTokens: 512 });
    assert.deepEqual(request.body.messages, [
       { role: 'user', content: [{ text: 'list' }] },
       { role: 'assistant', content: [{ toolUse: { toolUseId: 'call_1', name: 'list_tasks', input: { status: 'todo' } } }] },
-      { role: 'user', content: [{ toolResult: { toolUseId: 'call_1', content: [{ text: 'none' }], status: 'success' } }] },
+      {
+         role: 'user',
+         content: [
+            { toolResult: { toolUseId: 'call_1', content: [{ text: 'none' }], status: 'success' } },
+            { cachePoint: { type: 'default' } },
+         ],
+      },
    ]);
    assert.deepEqual(request.body.toolConfig, {
-      tools: [{ toolSpec: { name: 'list_tasks', description: 'List tasks', inputSchema: { json: { type: 'object', properties: {} } } } }],
+      tools: [
+         { toolSpec: { name: 'list_tasks', description: 'List tasks', inputSchema: { json: { type: 'object', properties: {} } } } },
+         { cachePoint: { type: 'default' } },
+      ],
       toolChoice: { any: {} },
    });
+});
+
+test('Amazon Bedrock defaults its output ceiling and sends no cache point to a model without caching', () => {
+   const request = buildRequest(
+      { runtimeId: 'bedrock', model: 'mistral.mistral-large-2407-v1:0', token: TOKEN, region: 'us-west-2' },
+      [user('hi')],
+      { systemPrompt: 'Be brief.', toolSpecs: [{ name: 'probe', description: 'probe' }] }
+   );
+   assert.deepEqual(request.body.inferenceConfig, { maxTokens: 32_000 });
+   assert.deepEqual(request.body.system, [{ text: 'Be brief.' }]);
+   assert.equal(JSON.stringify(request.body).includes('cachePoint'), false);
+   // Nova caches the system prompt and the messages, not the tools.
+   const nova = buildRequest(
+      { runtimeId: 'bedrock', model: 'us.amazon.nova-pro-v1:0', token: TOKEN, region: 'us-east-1' },
+      [user('hi')],
+      { systemPrompt: 'Be brief.', toolSpecs: [{ name: 'probe', description: 'probe' }] }
+   );
+   const tools = (nova.body.toolConfig as { tools: unknown[] }).tools;
+   assert.equal(tools.length, 1);
+   assert.deepEqual(nova.body.system, [{ text: 'Be brief.' }, { cachePoint: { type: 'default' } }]);
+});
+
+test('Amazon Bedrock sends no cache point to a Claude model older than 3.5 Haiku and 3.7 Sonnet', () => {
+   for (const model of ['anthropic.claude-3-sonnet-20240229-v1:0', 'us.anthropic.claude-3-5-sonnet-20240620-v1:0', 'anthropic.claude-v2:1']) {
+      const request = buildRequest({ runtimeId: 'bedrock', model, token: TOKEN, region: 'us-east-1' }, [user('hi')], { systemPrompt: 'Be brief.' });
+      assert.equal(JSON.stringify(request.body).includes('cachePoint'), false, model);
+   }
+   for (const model of ['us.anthropic.claude-3-5-haiku-20241022-v1:0', 'us.anthropic.claude-3-7-sonnet-20250219-v1:0', 'us.anthropic.claude-opus-4-1-20250805-v1:0']) {
+      const request = buildRequest({ runtimeId: 'bedrock', model, token: TOKEN, region: 'us-east-1' }, [user('hi')], { systemPrompt: 'Be brief.' });
+      assert.equal(JSON.stringify(request.body).includes('cachePoint'), true, model);
+   }
+});
+
+test('Amazon Bedrock declares the history’s tools when a turn offers none', () => {
+   const request = buildRequest(
+      { runtimeId: 'bedrock', model: 'us.anthropic.claude-sonnet-4-6', token: TOKEN, region: 'us-east-1' },
+      [user('list'), assistantTools('list_tasks', 'call_1', { status: 'todo' }), toolResult('call_1', '')]
+   );
+   const config = request.body.toolConfig as { tools: Array<Record<string, unknown>>; toolChoice?: unknown };
+   assert.deepEqual(config.tools, [
+      {
+         toolSpec: {
+            name: 'list_tasks',
+            description: 'A tool used earlier in this conversation.',
+            inputSchema: { json: { type: 'object', properties: {} } },
+         },
+      },
+   ]);
+   assert.equal(config.toolChoice, undefined);
+   // An empty tool result is never a blank text block.
+   const messages = request.body.messages as Array<{ content: Array<Record<string, unknown>> }>;
+   const result = messages.at(-1)?.content[0]?.toolResult as { content: unknown[] };
+   assert.deepEqual(result.content, [{ text: '(no output)' }]);
+   // No tool blocks, no toolConfig.
+   const plain = buildRequest(
+      { runtimeId: 'bedrock', model: 'us.anthropic.claude-sonnet-4-6', token: TOKEN, region: 'us-east-1' },
+      [user('hi'), Message.fromMessageData({ role: 'assistant', content: [{ text: '   ' }] }), user('again')]
+   );
+   assert.equal('toolConfig' in plain.body, false);
+   // A whitespace-only text block is dropped, not sent.
+   assert.equal(JSON.stringify(plain.body.messages).includes('"   "'), false);
+});
+
+test('image blocks pass through to Bedrock and Anthropic', () => {
+   const png = Buffer.from('fake-png').toString('base64');
+   const shot = Message.fromMessageData({
+      role: 'user',
+      content: [
+         {
+            toolResult: {
+               toolUseId: 'call_1',
+               status: 'success',
+               content: [{ text: 'screenshot' }, { image: { format: 'png', source: { bytes: new Uint8Array(Buffer.from('fake-png')) } } }],
+            },
+         },
+      ],
+   });
+   const history = [user('look'), assistantTools('check_page', 'call_1', { status: 'x' }), shot];
+   const bedrock = buildRequest({ runtimeId: 'bedrock', model: 'us.anthropic.claude-sonnet-4-6', token: TOKEN, region: 'us-east-1' }, history);
+   const bedrockResult = (bedrock.body.messages as Array<{ content: Array<Record<string, unknown>> }>).at(-1)?.content[0]
+      ?.toolResult as { content: unknown[] };
+   assert.deepEqual(bedrockResult.content, [{ text: 'screenshot' }, { image: { format: 'png', source: { bytes: png } } }]);
+   const anthropic = buildRequest({ runtimeId: 'anthropic', model: 'claude-sonnet-4-6', token: TOKEN }, history);
+   const anthropicResult = (anthropic.body.messages as Array<{ content: Array<Record<string, unknown>> }>).at(-1)?.content[0];
+   assert.deepEqual(anthropicResult?.content, [
+      { type: 'text', text: 'screenshot' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: png } },
+   ]);
+});
+
+test('Anthropic marks three cache breakpoints: system, last tool, end of conversation', () => {
+   const request = buildRequest(
+      { runtimeId: 'anthropic', model: 'claude-sonnet-4-6', token: TOKEN },
+      [user('list'), assistantTools('list_tasks', 'call_1', { status: 'todo' }), toolResult('call_1', 'none')],
+      {
+         systemPrompt: 'Be brief.',
+         toolSpecs: [
+            { name: 'a', description: 'a' },
+            { name: 'list_tasks', description: 'List tasks' },
+         ],
+      }
+   );
+   assert.equal(request.body.max_tokens, 32_000);
+   assert.deepEqual(request.body.system, [{ type: 'text', text: 'Be brief.', cache_control: { type: 'ephemeral' } }]);
+   const tools = request.body.tools as Array<Record<string, unknown>>;
+   assert.equal('cache_control' in (tools[0] ?? {}), false);
+   assert.deepEqual(tools[1]?.cache_control, { type: 'ephemeral' });
+   const messages = request.body.messages as Array<{ content: Array<Record<string, unknown>> }>;
+   assert.deepEqual(messages.at(-1)?.content.at(-1)?.cache_control, { type: 'ephemeral' });
+   assert.equal(JSON.stringify(request.body).split('cache_control').length - 1, 3);
+});
+
+test('cache writes are read beside cache reads', () => {
+   const anthropic = readReply('anthropic', {
+      content: [{ type: 'text', text: 'ok' }],
+      stop_reason: 'end_turn',
+      usage: { input_tokens: 3, output_tokens: 2, cache_read_input_tokens: 5, cache_creation_input_tokens: 7 },
+   });
+   assert.deepEqual(anthropic.usage, { inputTokens: 3, outputTokens: 2, cacheReadInputTokens: 5, cacheWriteInputTokens: 7 });
+   const bedrock = readReply('bedrock', {
+      output: { message: { content: [{ text: 'ok' }] } },
+      stopReason: 'end_turn',
+      usage: { inputTokens: 3, outputTokens: 2, cacheReadInputTokens: 0, cacheWriteInputTokens: 9 },
+   });
+   assert.deepEqual(bedrock.usage, { inputTokens: 3, outputTokens: 2, cacheWriteInputTokens: 9 });
+});
+
+test('each provider’s output-ceiling stop reads as truncated', () => {
+   assert.equal(readReply('bedrock', { output: { message: { content: [{ text: 'x' }] } }, stopReason: 'max_tokens' }).truncated, true);
+   assert.equal(readReply('bedrock', { output: { message: { content: [{ text: 'x' }] } }, stopReason: 'end_turn' }).truncated, false);
+   assert.equal(readReply('anthropic', { content: [{ type: 'text', text: 'x' }], stop_reason: 'max_tokens' }).truncated, true);
+   assert.equal(readReply('xai', { choices: [{ finish_reason: 'length', message: { content: 'x' } }] }).truncated, true);
+   assert.equal(readReply('lmstudio', { choices: [{ finish_reason: 'stop', message: { content: 'x' } }] }).truncated, false);
+   assert.equal(readReply('openai', { output: [], incomplete_details: { reason: 'max_output_tokens' } }).truncated, true);
+   assert.equal(readReply('gemini', { candidates: [{ finishReason: 'MAX_TOKENS', content: { parts: [{ text: 'x' }] } }] }).truncated, true);
+});
+
+test('a truncated reply stops with maxTokens, and cache writes reach the usage event', async () => {
+   const model = new ApiTokenModel({
+      runtimeId: 'bedrock',
+      model: 'us.anthropic.claude-sonnet-4-6',
+      token: TOKEN,
+      region: 'us-east-1',
+      fetchImpl: async () =>
+         new Response(
+            JSON.stringify({
+               output: { message: { content: [{ toolUse: { toolUseId: 't1', name: 'probe', input: {} } }] } },
+               stopReason: 'max_tokens',
+               usage: { inputTokens: 1, outputTokens: 2, cacheWriteInputTokens: 4 },
+            }),
+            { status: 200 }
+         ),
+   });
+   const events = [];
+   for await (const event of model.stream([user('hi')])) events.push(event);
+   const stop = events.find((event) => event.type === 'modelMessageStopEvent');
+   assert.ok(stop && 'stopReason' in stop);
+   assert.equal(stop.stopReason, 'maxTokens');
+   const usage = events.find((event) => event.type === 'modelMetadataEvent');
+   assert.ok(usage && 'usage' in usage);
+   assert.equal(usage.usage?.cacheWriteInputTokens, 4);
+});
+
+test('a lost connection keeps its cause and is transient; a throttle and a 5xx are transient; a 400 is not', async () => {
+   const drain = async (model: ApiTokenModel) => {
+      for await (const _event of model.stream([user('hi')])) {
+         // Drain.
+      }
+   };
+   const reset = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+   const lost = new ApiTokenModel({
+      runtimeId: 'anthropic',
+      model: 'claude-sonnet-4-6',
+      token: TOKEN,
+      fetchImpl: async () => {
+         throw new TypeError('fetch failed', { cause: reset });
+      },
+   });
+   await assert.rejects(drain(lost), (error: unknown) => {
+      assert.ok(error instanceof ApiTokenCallError);
+      assert.equal(error.transient, true);
+      assert.ok(error.cause instanceof TypeError);
+      return true;
+   });
+   for (const [status, transient] of [[429, true], [500, true], [503, true], [529, true], [400, false]] as const) {
+      const model = new ApiTokenModel({
+         runtimeId: 'anthropic',
+         model: 'claude-sonnet-4-6',
+         token: TOKEN,
+         fetchImpl: async () => new Response('{"error":{"message":"nope"}}', { status }),
+      });
+      await assert.rejects(drain(model), (error: unknown) => {
+         assert.ok(error instanceof ApiTokenCallError);
+         assert.equal(error.transient, transient, String(status));
+         return true;
+      });
+   }
 });
 
 test('Amazon Bedrock escapes a model ARN and refuses a missing Region', () => {

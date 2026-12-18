@@ -215,6 +215,15 @@ export function recallPrompt(events: RecalledEvent[]): string | null {
    ].join('\n');
 }
 
+/**
+ * Prior work for a run's prompt: the recalled history, unless the run already
+ * carries a transcript. That transcript is the same runs, turn by turn, and
+ * the model was paying for the history twice.
+ */
+export function priorWorkPrompt(events: RecalledEvent[], transcript: readonly unknown[]): string | null {
+   return transcript.length > 0 ? null : recallPrompt(events);
+}
+
 const ROLE_LABELS: Record<RecalledEvent['role'], string> = {
    ASSISTANT: 'you',
    USER: 'the task',

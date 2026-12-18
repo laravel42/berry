@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Message, TextBlock, tool, type Agent } from '@strands-agents/sdk';
+import { Message, TextBlock, ToolResultBlock, ToolUseBlock, tool, type Agent } from '@strands-agents/sdk';
 import { z } from 'zod';
-import { buildRunAgent, DeepCutConversationManager, WINDOW_SIZE } from './agent.ts';
+import { buildRunAgent, DeepCutConversationManager, FULL_RESULT_MESSAGES, pinnedUserMessage, stubOldToolResults, unpinAll, WINDOW_SIZE } from './agent.ts';
 import { ScriptedModel, call, say } from './scripted-model.ts';
 
 /**
@@ -107,4 +107,80 @@ test('a proactive cut keeps the newest half, so the cached prefix changes once, 
    const sdk = { messages: conversation() } as unknown as Agent;
    new DeepCutConversationManager({ windowSize: WINDOW_SIZE }).reduce({ agent: sdk, model: {} as never, error: new Error('overflow') as never });
    assert.ok(sdk.messages.length >= 36);
+});
+
+/** Every toolResult in a batch follows its toolUse, and the batch opens on a plain user turn. */
+function assertPaired(batch: Message[]) {
+   const seen = new Set<string>();
+   for (const message of batch) {
+      for (const block of message.content) {
+         if (block.type === 'toolUseBlock') seen.add(block.toolUseId);
+         if (block.type === 'toolResultBlock') assert.ok(seen.has(block.toolUseId), `orphan result ${block.toolUseId}`);
+      }
+   }
+   assert.equal(batch[0]?.role, 'user');
+   assert.ok(!batch[0]!.content.some((block) => block.type === 'toolResultBlock'), 'the batch opens on a tool result');
+}
+
+test('the task message survives every cut, at the head of a conversation whose tool pairs stay intact', async () => {
+   const turns = Array.from({ length: 150 }, (_, n) =>
+      call('echo', { n }, { inputTokens: 40 * (n + 1), outputTokens: 5 })
+   );
+   const model = new ScriptedModel([...turns, say('done')], { contextWindowLimit: 3_000 });
+   const agent = spec(model);
+   await agent.invoke([pinnedUserMessage('THE TASK')]);
+   const last = model.received.at(-1)!;
+   // The window did cut: the earliest tool calls are gone.
+   assert.ok(last.length < 150, `kept ${last.length}`);
+   assert.equal((last[0]!.content[0] as TextBlock).text, 'THE TASK');
+   assertPaired(last);
+});
+
+test('a warm conversation unpins its earlier task, so only the current one is kept', () => {
+   const messages = [
+      new Message({ role: 'user', content: [new TextBlock('old task')], metadata: { custom: { pinned: true, other: 1 } } }),
+      new Message({ role: 'assistant', content: [new TextBlock('done')] }),
+   ];
+   unpinAll(messages);
+   assert.equal(messages[0]!.metadata?.custom?.pinned, undefined);
+   assert.equal(messages[0]!.metadata?.custom?.other, 1);
+});
+
+test('at a cut, long tool results older than the newest turns become stubs that keep their pairing', () => {
+   const long = 'x'.repeat(5_000);
+   const messages: Message[] = [new Message({ role: 'user', content: [new TextBlock('task')] })];
+   for (let n = 0; n < 30; n += 1) {
+      messages.push(new Message({ role: 'assistant', content: [new ToolUseBlock({ name: 'read_file', toolUseId: `t${n}`, input: { n } })] }));
+      messages.push(new Message({ role: 'user', content: [new ToolResultBlock({ toolUseId: `t${n}`, status: 'success', content: [new TextBlock(long)] })] }));
+   }
+   const stubbed = stubOldToolResults(messages);
+   assert.ok(stubbed > 0);
+   const result = (index: number) => messages[index]!.content[0] as ToolResultBlock;
+   assert.match((result(2).content[0] as TextBlock).text, /output of read_file omitted/);
+   assert.equal(result(2).toolUseId, 't0');
+   assert.equal(result(2).status, 'success');
+   // The newest turns are whole.
+   assert.equal((result(messages.length - 1).content[0] as TextBlock).text, long);
+   assert.equal((result(messages.length - FULL_RESULT_MESSAGES + 1).content[0] as TextBlock).text, long);
+   // The task is untouched, and a second pass changes nothing.
+   assert.equal((messages[0]!.content[0] as TextBlock).text, 'task');
+   assert.equal(stubOldToolResults(messages), 0);
+});
+
+test('a proactive cut stubs what it keeps of old tool output; an overflow cut is left to the SDK', () => {
+   const long = 'y'.repeat(2_000);
+   const conversation = () => {
+      const messages: Message[] = [new Message({ role: 'user', content: [new TextBlock('task')], metadata: { custom: { pinned: true } } })];
+      for (let n = 0; n < 40; n += 1) {
+         messages.push(new Message({ role: 'assistant', content: [new ToolUseBlock({ name: 'run_command', toolUseId: `c${n}`, input: {} })] }));
+         messages.push(new Message({ role: 'user', content: [new ToolResultBlock({ toolUseId: `c${n}`, status: 'success', content: [new TextBlock(long)] })] }));
+      }
+      return messages;
+   };
+   const agent = { messages: conversation() } as unknown as Agent;
+   assert.equal(new DeepCutConversationManager({ windowSize: WINDOW_SIZE }).reduce({ agent, model: {} as never }), true);
+   assert.equal((agent.messages[0]!.content[0] as TextBlock).text, 'task');
+   assertPaired(agent.messages);
+   const stubs = agent.messages.filter((message) => JSON.stringify(message.content).includes('omitted to save room')).length;
+   assert.ok(stubs > 0 && stubs <= agent.messages.length - FULL_RESULT_MESSAGES, `stubs ${stubs}`);
 });

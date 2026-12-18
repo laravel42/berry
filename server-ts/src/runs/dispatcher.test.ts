@@ -4,6 +4,7 @@ import { after, before, beforeEach, describe, test } from 'node:test';
 import { closeDatabase, openDatabase, type Sql } from '../db/pool.ts';
 import { Detached, Dispatcher, type Executor } from './dispatcher.ts';
 import { RunRepository } from './repository.ts';
+import { RunLedger } from './ledger.ts';
 import { deleteWorkspaceAgents } from '../test-support/protected-agents.ts';
 
 /**
@@ -368,6 +369,7 @@ describe('run dispatcher', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
          UPDATE runs
             SET status = 'running', dispatch_state = 'streaming',
                 started_at = now() - interval '10 minutes',
+                last_event_at = NULL,
                 dispatch_lease_until = now() + interval '1 minute'
           WHERE id = ${run.id}`;
       const dispatcher = build(sql, { execute: () => new Promise<unknown>(() => {}) }, { silentMs: 5 * 60_000 });
@@ -392,6 +394,26 @@ describe('run dispatcher', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
       const dispatcher = build(sql, { execute: () => new Promise<unknown>(() => {}) }, { silentMs: 5 * 60_000 });
       await dispatcher.sweep();
       assert.equal((await runs.get(run.id)).status, 'running');
+      await dispatcher.stop();
+   });
+
+   test('a claimed run whose runtime only beats progress is left alone past the silence window', async () => {
+      // A thirty-minute test suite prints nothing the stream carries. The
+      // runtime's progress beat moves last_event_at without writing an event.
+      const run = await admit(runs, fixture, issueId);
+      await sql`
+         UPDATE runs
+            SET status = 'running', dispatch_state = 'streaming',
+                started_at = now() - interval '10 minutes',
+                last_event_at = now() - interval '10 minutes',
+                dispatch_lease_until = now() + interval '1 minute'
+          WHERE id = ${run.id}`;
+      await new RunLedger({ sql }).appendProgress(run.id);
+      const dispatcher = build(sql, { execute: () => new Promise<unknown>(() => {}) }, { silentMs: 5 * 60_000 });
+      await dispatcher.sweep();
+      assert.equal((await runs.get(run.id)).status, 'running');
+      const [events] = await sql`SELECT count(*)::int AS n FROM run_events WHERE run_id = ${run.id} AND event_type <> 'run.queued'`;
+      assert.equal(events?.n, 0);
       await dispatcher.stop();
    });
 

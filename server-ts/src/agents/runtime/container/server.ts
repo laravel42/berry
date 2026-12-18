@@ -5,7 +5,7 @@ import {
    runtimeControlRequestSchema,
    taskEnvelopeSchema,
 } from '../../../runtime/envelope.ts';
-import { encodeLifecycle } from '../../../runtime/lifecycle.ts';
+import { encodeLifecycle, isProgress } from '../../../runtime/lifecycle.ts';
 import { handleInvocation, type HandlerDeps } from './handler.ts';
 import { RunJournals } from './journal.ts';
 import { handleRuntimeControl } from '../adapters/control.ts';
@@ -189,7 +189,10 @@ export function createRuntimeServer(
                   (event) => {
                      touch();
                      const frame = encodeLifecycle(event);
-                     journals.append(envelope.runId, frame);
+                     // A heartbeat is liveness for this connection only: kept
+                     // out of the journal, so a resume's frame count never
+                     // includes it.
+                     if (!isProgress(event)) journals.append(envelope.runId, frame);
                      if (!response.writableEnded && !response.destroyed) response.write(frame);
                   },
                   deps,

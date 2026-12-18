@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, readdir, readFile, writeFile, rm } from 'node:fs/promis
 import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { LocalSession } from './local-session.ts';
-import { candidateOverLimit, candidateTooLarge, isCoreDump, isInstalledPath, isLeftoverFile, snapshotRepository, toolchainPins } from './snapshot-repository.ts';
+import { candidateOverLimit, candidateTooLarge, isCoreDump, isInstalledPath, isLeftoverFile, snapshotRepository, toolchainPins, writeLimited } from './snapshot-repository.ts';
 import { CANDIDATE_MAX_BYTES, CANDIDATE_MAX_DELETED, CANDIDATE_MAX_WRITTEN, taskDeliverySchema } from '../../../runtime/lifecycle.ts';
 import { withHandoffFile } from '../../../runs/handoff.ts';
 import { sampleEnvelope } from '../../../runtime/envelope.test.ts';
@@ -266,4 +266,49 @@ test('the handoff note is still added to a candidate that deletes thousands of f
    const files = withHandoffFile(deletions, '.handoffs/B-1 - task\n\nDone.\n');
    assert.equal(files.length, 2501);
    assert.ok(files.some((file) => file.path.startsWith('.handoffs/')));
+});
+
+test('an archive is written to disk as it arrives, and one past the limit is refused and removed', async (t) => {
+   const root = await mkdtemp(join(tmpdir(), 'berry-snapshot-test-'));
+   t.after(() => rm(root, { recursive: true, force: true }));
+   const path = join(root, 'archive.tar.gz');
+   assert.equal(await writeLimited(new Response('abcdef').body!, path, 10), 6);
+   assert.equal(await readFile(path, 'utf8'), 'abcdef');
+   await assert.rejects(writeLimited(new Response('x'.repeat(11)).body!, join(root, 'big.tar.gz'), 10), /snapshot limit/);
+   await assert.rejects(readFile(join(root, 'big.tar.gz')));
+});
+
+test('with a dependency cache, another session of the same repository and lockfile starts with its dependencies', async (t) => {
+   const root = await mkdtemp(join(tmpdir(), 'berry-snapshot-test-'));
+   t.after(() => rm(root, { recursive: true, force: true }));
+   const cacheDir = join(root, 'cache');
+   const first = new LocalSession({ id: 'one', root: join(root, 'one') });
+   const second = new LocalSession({ id: 'two', root: join(root, 'two') });
+   await mkdir(join(root, 'source'), { recursive: true });
+   await writeFile(join(root, 'source', 'package.json'), '{}');
+   await writeFile(join(root, 'source', 'package-lock.json'), '{"lockfileVersion":3}');
+   const path = join(root, 'archive.tar.gz');
+   assert.equal((await first.exec(`tar -czf ${shellQuote(path)} -C ${shellQuote(root)} source`)).exitCode, 0);
+   const archive = await readFile(path);
+   const repository = snapshotRepository({ fetch: (async () => new Response(archive)) as typeof fetch, dependencyCacheDir: cacheDir });
+   const envelope = sampleEnvelope({ berry: { apiUrl: 'https://berry.test', token: 'scoped-task-token' }, repo: {
+      fullName: 'berry/app', branch: 'agent/task', baseBranch: 'main', snapshotCommit: 'a'.repeat(40),
+      credential: { username: '', password: '' }, verifyCommands: [], issueReference: 'B-1', issueTitle: 'Test',
+   } });
+
+   const checkout = await repository.prepare({ envelope, session: first, warm: false, emit: () => {} });
+   assert.ok(checkout);
+   await mkdir(join(checkout, 'node_modules', 'left-pad'), { recursive: true });
+   await writeFile(join(checkout, 'node_modules', 'left-pad', 'index.js'), 'pad');
+   await repository.deliver({ envelope, session: first, directory: checkout, summary: 'done', emit: () => {} });
+   // Stored in the background, after the delivery.
+   for (let attempt = 0; attempt < 50 && (await readdir(cacheDir).catch(() => [] as string[])).filter((name) => !name.startsWith('.')).length === 0; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+   }
+
+   const other = await repository.prepare({ envelope, session: second, warm: false, emit: () => {} });
+   assert.ok(other);
+   assert.equal(await readFile(join(other, 'node_modules', 'left-pad', 'index.js'), 'utf8'), 'pad');
+   const delivery = await repository.deliver({ envelope, session: second, directory: other, summary: 'done', emit: () => {} });
+   assert.deepEqual(delivery?.candidate, [], 'restored dependencies are not the work');
 });

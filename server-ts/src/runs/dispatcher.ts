@@ -44,6 +44,9 @@ const LEASE_MS = 60_000;
  * deltas, so five minutes without a single event means the stream is dead.
  */
 const SILENT_MS = 5 * 60_000;
+// A quiet command or verification step is not silence: the runtime beats
+// every 30 seconds while one runs (`task.progress`), and the executor moves
+// `runs.last_event_at` on each beat.
 
 /** Renewed well inside the lease, so one slow beat is not a lost run. */
 const HEARTBEAT_MS = 15_000;
@@ -89,7 +92,7 @@ export interface DispatcherOptions {
     * Slots kept for interactive runs: single model calls (`kind: 'completion'`)
     * and chat replies. They do not count against `concurrency`, because a
     * person is waiting on them and a task run can hold a slot for an hour.
-    * Defaults to 2.
+    * Defaults to 4 (`BERRY_INTERACTIVE_CONCURRENCY`).
     */
    interactiveConcurrency?: number;
    pollMs?: number;
@@ -162,7 +165,7 @@ export class Dispatcher {
       this.#executor = options.executor;
       this.#logger = options.logger;
       this.#concurrency = Math.max(1, options.concurrency ?? 2);
-      this.#interactiveConcurrency = Math.max(1, options.interactiveConcurrency ?? 2);
+      this.#interactiveConcurrency = Math.max(1, options.interactiveConcurrency ?? 4);
       this.#pollMs = options.pollMs ?? POLL_MS;
       this.#leaseMs = options.leaseMs ?? LEASE_MS;
       this.#heartbeatMs = options.heartbeatMs ?? HEARTBEAT_MS;
@@ -447,8 +450,8 @@ export class Dispatcher {
     * The silent check exists because the heartbeat renews the lease for as long
     * as the executor is awaiting the runtime stream: a runtime that stops
     * responding keeps a fresh lease forever, and lease expiry alone would
-    * never reap it. A claimed run with no `run_events` row (or none newer than
-    * `silentMs`) is treated as abandoned.
+    * never reap it. A claimed run with no `run_events` row and no progress
+    * beat newer than `silentMs` (`runs.last_event_at`) is treated as abandoned.
     *
     * Retryable, and phrased for whoever reads it on the task: nothing about
     * the work was wrong, the process doing it went away.
@@ -461,10 +464,11 @@ export class Dispatcher {
             AND NOT EXISTS (SELECT 1 FROM ai_runtime_connections c WHERE c.id = runs.ai_runtime_connection_id AND c.metadata ? 'companionId')
             AND (
                dispatch_lease_until < now()
-               OR COALESCE(
-                    (SELECT max(occurred_at) FROM run_events WHERE run_id = runs.id),
-                    runs.started_at
-                  ) < now() - ${`${this.#silentMs} milliseconds`}::interval
+               -- Kept on the row (migration 267): every event moves it, and
+               -- so does a runtime's progress beat during a quiet command.
+               -- Reading max(occurred_at) here scanned each run's whole log.
+               OR COALESCE(runs.last_event_at, runs.started_at)
+                  < now() - ${`${this.#silentMs} milliseconds`}::interval
             )
             ${this.#scope('runs')}
           LIMIT 20`;

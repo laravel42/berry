@@ -200,6 +200,14 @@ export const taskModelResponseSchema = z.object({
 export const lifecycleEventSchema = z.discriminatedUnion('type', [
    z.object({ type: z.literal('task.started') }),
    /**
+    * The runtime is still working on something that writes nothing for a
+    * while: a quiet build, a test suite, the verification step. Sent about
+    * every 30 seconds while one runs, so the run is not failed as idle. Not a
+    * step of the run: never journaled, never counted in the stream cursor,
+    * never recorded as an event. See `encodeLifecycle` for its wire form.
+    */
+   z.object({ type: z.literal('task.progress') }),
+   /**
     * The text just handed to the model. A system prompt and a user turn are
     * separate events. The server log keeps them; the ledger does not.
     */
@@ -236,9 +244,24 @@ export class LifecycleStreamError extends Error {
    override readonly name = 'LifecycleStreamError';
 }
 
-/** One SSE frame. The payload is the whole event, so a frame stands alone. */
+/** The SSE event name a progress heartbeat travels under. */
+export const PROGRESS_EVENT = 'task.progress';
+
+/**
+ * One SSE frame. The payload is the whole event, so a frame stands alone.
+ *
+ * A progress heartbeat is an `event:` line with no data. A reader that
+ * predates it dispatches nothing for a frame without data, exactly as for a
+ * keepalive comment, so a new runtime never fails an older server's run.
+ */
 export function encodeLifecycle(event: LifecycleEvent): string {
+   if (event.type === 'task.progress') return `event: ${PROGRESS_EVENT}\n\n`;
    return `data: ${JSON.stringify(event)}\n\n`;
+}
+
+/** A heartbeat, which is liveness only: it ends nothing and is never journaled. */
+export function isProgress(event: LifecycleEvent): boolean {
+   return event.type === 'task.progress';
 }
 
 export function isTerminal(event: LifecycleEvent): boolean {
@@ -282,7 +305,10 @@ function decodeFrame(frame: string): LifecycleEvent | null {
       .filter((line) => line.startsWith('data:'))
       .map((line) => line.slice(5).replace(/^ /, ''))
       .join('\n');
-   if (data === '') return null;
+   if (data === '') {
+      const named = frame.split('\n').some((line) => line.replace(/^event:\s?/, '') === PROGRESS_EVENT && line.startsWith('event:'));
+      return named ? { type: 'task.progress' } : null;
+   }
    let parsed: unknown;
    try {
       parsed = JSON.parse(data);

@@ -31,3 +31,11 @@ export function readSkillTool(skills: Array<{ name: string; files: Array<{ path:
       },
    });
 }
+
+/**
+ * `read_skill`, only for an agent that carries a skill: offered to one with
+ * none, it cost its schema on every step and could only answer "no skills".
+ */
+export function skillTools(skills: Array<{ name: string; files: Array<{ path: string; content: string }> }>): Tool[] {
+   return skills.length > 0 ? [readSkillTool(skills)] : [];
+}

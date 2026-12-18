@@ -331,6 +331,19 @@ export class RunLedger {
       );
    }
 
+   /**
+    * The run is still working on something quiet — a build, a test suite, the
+    * verification step. Not an event: it only moves `runs.last_event_at`, the
+    * liveness the dispatcher's sweep reads (migration 267), so a long command
+    * that prints nothing is not swept as a dead stream, and the run's log is
+    * not filled with "still here". A finished run is left as it is.
+    */
+   async appendProgress(runId: string): Promise<void> {
+      await this.sql`
+         UPDATE runs SET last_event_at = GREATEST(COALESCE(last_event_at, now()), now())
+          WHERE id = ${runId} AND status IN ('queued', 'running')`;
+   }
+
    /** Only the tool's name and call id. Arguments are never recorded. */
    /**
     * The model is reasoning before it answers: how many characters, not the

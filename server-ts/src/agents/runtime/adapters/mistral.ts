@@ -28,22 +28,95 @@ import {
 const BRIDGE = fileURLToPath(new URL('./kiro-mcp-bridge.ts', import.meta.url));
 
 /**
- * Vibe built-in tools that can change the repository or reach the network.
- * Disabled via `--disabled-tools` so a run can only touch the repository
- * through Berry's admitted MCP tools. Read-only tools (read_file, grep)
- * are also disabled: Berry's MCP server serves them under the native names.
+ * The only tools a Vibe run may have: Berry's MCP server's. Vibe names an MCP
+ * tool `<server>_<tool>` (`berry_read_file`), and its unified harness groups
+ * them as `mcp_<server>.<tool>`; both forms are listed. `--enabled-tools` in
+ * headless mode disables every other tool, so a built-in Vibe adds in a later
+ * release (as `process_start` and `agents_spawn` were) is off by default
+ * rather than auto-approved. This is an allowlist, and it is what makes
+ * `--approval-policy auto-approve` safe: only these tools are left to approve.
+ */
+export const MISTRAL_ENABLED_TOOLS = ['berry_*', 'mcp_berry*'] as const;
+
+/**
+ * Vibe's own built-ins, disabled by name as well, after the allowlist. Belt
+ * and braces: a Vibe build that ignored the allowlist still loses these.
+ * Berry's MCP server serves the useful ones (read_file, grep, bash…) under
+ * `berry_`-prefixed names, which none of these match.
  */
 export const MISTRAL_DISABLED_TOOLS = [
    'bash',
+   'bash_output',
+   'bash_stdin',
+   'bash_sessions',
+   'bash_log_file',
+   'experimental_bash',
    'git_bash',
+   'git_bash_output',
+   'git_bash_stdin',
+   'git_bash_sessions',
+   'git_bash_log_file',
    'powershell',
+   'powershell_output',
+   'powershell_stdin',
+   'powershell_sessions',
+   'powershell_log_file',
+   'windows_shell',
+   'process_start',
+   'run_typescript',
+   'read_file',
+   'grep',
    'write_file',
    'edit',
+   'search_replace',
+   'todo',
+   'web_fetch',
+   'web_search',
+   'connector_*',
+   'task',
+   'agents_spawn',
+   'skill',
+   'ask_user_question',
+] as const;
+
+/**
+ * Built-ins that run a command, write a file, start an agent or reach the
+ * network. If Vibe ever reports one of these running, the allowlist did not
+ * hold, and the run is stopped rather than left to finish: fail closed.
+ * Compared after `.` becomes `_` (`agents.spawn`, `process.start`).
+ */
+const MISTRAL_FORBIDDEN_RUNNING = new Set([
+   'bash',
+   'bash_stdin',
+   'experimental_bash',
+   'git_bash',
+   'git_bash_stdin',
+   'powershell',
+   'powershell_stdin',
+   'windows_shell',
+   'process_start',
+   'run_typescript',
+   'write_file',
+   'edit',
+   'search_replace',
    'web_fetch',
    'web_search',
    'task',
-   'skill',
-] as const;
+   'agents_spawn',
+]);
+
+/** Whether a tool Vibe reports running is one of its own forbidden built-ins. */
+export function mistralForbiddenTool(toolName: string): boolean {
+   return MISTRAL_FORBIDDEN_RUNNING.has(toolName.trim().toLowerCase().replaceAll('.', '_'));
+}
+
+/** Vibe's arguments that limit a run to Berry's MCP tools. */
+export function mistralToolArgs(): string[] {
+   return [
+      ...MISTRAL_ENABLED_TOOLS.flatMap((tool) => ['--enabled-tools', tool]),
+      ...MISTRAL_DISABLED_TOOLS.flatMap((tool) => ['--disabled-tools', tool]),
+   ];
+}
 
 const INHERITED = [
    'PATH',
@@ -96,9 +169,10 @@ export interface MistralAdapterOptions {
  * The CLI keeps its own login: OIDC device flow (`vibe` interactive first
  * run, or `vibe --setup` for API key), stored under `~/.vibe/`. Berry never
  * reads that store and never passes an API key. Berry writes a per-run
- * VIBE_HOME config that disables every built-in tool that can write, run a
- * command, or reach the network, and registers Berry's MCP server — so the
- * process may only call Berry tools.
+ * project config that enables only Berry's MCP tools (an allowlist, so every
+ * built-in, present or future, is off) and registers Berry's MCP server — so
+ * the process may only call Berry tools. A built-in seen running anyway stops
+ * the run.
  */
 export class MistralAgentAdapter implements AgentProcessAdapter {
    readonly identity = {
@@ -289,11 +363,12 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
          '--output', 'streaming',
          // Trust the working directory so its .vibe/config.toml is read.
          '--trust',
-         // Disable every built-in tool that can write, run a command, or
-         // reach the network. Only Berry's MCP tools remain.
-         ...MISTRAL_DISABLED_TOOLS.flatMap((tool) => ['--disabled-tools', tool]),
+         // Enable only Berry's MCP tools; in headless mode that disables
+         // every other tool. The built-ins are also disabled by name.
+         ...mistralToolArgs(),
          // In headless mode, unapproved tool calls are denied, not prompted.
-         // Berry's MCP tools are the only ones left enabled.
+         // The allowlist above leaves only Berry's MCP tools to approve, and
+         // Berry admits each call itself.
          '--approval-policy', 'auto-approve',
       ];
       if (model && model !== 'default') args.push('--model', model);
@@ -322,7 +397,11 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
             }
             for (const message of parsed.messages) input.emit(message);
             if (parsed.usage) input.emit(parsed.usage);
-            if (parsed.failure) throw new RuntimeAdapterError(parsed.failure.code, parsed.failure.message, parsed.failure.retryable);
+            if (parsed.failure) {
+               // Stop the CLI before reporting: a policy stop must not leave it running.
+               child.kill();
+               throw new RuntimeAdapterError(parsed.failure.code, parsed.failure.message, parsed.failure.retryable);
+            }
          }
          const exit = await child.exited;
          if (input.signal.aborted) {
@@ -349,7 +428,12 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
       await mkdir(dir, { recursive: true, mode: 0o700 });
       const argv = tomlArray([process.execPath, '--experimental-strip-types', BRIDGE, socketPath]);
       // Vibe expects [[mcp_servers]] with a `transport` discriminator field.
+      // The allowlist is written here as well as passed as flags, so a Vibe
+      // build that reads one and not the other still runs only Berry's tools.
       const toml = [
+         `enabled_tools = ${tomlArray([...MISTRAL_ENABLED_TOOLS])}`,
+         `disabled_tools = ${tomlArray([...MISTRAL_DISABLED_TOOLS])}`,
+         '',
          '[[mcp_servers]]',
          'name = "berry"',
          'transport = "stdio"',
@@ -487,7 +571,7 @@ interface ParsedLine {
    text: string;
    messages: LifecycleEvent[];
    usage: LifecycleEvent | null;
-   failure: { code: 'RUNTIME_ERROR' | 'QUOTA_EXHAUSTED'; message: string; retryable: boolean } | null;
+   failure: { code: 'RUNTIME_ERROR' | 'QUOTA_EXHAUSTED' | 'RUNTIME_PROTOCOL'; message: string; retryable: boolean } | null;
 }
 
 /**
@@ -497,7 +581,7 @@ interface ParsedLine {
  * - `reasoning` — model thinking
  * - `effect` — tool execution with `detail.toolName`, `state.status`
  */
-function readEvent(line: string, model: string): ParsedLine | null {
+export function readEvent(line: string, model: string): ParsedLine | null {
    let parsed: unknown;
    try {
       parsed = JSON.parse(line);
@@ -541,6 +625,19 @@ function readEvent(line: string, model: string): ParsedLine | null {
       const toolName = typeof detail.toolName === 'string' ? detail.toolName : '';
       const status = typeof state.status === 'string' ? state.status : '';
       const effectId = typeof record.id === 'string' ? record.id : '';
+      // A refused call (an unknown or disabled tool) is reported as failed and
+      // is fine. A forbidden built-in that runs or ran means the allowlist
+      // did not hold: stop the run.
+      if (toolName && status !== 'failed' && status !== 'error' && status !== 'rejected' && mistralForbiddenTool(toolName)) {
+         return {
+            sessionId, text: '', messages: [], usage: null,
+            failure: {
+               code: 'RUNTIME_PROTOCOL',
+               message: `Vibe ran its own \`${toolName.slice(0, 80)}\` tool, which Berry does not allow. The run was stopped. Update Vibe, or report this to Berry.`,
+               retryable: false,
+            },
+         };
+      }
       if (toolName && effectId) {
          if (status === 'completed' || status === 'success' || status === 'succeeded') {
             return {
