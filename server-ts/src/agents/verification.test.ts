@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { summarise, verify } from './verification.ts';
+import { isReadOnlyCheck, summarise, verify } from './verification.ts';
 import type { ExecOptions, ExecResult, ExecutionSession } from '../execution/driver.ts';
 
 /**
@@ -178,4 +178,46 @@ test('the summary reads as a reviewer would want it', () => {
 
 test('an empty report has nothing to say', () => {
    assert.equal(summarise({ passed: false, complete: true, durationMs: 0, results: [] }), '');
+});
+
+test('read-only checks next to each other run side by side; a test suite runs alone, in order', async () => {
+   const running = new Set<string>();
+   const overlaps: string[] = [];
+   const session = fakeSession(() => ({})).session;
+   session.exec = async (command: string) => {
+      for (const other of running) overlaps.push(`${other}|${command}`);
+      running.add(command);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      running.delete(command);
+      return { stdout: '', stderr: '', exitCode: 0 };
+   };
+   const report = await verify({ session, directory: '/w', commands: ['npm run lint', 'npm run typecheck', 'npm test', 'npx tsc --noEmit'] });
+   assert.deepEqual(report.results.map((result) => result.command), ['npm run lint', 'npm run typecheck', 'npm test', 'npx tsc --noEmit']);
+   assert.deepEqual(overlaps, ['npm run lint|npm run typecheck']);
+   assert.equal(report.passed, true);
+});
+
+test('only narrow, non-fixing checks count as read-only', () => {
+   assert.equal(isReadOnlyCheck('pnpm run typecheck'), true);
+   assert.equal(isReadOnlyCheck('npx tsc --noEmit -p .'), true);
+   assert.equal(isReadOnlyCheck('eslint src'), true);
+   assert.equal(isReadOnlyCheck('eslint --fix src'), false);
+   assert.equal(isReadOnlyCheck('npm test'), false);
+   assert.equal(isReadOnlyCheck('tsc -b'), false);
+   assert.equal(isReadOnlyCheck('npm run lint && npm run build'), false);
+   assert.equal(isReadOnlyCheck(`PATH="$PWD/node_modules/.bin:$PATH" sh -c 'tsc --noEmit'`), false);
+});
+
+test('a long verification beats progress until it ends', async () => {
+   let beats = 0;
+   const session = fakeSession(() => ({})).session;
+   session.exec = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 70));
+      return { stdout: '', stderr: '', exitCode: 0 };
+   };
+   await verify({ session, directory: '/w', commands: ['npm test'], onProgress: () => { beats += 1; }, progressIntervalMs: 15 });
+   assert.ok(beats >= 2, `beat ${beats} times`);
+   const after = beats;
+   await new Promise((resolve) => setTimeout(resolve, 40));
+   assert.equal(beats, after);
 });

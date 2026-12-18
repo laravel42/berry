@@ -1,6 +1,9 @@
-import { createHash } from 'node:crypto';
-import { mkdtemp, open, readdir, readFile, readlink, realpath, lstat, writeFile, rm } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { createWriteStream } from 'node:fs';
+import { cp, mkdir, mkdtemp, open, readdir, readFile, readlink, realpath, lstat, rename, rm, utimes } from 'node:fs/promises';
 import { join, resolve, relative, isAbsolute, sep } from 'node:path';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { shellQuote } from '../../checkout.ts';
 import { parseNumstat } from '../../delivery.ts';
 import { verify } from '../../verification.ts';
@@ -8,11 +11,49 @@ import { emitterSink } from './emitter.ts';
 import type { RepositoryStep } from './handler.ts';
 import type { LocalSession } from './local-session.ts';
 import { applyMergeOverlay } from './merge-overlay.ts';
-import { checkCommands, LOCKFILES, packageChecks, type PackageChecks, type PackageManager } from './package-checks.ts';
+import { checkCommands, LOCKFILES, readPackageChecks, type PackageChecks, type PackageManager } from './package-checks.ts';
 import { CANDIDATE_MAX_BYTES, CANDIDATE_MAX_DELETED, CANDIDATE_MAX_WRITTEN, type TaskDelivery } from '../../../runtime/lifecycle.ts';
 
+/** The largest repository archive a snapshot accepts. */
+export const MAX_SNAPSHOT_BYTES = 100 * 1024 * 1024;
+
+/**
+ * Writes a response body to `path`, refusing it once it passes `limit` bytes.
+ * Streamed to disk rather than gathered in memory: an archive near the limit
+ * held a hundred megabytes of buffers, then a hundred more to concatenate.
+ */
+export async function writeLimited(body: ReadableStream<Uint8Array>, path: string, limit: number): Promise<number> {
+   let size = 0;
+   const limiter = new Transform({
+      transform(chunk: Buffer, _encoding, done) {
+         size += chunk.byteLength;
+         if (size > limit) return done(new Error(`Repository archive exceeds the ${Math.round(limit / 1024 / 1024)} MiB snapshot limit`));
+         done(null, chunk);
+      },
+   });
+   try {
+      await pipeline(Readable.fromWeb(body as never), limiter, createWriteStream(path, { mode: 0o600 }));
+   } catch (error) {
+      await rm(path, { force: true });
+      throw error;
+   }
+   return size;
+}
+
 /** Fresh, credential-free snapshots. The control plane publishes the returned candidate. */
-export function snapshotRepository(options: { fetch?: typeof fetch } = {}): RepositoryStep {
+export function snapshotRepository(options: {
+   fetch?: typeof fetch;
+   /**
+    * A directory that outlives sessions, where installed dependencies are kept
+    * by repository and lockfile digest (`BERRY_DEPENDENCY_CACHE_DIR`). Null or
+    * empty turns the cache off; dependencies then only move within a session.
+    */
+   dependencyCacheDir?: string | null;
+} = {}): RepositoryStep {
+   const cacheDir = (options.dependencyCacheDir === undefined ? process.env.BERRY_DEPENDENCY_CACHE_DIR ?? '' : options.dependencyCacheDir ?? '').trim();
+   const cache = cacheDir === '' ? null : dependencyCache(cacheDir);
+   /** The cache key a checkout started with: what it may be stored under at delivery. */
+   const cacheKeys = new WeakMap<LocalSession, string>();
    const baselines = new WeakMap<LocalSession, string>();
    const merges = new WeakSet<LocalSession>();
    const packages = new WeakMap<LocalSession, PackageChecks>();
@@ -33,14 +74,7 @@ export function snapshotRepository(options: { fetch?: typeof fetch } = {}): Repo
             headers: { authorization: `Bearer ${envelope.berry.token}` }, redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(120_000)]) : AbortSignal.timeout(120_000),
          });
          if (!response.ok || !response.body) throw new Error(`Repository snapshot unavailable (${response.status})`);
-         const chunks: Uint8Array[] = [];
-         let size = 0;
-         for await (const chunk of response.body) {
-            size += chunk.byteLength;
-            if (size > 100 * 1024 * 1024) throw new Error('Repository archive exceeds the 100 MiB snapshot limit');
-            chunks.push(chunk);
-         }
-         await writeFile(archive, Buffer.concat(chunks));
+         await writeLimited(response.body, archive, MAX_SNAPSHOT_BYTES);
          await session.adopt(archive);
          try {
             const extract = await session.exec(`tar -xzf ${shellQuote(archive)} --strip-components=1 -C ${shellQuote(directory)}`, { cwd: directory });
@@ -50,9 +84,7 @@ export function snapshotRepository(options: { fetch?: typeof fetch } = {}): Repo
          if (result.exitCode !== 0) throw new Error('Could not initialize repository snapshot');
          baselines.set(session, result.stdout.trim());
          if (repo.verifyCommands.length === 0) {
-            const manifest = await readRegularFile(join(directory, 'package.json'));
-            const present = await Promise.all(LOCKFILES.map(async ([file]) => ((await readRegularFile(join(directory, file))) !== null ? file : null)));
-            const found = manifest === null ? null : packageChecks(manifest, present.filter((file): file is string => file !== null));
+            const found = await readPackageChecks(directory);
             if (found) packages.set(session, found);
          }
          // After the baseline, so the branch's side of a conflict-resolution
@@ -64,6 +96,17 @@ export function snapshotRepository(options: { fetch?: typeof fetch } = {}): Repo
          // After the baseline commit, so what is carried is never part of it.
          if (await carryDependencies(session, directory)) carried.add(session);
          else carried.delete(session);
+         // Across sessions, only when the operator gave the runtime a lasting
+         // directory: the same repository at the same lockfile installs the same tree.
+         cacheKeys.delete(session);
+         if (cache) {
+            const digest = await lockDigest(directory);
+            if (digest !== null) {
+               const key = dependencyKey(repo.fullName, digest);
+               cacheKeys.set(session, key);
+               if (!carried.has(session) && (await cache.restore(session, key, directory))) carried.add(session);
+            }
+         }
          await emitterSink(emit).appendRepositoryReady(envelope.runId, { repository: repo.fullName, branch: repo.branch, baseCommit: repo.snapshotCommit });
          return directory;
       },
@@ -75,7 +118,11 @@ export function snapshotRepository(options: { fetch?: typeof fetch } = {}): Repo
          // Unfinished work is saved, not judged: its checks would fail for the
          // plain reason that it is not done.
          if (!checkpoint) {
-            const report = await verify({ session, directory, commands: await commandsFor(repo.verifyCommands, packages.get(session), directory) });
+            const report = await verify({
+               session, directory, commands: await commandsFor(repo.verifyCommands, packages.get(session), directory),
+               // A quiet suite must not read as a dead stream.
+               onProgress: () => emit({ type: 'task.progress' }),
+            });
             // An empty list is not a failed suite. Recording it as `passed:
             // false` made every project with no checks look unverified.
             if (report.results.length > 0) {
@@ -146,6 +193,14 @@ export function snapshotRepository(options: { fetch?: typeof fetch } = {}): Repo
             }
          }
          baselines.delete(session);
+         // Kept for the next session on this repository and lockfile, in the
+         // background: the delivery does not wait on a copy of node_modules.
+         const key = cacheKeys.get(session);
+         cacheKeys.delete(session);
+         if (cache && key && !checkpoint) {
+            const digest = await lockDigest(directory);
+            if (digest !== null && dependencyKey(repo.fullName, digest) === key) void cache.store(key, directory).catch(() => undefined);
+         }
          // Said only when the overlay was really applied: the control plane
          // publishes a merge commit on nothing less.
          const merged = merges.delete(session);
@@ -197,6 +252,77 @@ export function candidateTooLarge(over: 'written' | 'deleted' | 'bytes', changed
       `${changed.length} files changed, most under ${top}. ` +
       'Split the change, and leave generated or vendored folders to the tool that installs them.'
    );
+}
+
+/** The cache entry for a repository at a lockfile digest. */
+export function dependencyKey(repository: string, digest: string): string {
+   return createHash('sha256').update(`${repository}\0${digest}`).digest('hex');
+}
+
+/** How many repository/lockfile entries the dependency cache keeps; the least recently used go first. */
+const DEPENDENCY_CACHE_ENTRIES = 8;
+
+/**
+ * Installed dependencies kept across sessions, by repository and lockfile.
+ *
+ * Opt-in (`BERRY_DEPENDENCY_CACHE_DIR`), for a runtime with a volume that
+ * outlives its sessions and agents that may share installs: what one run
+ * installed is what the next run of that repository starts with. Only a
+ * delivered run whose lockfiles are still the ones it started from is stored,
+ * links are copied as links and never followed, and a restore runs as the
+ * session's user, so it can only read what the cache lets everyone read.
+ */
+export function dependencyCache(root: string) {
+   const entry = (key: string) => join(root, key);
+   return {
+      async restore(session: LocalSession, key: string, directory: string): Promise<boolean> {
+         const source = join(entry(key), 'node_modules');
+         const info = await lstat(source).catch(() => null);
+         if (!info?.isDirectory()) return false;
+         const target = join(directory, 'node_modules');
+         if (await lstat(target).then(() => true, () => false)) return false;
+         const copied = await session.exec(`cp -RP --preserve=mode,timestamps -- ${shellQuote(source)} ${shellQuote(target)}`, { cwd: directory });
+         if (copied.exitCode !== 0) {
+            await session.exec(`rm -rf -- ${shellQuote(target)}`, { cwd: directory });
+            return false;
+         }
+         // Recently used: eviction goes by this.
+         const now = new Date();
+         await utimes(entry(key), now, now).catch(() => undefined);
+         return true;
+      },
+      async store(key: string, directory: string): Promise<void> {
+         const source = join(directory, 'node_modules');
+         const info = await lstat(source).catch(() => null);
+         if (!info?.isDirectory()) return;
+         if (await lstat(entry(key)).then(() => true, () => false)) return;
+         await mkdir(root, { recursive: true, mode: 0o755 });
+         const staging = join(root, `.staging-${randomUUID()}`);
+         try {
+            await mkdir(staging, { mode: 0o755 });
+            await cp(source, join(staging, 'node_modules'), { recursive: true, verbatimSymlinks: true, errorOnExist: true, force: false });
+            await rename(staging, entry(key));
+         } catch {
+            await rm(staging, { recursive: true, force: true });
+            return;
+         }
+         await this.evict();
+      },
+      /** Drops the least recently used entries past the bound, and staging left by a copy that died. */
+      async evict(): Promise<void> {
+         const names = await readdir(root).catch(() => [] as string[]);
+         const entries: Array<{ path: string; at: number; staging: boolean }> = [];
+         for (const name of names) {
+            const info = await lstat(join(root, name)).catch(() => null);
+            if (!info?.isDirectory()) continue;
+            entries.push({ path: join(root, name), at: info.mtimeMs, staging: name.startsWith('.staging-') });
+         }
+         const hour = Date.now() - 60 * 60_000;
+         for (const stale of entries.filter((item) => item.staging && item.at < hour)) await rm(stale.path, { recursive: true, force: true });
+         const kept = entries.filter((item) => !item.staging).sort((a, b) => b.at - a.at);
+         for (const old of kept.slice(DEPENDENCY_CACHE_ENTRIES)) await rm(old.path, { recursive: true, force: true });
+      },
+   };
 }
 
 /** Lockfiles are compared whole; an app's package-lock.json is past the 1 MiB other reads stop at. */

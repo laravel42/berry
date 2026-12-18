@@ -26,7 +26,11 @@ The parser in `server-ts/src/config/config.ts` and the composition in `server-ts
 | `BERRY_AGENT_RUNTIME_URL` | HTTP endpoint for the current agent image. |
 | `BERRY_RUNTIME_AUTH_TOKEN` | Shared HTTP runtime authentication token, at least 32 characters. |
 | `BERRY_RUNTIME_CALLBACK_URL` | Address the runtime uses to call Berry. |
-| `BERRY_MAX_CONCURRENCY` | How many task runs the dispatcher executes at once; default 2. Chat replies and single model calls have two slots of their own on top. |
+| `BERRY_MAX_CONCURRENCY` | How many task runs the dispatcher executes at once; default 4. |
+| `BERRY_INTERACTIVE_CONCURRENCY` | Slots for chat replies and single model calls, on top of the task runs; default 4. |
+| `BERRY_REPOSITORY_SNAPSHOT_CACHE_DIR` | Where repository archives are kept by repository and commit; default the system temporary directory, `off` turns the cache off. |
+| `BERRY_REPOSITORY_SNAPSHOT_CACHE_MAX_MB` | The most that cache may use, in MiB; default 1024. Least recently used archives are dropped first. |
+| `BERRY_DEPENDENCY_CACHE_DIR` | Runtime image only. A directory that outlives sessions, where installed `node_modules` are kept by repository and lockfile so the next session of that repository starts with them. Unset turns it off; set it only where the agents sharing that runtime may share installs. |
 | `BERRY_AGENT_DEFAULT_MODEL` | Last-resort label on a native envelope. Leave empty; runs use subscription models. |
 | `BERRY_AGENT_MAX_TOKENS` | Optional per-reply output ceiling. |
 | `BERRY_TASK_TOKEN_TTL_SECONDS` | Task token lifetime, capped at 28,800 seconds. |

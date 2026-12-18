@@ -1,3 +1,4 @@
+import type { Sql } from '../db/pool.ts';
 import { goJSON } from '../http/app.ts';
 import type { RunRepository } from './repository.ts';
 
@@ -18,8 +19,139 @@ const PAGE = 200;
  * person waits on the words. The runtime already coalesces prose into roughly
  * quarter-second deltas, so a slower poll would simply add to that wait; the
  * query behind it is an indexed `sequence >` on one run.
+ *
+ * Only when nothing wakes the stream: with `listenForRunEvents` running, a
+ * stream reads the moment its run's events commit, and polls only as the net
+ * for a notification lost to a reconnect.
  */
 const POLL_MS = 120;
+const FALLBACK_POLL_MS = 1_000;
+
+/**
+ * Wakes run streams when their run's events commit (`berry_run_event`,
+ * migration 267). One shared listener connection for the process; each
+ * notification fans out in process to the streams following that run.
+ */
+export class RunEventWakeups {
+   readonly #followers = new Map<string, Set<Follower>>();
+   #listening = false;
+
+   /** True while a listener feeds this; streams then poll only as a fallback. */
+   get listening(): boolean {
+      return this.#listening;
+   }
+
+   setListening(value: boolean): void {
+      this.#listening = value;
+   }
+
+   /** Called with a notification's payload: the run whose events just committed. */
+   wake(runId: string): void {
+      for (const follower of this.#followers.get(runId) ?? []) follower.wake();
+   }
+
+   /** Every stream reads now: after a reconnect, when notifications may have been lost. */
+   wakeAll(): void {
+      for (const set of this.#followers.values()) for (const follower of set) follower.wake();
+   }
+
+   follow(runId: string): Follower {
+      const follower = new Follower(() => {
+         const set = this.#followers.get(runId);
+         set?.delete(follower);
+         if (set?.size === 0) this.#followers.delete(runId);
+      });
+      let set = this.#followers.get(runId);
+      if (!set) {
+         set = new Set();
+         this.#followers.set(runId, set);
+      }
+      set.add(follower);
+      return follower;
+   }
+}
+
+/**
+ * One stream's place in line for wake-ups. Registered for the whole stream,
+ * so a notification that lands while the stream is reading is not lost: the
+ * next wait returns at once.
+ */
+class Follower {
+   readonly #leave: () => void;
+   #woken = false;
+   #resolve: (() => void) | null = null;
+
+   constructor(leave: () => void) {
+      this.#leave = leave;
+   }
+
+   wake(): void {
+      this.#woken = true;
+      this.#resolve?.();
+   }
+
+   /** Until woken, the timeout, or the signal; whichever is first. */
+   wait(ms: number, signal: AbortSignal): Promise<void> {
+      if (this.#woken || signal.aborted) {
+         this.#woken = false;
+         return Promise.resolve();
+      }
+      return new Promise<void>((resolve) => {
+         const finish = () => {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', finish);
+            this.#resolve = null;
+            this.#woken = false;
+            resolve();
+         };
+         const timer = setTimeout(finish, ms);
+         timer.unref?.();
+         signal.addEventListener('abort', finish, { once: true });
+         this.#resolve = finish;
+      });
+   }
+
+   leave(): void {
+      this.#leave();
+   }
+}
+
+/** The process's wake-ups; `listenForRunEvents` feeds them. */
+export const runEventWakeups = new RunEventWakeups();
+
+/**
+ * Starts the shared listener. Returns how to stop it. Without LISTEN (an
+ * embedded database that has none) or on an error, streams keep polling at
+ * their full rate and nothing else changes.
+ */
+export async function listenForRunEvents(
+   sql: Sql,
+   options: { wakeups?: RunEventWakeups; onError?: (error: unknown) => void } = {}
+): Promise<() => Promise<void>> {
+   const wakeups = options.wakeups ?? runEventWakeups;
+   const listen = (sql as { listen?: Sql['listen'] }).listen;
+   if (typeof listen !== 'function') return async () => undefined;
+   try {
+      const subscription = await listen.call(
+         sql,
+         'berry_run_event',
+         (payload: string) => wakeups.wake(payload),
+         // A reconnect may have dropped notifications: wake every stream once.
+         () => {
+            wakeups.setListening(true);
+            wakeups.wakeAll();
+         }
+      );
+      wakeups.setListening(true);
+      return async () => {
+         wakeups.setListening(false);
+         await subscription.unlisten().catch(() => undefined);
+      };
+   } catch (error) {
+      options.onError?.(error);
+      return async () => undefined;
+   }
+}
 const HEARTBEAT_MS = 10_000;
 /**
  * A ceiling on one connection, so a run that never reaches a terminal event — a
@@ -73,8 +205,12 @@ export async function followRunEvents(options: {
    runId: string;
    after: number | null;
    signal: AbortSignal;
+   /** Where commits of this run's events are announced; the process's own by default. */
+   wakeups?: RunEventWakeups;
 }): Promise<void> {
    const encoder = new TextEncoder();
+   const wakeups = options.wakeups ?? runEventWakeups;
+   const follower = wakeups.follow(options.runId);
    const started = Date.now();
    let after = options.after;
    let closed = false;
@@ -143,12 +279,13 @@ export async function followRunEvents(options: {
             lastSent = Date.now();
          }
          if (Date.now() - started >= MAX_MS) break;
-         await sleep(POLL_MS);
+         await follower.wait(wakeups.listening ? FALLBACK_POLL_MS : POLL_MS, options.signal);
       }
    } catch {
       // Any failure ends the stream. The client reconnects with its last id and
       // resumes where it stopped, which is what the cursor is for.
    } finally {
+      follower.leave();
       if (!closed) {
          try {
             options.controller.close();
@@ -174,6 +311,3 @@ export function runEventStream(options: {
    return new Response(stream, { status: 200, headers: { ...RUN_STREAM_HEADERS } });
 }
 
-function sleep(ms: number): Promise<void> {
-   return new Promise((resolve) => setTimeout(resolve, ms).unref?.());
-}

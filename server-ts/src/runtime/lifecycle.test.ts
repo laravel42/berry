@@ -94,3 +94,18 @@ test('a duration that is not a non-negative number reads as zero and never ends 
    });
    assert.equal(wrong.success, false);
 });
+
+test('a progress beat travels as a data-less event frame, which an older reader ignores', async () => {
+   const frame = encodeLifecycle({ type: 'task.progress' });
+   assert.equal(frame.includes('data:'), false);
+   const events = await collect([frame, encodeLifecycle({ type: 'task.started' }), ': keepalive\n\n']);
+   assert.deepEqual(events, [{ type: 'task.progress' }, { type: 'task.started' }]);
+   // What a reader that predates it does with the frame: an SSE frame with no
+   // data dispatches nothing.
+   const dataLines = frame.split('\n').filter((line) => line.startsWith('data:'));
+   assert.equal(dataLines.length, 0);
+});
+
+test('an unknown data-less event frame is still ignored', async () => {
+   assert.deepEqual(await collect(['event: something-else\n\n', encodeLifecycle({ type: 'task.started' })]), [{ type: 'task.started' }]);
+});

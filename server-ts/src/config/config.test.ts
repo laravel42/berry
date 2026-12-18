@@ -419,7 +419,17 @@ test('the runtime section reads the local runtime URL and token lifetime', () =>
    });
    assert.equal(config.runtime.agentRuntimeUrl, 'http://agent-runtime:8080');
    assert.equal(config.runtime.tokenTtlSeconds, 3600);
-   assert.equal(config.runtime.concurrency, 2);
+   assert.equal(config.runtime.concurrency, 4);
+   assert.equal(config.runtime.interactiveConcurrency, 4);
+});
+
+test('run and interactive concurrency are read from the environment', () => {
+   const config = loadConfig({ ...base, BERRY_MAX_CONCURRENCY: '6', BERRY_INTERACTIVE_CONCURRENCY: '3' });
+   assert.equal(config.runtime.concurrency, 6);
+   assert.equal(config.runtime.interactiveConcurrency, 3);
+   assert.equal(config.agents.concurrency, 6);
+   const fallback = loadConfig({ ...base, BERRY_INTERACTIVE_CONCURRENCY: 'none' });
+   assert.equal(fallback.runtime.interactiveConcurrency, 4);
 });
 
 test('the runtime section needs no Bedrock region: the server calls no model', () => {

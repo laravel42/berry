@@ -53,7 +53,14 @@ export interface VerifyOptions {
    /** Across the whole set, so ten slow steps cannot add up to an hour. */
    totalBudgetMs?: number;
    clock?: () => Date;
+   /** Called about every 30 seconds while the checks run: liveness for the stream. */
+   onProgress?: () => void;
+   /** Test seam for the interval above. */
+   progressIntervalMs?: number;
 }
+
+/** How often a running verification says it is still going. */
+const PROGRESS_INTERVAL_MS = 30_000;
 
 const DEFAULT_COMMAND_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_TOTAL_BUDGET_MS = 20 * 60_000;
@@ -66,22 +73,22 @@ export async function verify(options: VerifyOptions): Promise<VerificationReport
    const startedAt = clock().getTime();
    const budget = options.totalBudgetMs ?? DEFAULT_TOTAL_BUDGET_MS;
    const perCommand = options.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
+   // A suite can take twenty minutes and print nothing the stream carries;
+   // the beat keeps the run from being failed as idle meanwhile.
+   const beat = options.onProgress;
+   const timer = beat ? setInterval(() => {
+      try {
+         beat();
+      } catch {
+         // Liveness only; the checks go on.
+      }
+   }, options.progressIntervalMs ?? PROGRESS_INTERVAL_MS) : null;
+   timer?.unref?.();
 
    const results: VerificationResult[] = [];
    let complete = true;
 
-   for (const raw of options.commands) {
-      const command = raw.trim();
-      if (command === '') continue;
-
-      const spent = clock().getTime() - startedAt;
-      if (spent >= budget) {
-         // Said rather than silently dropped: a report missing its last two
-         // commands reads as though they passed.
-         complete = false;
-         break;
-      }
-
+   const runOne = async (command: string, spent: number): Promise<VerificationResult> => {
       const began = clock().getTime();
       let exitCode: number | null = null;
       let error: string | null = null;
@@ -103,14 +110,31 @@ export async function verify(options: VerifyOptions): Promise<VerificationReport
          error = cause instanceof Error ? cause.message : String(cause);
       }
 
-      results.push({
+      return {
          command,
          exitCode,
          passed: exitCode === 0,
          durationMs: Math.max(0, clock().getTime() - began),
          output,
          error,
-      });
+      };
+   };
+
+   try {
+      // Consecutive read-only checks (a type check beside a lint) run side by
+      // side; anything else — a test suite, a build — runs alone, in order.
+      for (const group of groups(options.commands)) {
+         const spent = clock().getTime() - startedAt;
+         if (spent >= budget) {
+            // Said rather than silently dropped: a report missing its last two
+            // commands reads as though they passed.
+            complete = false;
+            break;
+         }
+         results.push(...(await Promise.all(group.map((command) => runOne(command, spent)))));
+      }
+   } finally {
+      if (timer) clearInterval(timer);
    }
 
    return {
@@ -121,6 +145,43 @@ export async function verify(options: VerifyOptions): Promise<VerificationReport
       complete,
       durationMs: Math.max(0, clock().getTime() - startedAt),
    };
+}
+
+/**
+ * A check that only reads the tree: a type check with no output, or a lint
+ * that fixes nothing. Deliberately narrow — a package script is trusted only
+ * under one of these names, and anything chained, redirected or fixing is not
+ * read-only, whatever it is called.
+ */
+export function isReadOnlyCheck(command: string): boolean {
+   const text = command.trim();
+   if (/[;&|<>`$()]|\n/.test(text)) return false;
+   if (/--fix\b|--write\b|\bformat\b/.test(text)) return false;
+   if (/^(?:npm|pnpm|yarn|bun)(?:\s+run)?\s+(?:lint|typecheck|type-check|check-types)$/.test(text)) return true;
+   if (/^(?:npx\s+|pnpm\s+exec\s+|yarn\s+|bunx\s+)?tsc\b(?=.*\s--noEmit\b)(?!.*\s--build\b)(?!.*\s-b\b)/.test(text)) return true;
+   if (/^(?:npx\s+|pnpm\s+exec\s+|yarn\s+|bunx\s+)?eslint\b/.test(text)) return true;
+   return false;
+}
+
+/** The commands, in order, with each run of consecutive read-only checks grouped. */
+function groups(commands: string[]): string[][] {
+   const out: string[][] = [];
+   let parallel: string[] | null = null;
+   for (const raw of commands) {
+      const command = raw.trim();
+      if (command === '') continue;
+      if (isReadOnlyCheck(command)) {
+         if (!parallel) {
+            parallel = [];
+            out.push(parallel);
+         }
+         parallel.push(command);
+      } else {
+         parallel = null;
+         out.push([command]);
+      }
+   }
+   return out;
 }
 
 /**

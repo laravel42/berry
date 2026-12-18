@@ -567,3 +567,34 @@ test('accented multibyte output survives to the model tail intact', async () => 
    assert.equal(result.stdout, 'café — naïve — résumé\n');
    assert.ok(!(result.stdout as string).includes('\uFFFD'));
 });
+
+test('a quiet command beats progress while it runs, and stops when it ends', async () => {
+   const { runInWorkspace } = await import('./command-tool.ts');
+   let beats = 0;
+   const ledger = {
+      appendCommandStarted: async () => undefined,
+      appendCommandOutput: async () => undefined,
+      appendCommandCompleted: async () => undefined,
+      appendProgress: async () => {
+         beats += 1;
+      },
+   };
+   const session = {
+      ...fakeSession([]),
+      stream: () => ({
+         async *[Symbol.asyncIterator]() {
+            await new Promise((resolve) => setTimeout(resolve, 80));
+            yield { type: 'exit', exitCode: 0 } as ExecEvent;
+         },
+      }),
+   } satisfies ExecutionSession;
+   const result = await runInWorkspace(
+      { ledger, runId: 'run-1', session: async () => session, newId: () => 'cmd-1', progressIntervalMs: 15 },
+      { command: 'sleep 1', limitMs: 60_000 }
+   );
+   assert.equal('exitCode' in result && result.exitCode, 0);
+   assert.ok(beats >= 2, `beat ${beats} times`);
+   const after = beats;
+   await new Promise((resolve) => setTimeout(resolve, 50));
+   assert.equal(beats, after, 'no beat after the command ended');
+});

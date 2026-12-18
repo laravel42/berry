@@ -12,7 +12,7 @@ import { GitHubClient } from '../integrations/github.ts';
 import { enqueueTask } from '../runs/queue.ts';
 import { EnvelopeBuilder } from './envelope-builder.ts';
 import type { LifecycleEvent } from './lifecycle.ts';
-import { RuntimeTaskExecutor, emptyRepositoryRun, type UsageRecorder } from './task-executor.ts';
+import { AvailabilityCache, OutputCoalescer, RuntimeTaskExecutor, availabilityKeyFor, emptyRepositoryRun, type UsageRecorder } from './task-executor.ts';
 import { cleanupFixture, createIssue, seedFixture, type Fixture } from './test-fixture.ts';
 import { RunNotResumable, type RuntimeTarget, type RuntimeTransport } from './transport.ts';
 import { Detached } from '../runs/dispatcher.ts';
@@ -325,5 +325,95 @@ describe('empty repository run', () => {
       assert.equal(emptyRepositoryRun({ repository: true, summary: null, delivery: { ...delivery, committed: true, commit: 'def' }, pullRequest: null }), false);
       assert.equal(emptyRepositoryRun({ repository: true, summary: null, delivery, pullRequest: 12 }), false);
       assert.equal(emptyRepositoryRun({ repository: false, summary: null, delivery: null, pullRequest: null }), false);
+   });
+});
+
+describe('adapter availability cache', () => {
+   const target: RuntimeTarget = { id: 'rt-1', driver: 'http', arn: null, qualifier: 'DEFAULT', region: null, endpointUrl: 'http://runtime:8080' };
+
+   test('a yes is believed for its TTL, then asked again', () => {
+      let now = 0;
+      const cache = new AvailabilityCache({ ttlMs: 1_000, clock: () => now });
+      const key = availabilityKeyFor(target, 'claude');
+      assert.equal(cache.has(key), false);
+      cache.remember(key);
+      now = 999;
+      assert.equal(cache.has(key), true);
+      now = 1_000;
+      assert.equal(cache.has(key), false);
+   });
+
+   test('keys are per host and runtime, and a forgotten key is asked again', () => {
+      const cache = new AvailabilityCache();
+      cache.remember(availabilityKeyFor(target, 'claude'));
+      assert.equal(cache.has(availabilityKeyFor(target, 'codex')), false);
+      assert.equal(cache.has(availabilityKeyFor({ ...target, endpointUrl: 'http://other:8080' }, 'claude')), false);
+      assert.equal(cache.has(availabilityKeyFor(null, 'claude')), false);
+      cache.forget(availabilityKeyFor(target, 'claude'));
+      assert.equal(cache.has(availabilityKeyFor(target, 'claude')), false);
+   });
+
+   test('the cache is bounded, oldest out first', () => {
+      const cache = new AvailabilityCache({ max: 2 });
+      cache.remember('a');
+      cache.remember('b');
+      cache.remember('c');
+      assert.equal(cache.has('a'), false);
+      assert.equal(cache.has('b'), true);
+      assert.equal(cache.has('c'), true);
+   });
+});
+
+describe('output coalescing', () => {
+   test('deltas are written as one, in order, and the cursor moves once per delta after the write', async () => {
+      const log: string[] = [];
+      const output = new OutputCoalescer({
+         write: async (channel, text) => {
+            log.push(`${channel}:${text}`);
+         },
+         advance: async () => {
+            log.push('advance');
+         },
+         flushMs: 60_000,
+      });
+      await output.add('assistant', 'Hel');
+      await output.add('assistant', 'lo');
+      assert.deepEqual(log, []);
+      await output.add('other', '!');
+      assert.deepEqual(log, ['assistant:Hello', 'advance', 'advance']);
+      await output.flush();
+      assert.deepEqual(log, ['assistant:Hello', 'advance', 'advance', 'other:!', 'advance']);
+      output.close();
+   });
+
+   test('a size threshold or the timer writes held output without another frame', async () => {
+      const writes: string[] = [];
+      const output = new OutputCoalescer({
+         write: async (_channel, text) => {
+            writes.push(text);
+         },
+         advance: async () => undefined,
+         flushMs: 20,
+         flushBytes: 8,
+      });
+      await output.add('assistant', '12345678');
+      assert.deepEqual(writes, ['12345678']);
+      await output.add('assistant', 'tail');
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      assert.deepEqual(writes, ['12345678', 'tail']);
+      output.close();
+   });
+
+   test('a failed write surfaces on the next flush', async () => {
+      const output = new OutputCoalescer({
+         write: async () => {
+            throw new Error('database gone');
+         },
+         advance: async () => undefined,
+         flushMs: 60_000,
+      });
+      await output.add('assistant', 'x');
+      await assert.rejects(output.flush(), /database gone/);
+      output.close();
    });
 });

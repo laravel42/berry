@@ -159,7 +159,8 @@ services:
          BERRY_BEDROCK_ACCESS_KEY_ID: ${BERRY_BEDROCK_ACCESS_KEY_ID:-}
          BERRY_BEDROCK_SECRET_ACCESS_KEY: ${BERRY_BEDROCK_SECRET_ACCESS_KEY:-}
          BERRY_AGENT_DEFAULT_MODEL: ${BERRY_AGENT_DEFAULT_MODEL:-}
-         BERRY_MAX_CONCURRENCY: ${BERRY_MAX_CONCURRENCY:-2}
+         BERRY_MAX_CONCURRENCY: ${BERRY_MAX_CONCURRENCY:-4}
+         BERRY_INTERACTIVE_CONCURRENCY: ${BERRY_INTERACTIVE_CONCURRENCY:-4}
          # Optional: runs on a deployed AgentCore Runtime instead of the
          # sessions container (server-ts/sandbox/agentcore/deploy.sh prints the
          # ARN). AgentCore calls back on BERRY_RUNTIME_CALLBACK_URL, so that

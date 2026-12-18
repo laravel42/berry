@@ -6,6 +6,8 @@
  */
 
 import { isIP } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
    parsePostgresEndpoint,
    rdsRegionFromHostname,
@@ -601,7 +603,7 @@ function localArtifactDirectory(env: NodeJS.ProcessEnv): string {
 function agents(env: NodeJS.ProcessEnv): AgentConfig {
    return {
       defaultModel: (env.BERRY_AGENT_DEFAULT_MODEL ?? '').trim(),
-      concurrency: positive(env.BERRY_MAX_CONCURRENCY, 2),
+      concurrency: positive(env.BERRY_MAX_CONCURRENCY, 4),
       maxRepairs: positive(env.PLANNER_MAX_REPAIRS, 2),
       maxCriticRounds: positive(env.PLANNER_MAX_CRITIC_ROUNDS, 1),
       maxTokens: env.BERRY_AGENT_MAX_TOKENS ? positive(env.BERRY_AGENT_MAX_TOKENS, 32_000) : null,
@@ -1049,8 +1051,19 @@ export interface RuntimeConfig {
    agentRuntimeUrl: string | null;
    /** Used when an agent row and its profile name no model. */
    defaultModel: string;
-   /** How many tasks this process dispatches at once. */
+   /** How many tasks this process dispatches at once (`BERRY_MAX_CONCURRENCY`, default 4). */
    concurrency: number;
+   /**
+    * Slots for chat replies and single model calls, on top of `concurrency`
+    * (`BERRY_INTERACTIVE_CONCURRENCY`, default 4).
+    */
+   interactiveConcurrency: number;
+   /**
+    * Where repository archives are kept by repository and commit, and how much
+    * of the disk they may use. Null turns the cache off
+    * (`BERRY_REPOSITORY_SNAPSHOT_CACHE_DIR=off`).
+    */
+   snapshotCache: { directory: string; maxBytes: number } | null;
    /** Unattended continuations of a task stopped at its step limit. Zero is off. */
    maxContinuations: number;
    /** A task token's lifetime: the runtime's maxLifetime. */
@@ -1073,10 +1086,26 @@ function runtime(env: NodeJS.ProcessEnv): RuntimeConfig {
       authToken: (env.BERRY_RUNTIME_AUTH_TOKEN ?? '').trim() || null,
       maxTokens: env.BERRY_AGENT_MAX_TOKENS ? positive(env.BERRY_AGENT_MAX_TOKENS, 32_000) : null,
       defaultModel: (env.BERRY_AGENT_DEFAULT_MODEL ?? '').trim(),
-      concurrency: positive(env.BERRY_MAX_CONCURRENCY, 2),
+      concurrency: positive(env.BERRY_MAX_CONCURRENCY, 4),
+      interactiveConcurrency: positive(env.BERRY_INTERACTIVE_CONCURRENCY, 4),
+      snapshotCache: snapshotCacheConfig(env),
       maxContinuations: continuations(env.BERRY_RUN_MAX_CONTINUATIONS),
       tokenTtlSeconds: Math.min(positive(env.BERRY_TASK_TOKEN_TTL_SECONDS, 28_800), 28_800),
       callbackUrl: origin(env.BERRY_RUNTIME_CALLBACK_URL),
+   };
+}
+
+/**
+ * The repository archive cache. On by default, in the system's temporary
+ * directory with a 1 GiB cap: an archive at a commit never changes, and every
+ * retry and continuation of a task asked the host for the same one again.
+ */
+function snapshotCacheConfig(env: NodeJS.ProcessEnv): { directory: string; maxBytes: number } | null {
+   const raw = (env.BERRY_REPOSITORY_SNAPSHOT_CACHE_DIR ?? '').trim();
+   if (['off', 'false', 'none', '0'].includes(raw.toLowerCase())) return null;
+   return {
+      directory: raw || join(tmpdir(), 'berry-repository-snapshots'),
+      maxBytes: positive(env.BERRY_REPOSITORY_SNAPSHOT_CACHE_MAX_MB, 1024) * 1024 * 1024,
    };
 }
 
