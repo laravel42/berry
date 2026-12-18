@@ -360,10 +360,11 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
          // No auth file — the run will fail with an auth error, which is correct.
       }
       const argv = tomlArray([process.execPath, '--experimental-strip-types', BRIDGE, socketPath]);
-      // Vibe expects [[mcp_servers]] (array of tables), not [mcp_servers.<name>].
+      // Vibe expects [[mcp_servers]] with a `transport` discriminator field.
       const toml = [
          '[[mcp_servers]]',
          'name = "berry"',
+         'transport = "stdio"',
          `command = ${tomlString(process.execPath)}`,
          `args = ${argv}`,
          'enabled = true',
