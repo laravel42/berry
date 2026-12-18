@@ -301,7 +301,9 @@ export class KiroAgentAdapter implements AgentProcessAdapter {
             abort();
          }, promptMs);
          deadline.unref?.();
-         const cold = loaded ? '' : transcriptContext(input.envelope.transcript);
+         // A new session has not seen the agent's instructions, or the run
+         // policy at their end; a resumed one was given them when it began.
+         const cold = loaded ? '' : `${instructionsContext(input.envelope.agent.instructions)}${transcriptContext(input.envelope.transcript)}`;
          const prompt = `${cold}${input.envelope.task.prompt}${turnNote(input.envelope, allowed)}`;
          logRuntimePrompt(input.emit, 'user', prompt);
          const result = await client.request(
@@ -827,4 +829,10 @@ function contentText(content: { type?: unknown; text?: unknown } | Array<{ type?
 function recordedName(update: unknown, input: unknown, tools?: ReadonlySet<string>): string {
    const name = acpToolName(update);
    return name === null ? 'tool' : ledgerToolName('kiro', name, input, tools);
+}
+
+/** The agent's instructions, for a CLI that takes no system prompt of its own. */
+function instructionsContext(instructions: string): string {
+   const text = instructions.trim();
+   return text === '' ? '' : `${text}\n\n`;
 }

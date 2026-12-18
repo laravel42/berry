@@ -31,7 +31,10 @@ test('a path the run_artifacts column would refuse is refused first, with what t
 
 test('a long fetched text comes a slice at a time, with where the next one starts', () => {
    const text = 'a'.repeat(25);
-   assert.deepEqual(textSlice(text, 0, 10), { text: `${'a'.repeat(10)}\n[truncated]`, nextFrom: 10 });
+   assert.deepEqual(textSlice(text, 0, 10), {
+      text: `${'a'.repeat(10)}\n[truncated: 15 more characters; fetch again with from 10 for the next slice]`,
+      nextFrom: 10,
+   });
    assert.deepEqual(textSlice(text, 20, 10), { text: 'a'.repeat(5) });
    assert.deepEqual(textSlice('short', 0, 10), { text: 'short' });
    assert.deepEqual(textSlice(text, 0, 10, false), { text: 'a'.repeat(10), nextFrom: 10 });

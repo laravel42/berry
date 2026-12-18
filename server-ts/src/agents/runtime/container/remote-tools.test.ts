@@ -7,7 +7,7 @@ import { Agent } from '@strands-agents/sdk';
 import { ScriptedModel, call, say } from '../scripted-model.ts';
 import { LocalSession } from './local-session.ts';
 import { WORKDIR_KEY } from '../command-tool.ts';
-import { RemoteToolsUnavailable, collectFileTool, loadRemoteTools, restoreTaskFiles, restoredNote } from './remote-tools.ts';
+import { RemoteToolsUnavailable, collectFileTool, loadRemoteTools, mapBounded, restoreTaskFiles, restoredNote } from './remote-tools.ts';
 
 function fakeBerry(calls: Array<{ url: string; body: unknown; auth: string | null }>): typeof fetch {
    return (async (input: string | URL | Request, init?: RequestInit) => {
@@ -406,4 +406,19 @@ test('delete_file and move_file never touch .git, .handoffs or anything outside 
    assert.equal(await session.readFile('repo/src/a.ts'), 'a\n');
    assert.equal(await session.readFile('outside.txt'), 'keep\n');
    assert.equal((await session.exec('test -e repo/.git/hooks/pre-commit || test -e escaped.ts')).exitCode === 0, false);
+});
+
+test('saved files are read a bounded number at a time, and come back in order', async () => {
+   let running = 0;
+   let peak = 0;
+   const results = await mapBounded(Array.from({ length: 20 }, (_, n) => n), 8, async (n) => {
+      running += 1;
+      peak = Math.max(peak, running);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      running -= 1;
+      return n * 2;
+   });
+   assert.deepEqual(results, Array.from({ length: 20 }, (_, n) => n * 2));
+   assert.equal(peak, 8);
+   assert.deepEqual(await mapBounded([], 8, async () => 1), []);
 });

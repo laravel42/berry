@@ -360,9 +360,13 @@ export async function restoreTaskFiles(api: BerryApi, session: ExecutionSession,
    const skipped: string[] = [];
    const failed: string[] = [];
    let bytes = 0;
-   for (const [path, relative] of candidates) {
-      if (!missing.has(relative)) continue;
-      const file = await callBerry(api, 'read_file', { path });
+   // Read eight at a time: one round trip each, and a task with a hundred saved
+   // files otherwise spent its first minute reading them one by one. Placed in
+   // the listed order all the same, so the byte budget keeps the same files.
+   const wanted = candidates.filter(([, relative]) => missing.has(relative));
+   const read = await mapBounded(wanted, RESTORE_READ_CONCURRENCY, ([path]) => callBerry(api, 'read_file', { path }));
+   for (const [index, [, relative]] of wanted.entries()) {
+      const file = read[index];
       if (isRecord(file) && typeof file.error === 'string') {
          failed.push(relative);
          continue;
@@ -382,6 +386,24 @@ export async function restoreTaskFiles(api: BerryApi, session: ExecutionSession,
       placed.push(relative);
    }
    return { placed, skipped, ...(failed.length ? { failed } : {}), ...(unchecked ? { unchecked } : {}) };
+}
+
+/** How many saved files are read from Berry at once when they are put back. */
+export const RESTORE_READ_CONCURRENCY = 8;
+
+/** `fn` over `items`, at most `limit` at a time, results in the items' order. */
+export async function mapBounded<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+   const results = new Array<R>(items.length);
+   let next = 0;
+   const worker = async () => {
+      while (next < items.length) {
+         const index = next;
+         next += 1;
+         results[index] = await fn(items[index]!);
+      }
+   };
+   await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), items.length) }, worker));
+   return results;
 }
 
 /**

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -605,4 +605,119 @@ test('an agent process is promised no step budget it does not count, and is offe
    assert.ok(names.includes('report_blocked') && names.includes('list_run_tools'));
    const declared = given.tools.find((entry) => entry.name === 'list_run_tools')!;
    assert.doesNotMatch(declared.toolSpec.description ?? '', /summarize/);
+});
+
+class RecordingModel extends ScriptedModel {
+   readonly offered: string[][] = [];
+   override async *stream(messages: Message[], options?: Parameters<ScriptedModel['stream']>[1]) {
+      this.offered.push((options?.toolSpecs ?? []).map((spec) => spec.name));
+      yield* super.stream(messages, options);
+   }
+}
+
+test('the model is offered only the tools this run can call, and read_skill only with a skill', async () => {
+   const model = new RecordingModel([say('done'), say('done')]);
+   const { run } = harness([], { modelFactory: () => model });
+   await run(envelope());
+   const plain = model.offered[0]!;
+   assert.ok(!plain.includes('run_command'), 'this agent lacks run_commands');
+   assert.ok(!plain.includes('read_skill'), 'an agent with no skill is not offered read_skill');
+   assert.ok(plain.includes('list_run_tools') && plain.includes('summarize'), plain.join(','));
+   await run(
+      envelope({
+         runId: 'run-2',
+         agent: { ...envelope().agent, skills: [{ name: 'tdd', files: [{ path: 'SKILL.md', content: '# TDD' }] }] },
+      })
+   );
+   assert.ok(model.offered[1]!.includes('read_skill'));
+});
+
+function checkRepo(directory: string, verifyCommands: string[]) {
+   return {
+      fullName: 'berry/app', branch: 'agent/task', baseBranch: 'main', snapshotCommit: 'a'.repeat(40),
+      credential: { username: '', password: '' }, verifyCommands, issueReference: 'B-1', issueTitle: 'Test',
+   };
+}
+
+test('checks that fail when the agent ends its turn go back to it, and it fixes them before delivery', async () => {
+   const directory = mkdtempSync(join(tmpdir(), 'berry-checks-'));
+   const delivered: Array<string | null> = [];
+   const { model, run } = harness([say('first report'), call('fix', {}), say('final report')], {
+      loadTools: async () => [
+         tool({
+            name: 'fix', description: 'fix', inputSchema: z.object({}),
+            callback: () => {
+               writeFileSync(join(directory, 'fixed.txt'), 'ok');
+               return 'fixed';
+            },
+         }),
+      ],
+      repository: {
+         prepare: async () => directory,
+         deliver: async ({ summary }) => {
+            delivered.push(summary);
+            return null;
+         },
+      },
+   });
+   const events = await run(envelope({ repo: checkRepo(directory, ['test -f fixed.txt || (echo "fixed.txt is missing" && exit 1)']) }));
+   const last = events.at(-1);
+   assert.ok(last?.type === 'task.completed', JSON.stringify(last));
+   assert.equal(last.result.text, 'final report');
+   assert.deepEqual(delivered, ['final report']);
+   // The task message named the check, and the failure came back with its output.
+   assert.match(texts(model.received[0]).at(-1) ?? '', /Checks\n[\s\S]*- test -f fixed\.txt/);
+   const repair = texts(model.received[1]).at(-1) ?? '';
+   assert.match(repair, /Berry ran the repository's checks/);
+   assert.match(repair, /<check_output>[\s\S]*fixed\.txt is missing[\s\S]*<\/check_output>/);
+   assert.equal(model.calls, 3);
+});
+
+test('a check that keeps failing is sent back at most twice, then the work is delivered as it is', async () => {
+   const directory = mkdtempSync(join(tmpdir(), 'berry-checks-'));
+   const { model, run } = harness([say('one'), say('two'), say('three'), say('never')], {
+      repository: { prepare: async () => directory, deliver: async () => null },
+   });
+   const events = await run(envelope({ repo: checkRepo(directory, ['exit 1']) }));
+   assert.equal(events.at(-1)?.type, 'task.completed');
+   assert.equal(model.calls, 3);
+});
+
+test('a read-only checkout, or a run near its step limit, is not held to the checks', async () => {
+   const directory = mkdtempSync(join(tmpdir(), 'berry-checks-'));
+   const readOnly = harness([say('one'), say('never')], { repository: { prepare: async () => directory, deliver: async () => null } });
+   await readOnly.run(envelope({ repo: { ...checkRepo(directory, ['exit 1']), readOnly: true } }));
+   assert.equal(readOnly.model.calls, 1);
+   const tight = harness([say('one'), say('never')], { repository: { prepare: async () => directory, deliver: async () => null } });
+   await tight.run(envelope({ agent: { ...envelope().agent, maxTurns: 4 }, repo: checkRepo(directory, ['exit 1']) }));
+   assert.equal(tight.model.calls, 1);
+});
+
+test('the checkout is prepared while the tools load, and a tool failure still waits for it', async () => {
+   const order: string[] = [];
+   let release: () => void = () => undefined;
+   const gate = new Promise<void>((resolve) => (release = resolve));
+   const { run } = harness([say('done')], {
+      loadTools: async () => {
+         order.push('tools started');
+         release();
+         throw new Error('Berry is down');
+      },
+      repository: {
+         prepare: async () => {
+            order.push('prepare started');
+            await gate;
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            order.push('prepare finished');
+            return null;
+         },
+         deliver: async () => null,
+      },
+   });
+   const events = await run(envelope());
+   const last = events.at(-1);
+   assert.ok(last?.type === 'task.failed');
+   assert.equal(last.failure.code, 'BERRY_UNREACHABLE');
+   // Both started before either finished, and the failure waited for the checkout.
+   assert.deepEqual(order, ['prepare started', 'tools started', 'prepare finished']);
 });

@@ -43,7 +43,7 @@ export function renderSystemPrompt(contract: Omit<RoleContract, 'system_prompt'>
    // of narration before each, so writing a small app took more than 40 steps.
    approach.push(
       '',
-      'Work in few, full steps: every step costs time and your run has a step limit. Call independent tools together in one step — read or write several files at once, run a command beside them — and chain shell commands with && instead of running them one by one. Do not narrate between tool calls; say what you did once, at the end.',
+      'Work in few, full steps: every step costs time and your run has a step limit. Call independent tools together in one step — read or write several files at once, run a command beside them — and chain shell commands with && instead of running them one by one. Commands sent in the same step run at the same time, so commands that depend on each other go in one run_command, joined with &&. Do not narrate between tool calls; say what you did once, at the end.',
       '',
       'When you find worthwhile work outside your task, file it with propose_work, with evidence, impact, severity, effort, dependencies, the responsible role and required reviewers.'
    );
@@ -52,7 +52,7 @@ export function renderSystemPrompt(contract: Omit<RoleContract, 'system_prompt'>
    if (contract.allowed_tools.includes('run_command')) {
       approach.push(
          '',
-         'Check your work with what the workspace already has: its toolchain, check_page for a page (phone, tablet and desktop in one call, with the console errors it met) and check_performance for its performance and budget. Both serve a folder for you, so never start a web server to look at a page — one you start in the background dies with the command that started it. Do not install browsers or other large tools just to check your work; it is reviewed after you deliver it.'
+         'Check your work with what the workspace already has: its toolchain, check_page for a page (phone, tablet and desktop in one call, with the console errors it met) and check_performance for its performance and budget. Both serve a folder for you, so never start a web server to look at a page — one you start in the background dies with the command that started it. Do not install browsers or other large tools just to check your work. Before you finish, run the repository\'s checks that your task message names (its type check, lint and tests) and fix what fails: Berry runs them again when you finish, and a failure comes back to you or goes to the reviewer.'
       );
    }
 
