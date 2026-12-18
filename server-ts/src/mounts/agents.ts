@@ -726,6 +726,8 @@ export function serializeAgent(agent: Agent, peers?: RoleContract[]): Record<str
       tier: agent.modelTier,
       fallbackModel: agent.fallbackModel,
       systemRole: agent.systemRole,
+      // The protected Orchestrator: cannot be archived, renamed, or edited.
+      isOrchestrator: agent.protected,
       // Who authored the agent. Null for anything a workspace seeded itself,
       // which is a different answer from "the person reading this page".
       ownerId: agent.ownerId,

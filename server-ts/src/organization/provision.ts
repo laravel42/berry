@@ -123,6 +123,7 @@ function columnsOf(contract: RoleContract) {
       autonomy_level: contract.autonomy_level,
       permissions: effectivePermissions(contract),
       capabilities: contract.capabilities,
+      model_tier: contract.tier ?? null,
       manifest_limits: { maxTurns: contract.run_limits.max_turns, maxTokens: contract.run_limits.max_output_tokens },
    };
 }
@@ -131,11 +132,11 @@ async function insertRole(q: Queryable, workspaceId: string, contract: RoleContr
    const c = columnsOf(contract);
    await q`
       INSERT INTO agents (
-         id, workspace_id, name, description, instructions, status, capabilities, model_provider, model_name,
+         id, workspace_id, name, description, instructions, status, capabilities, model_provider, model_name, model_tier,
          permissions, manifest_limits, role_key, role_contract, contract_version, contract_hash, autonomy_level
       ) VALUES (
          ${randomUUID()}, ${workspaceId}, ${contract.name}, ${contract.mission}, ${contract.system_prompt},
-         'available', ${c.capabilities}, NULL, NULL,
+         'available', ${c.capabilities}, NULL, NULL, ${c.model_tier},
          ${c.permissions}, ${q.json(c.manifest_limits as never)}, ${c.role_key}, ${q.json(contract as never)},
          ${c.contract_version}, ${c.contract_hash}, ${c.autonomy_level}
       )`;
@@ -146,7 +147,7 @@ export async function writeContract(q: Queryable, agentId: string, contract: Rol
    await q`
       UPDATE agents
          SET instructions = ${contract.system_prompt}, description = ${contract.mission},
-             capabilities = ${c.capabilities}, permissions = ${c.permissions},
+             capabilities = ${c.capabilities}, permissions = ${c.permissions}, model_tier = ${c.model_tier},
              manifest_limits = ${q.json(c.manifest_limits as never)},
              role_contract = ${q.json(contract as never)}, contract_version = ${c.contract_version},
              contract_hash = ${c.contract_hash}, autonomy_level = ${c.autonomy_level}, updated_at = now()
@@ -176,7 +177,7 @@ async function adoptOrchestrator(q: Queryable, agentId: string, contract: RoleCo
                                   THEN ${c.contract_hash} ELSE ${c.contract_hash + KEPT_INSTRUCTIONS_SUFFIX} END,
              instructions = CASE WHEN instructions IS NULL OR instructions = ${ORCHESTRATOR_184}
                                  THEN ${contract.system_prompt} ELSE instructions END,
-             capabilities = ${c.capabilities}, permissions = ${c.permissions},
+             capabilities = ${c.capabilities}, permissions = ${c.permissions}, model_tier = ${c.model_tier},
              manifest_limits = ${q.json(c.manifest_limits as never)},
              role_key = ${c.role_key}, role_contract = ${q.json(contract as never)},
              contract_version = ${c.contract_version},
