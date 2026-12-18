@@ -171,6 +171,9 @@ export async function enqueueTask(sql: Sql, input: EnqueueTaskInput): Promise<{ 
                    workspaceId: input.workspaceId,
                    berryAgentId: input.agentId,
                    userId: input.runtimeAuthorizedBy ?? null,
+                   // A light purpose (a chat title, an editor rewrite) runs on
+                   // berry_low; the review gate and chat stay on the agent's tier.
+                   purpose: input.purpose ?? null,
                 })
             : input.aiRuntime
               ? await retainAiRuntimeSelection(tx, {

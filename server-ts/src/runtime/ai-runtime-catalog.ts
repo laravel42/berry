@@ -1,3 +1,5 @@
+import { AWS_REGION_PATTERN } from './envelope.ts';
+
 export const AI_RUNTIME_IDS = [
    'claude',
    'codex',
@@ -446,7 +448,7 @@ export function takesRegion(id: string): boolean {
  */
 export function awsRegion(value: string): string | null {
    const region = value.trim().toLowerCase();
-   return /^[a-z]{2}(?:-[a-z]+)+-\d{1,2}$/.test(region) ? region : null;
+   return AWS_REGION_PATTERN.test(region) ? region : null;
 }
 
 /** Adapter `checkAvailability` for a workstation CLI, or nothing when it was not probed. */

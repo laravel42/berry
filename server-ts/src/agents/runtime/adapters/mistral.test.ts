@@ -1,0 +1,174 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, test } from 'node:test';
+import { MISTRAL_CLI_LOGIN, taskEnvelopeSchema, type TaskEnvelope } from '../../../runtime/envelope.ts';
+import {
+   MISTRAL_ENABLED_TOOLS,
+   MistralAgentAdapter,
+   mistralForbiddenTool,
+   mistralToolArgs,
+   readEvent,
+   type MistralChild,
+   type MistralSpawn,
+} from './mistral.ts';
+import { RuntimeAdapterError, type RuntimeCredential } from './types.ts';
+
+const credential: RuntimeCredential = { type: 'oauth', token: MISTRAL_CLI_LOGIN, accountId: null, accountName: null };
+
+function envelope(): TaskEnvelope {
+   return taskEnvelopeSchema.parse({
+      kind: 'agent',
+      runtime: {
+         id: 'mistral',
+         executionMode: 'agent_process',
+         provider: 'Mistral Vibe model service',
+         billing: 'subscription',
+         model: 'devstral',
+         credential,
+      },
+      runId: 'run-1',
+      sessionKey: 'agent:task:mistral',
+      runtimeSessionId: `berry-${'d'.repeat(64)}`,
+      agent: {
+         name: 'Builder',
+         instructions: 'Work carefully.',
+         model: 'devstral',
+         skills: [],
+         mcpServers: [],
+         permissions: ['read_repository'],
+         tools: null,
+         maxTokens: null,
+         temperature: null,
+      },
+      task: { prompt: 'Inspect the repository.', issue: null, comments: [], dependencies: [], projectResources: [], priorWork: null },
+      transcript: [],
+      repo: null,
+      completion: null,
+      env: {},
+      berry: { apiUrl: 'https://berry.example', token: 'task-token' },
+   });
+}
+
+/** A Vibe process that prints `lines` and exits; `onSpawn` sees the spawn before it runs. */
+function scripted(lines: string[], onSpawn: (spec: MistralSpawn) => Promise<void> | void) {
+   let killed = false;
+   const launch = (spec: MistralSpawn): MistralChild => {
+      const ready = Promise.resolve(onSpawn(spec));
+      return {
+         async *lines() {
+            await ready;
+            for (const line of lines) {
+               if (killed) return;
+               yield line;
+            }
+         },
+         exited: ready.then(() => ({ code: 0, error: null, stderr: '' })),
+         kill() {
+            killed = true;
+         },
+      };
+   };
+   return { launch, killed: () => killed };
+}
+
+describe('Mistral Vibe adapter', () => {
+   test('enables only Berry’s MCP tools, by flag and in the project config', async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'berry-vibe-run-'));
+      let args: string[] = [];
+      let config = '';
+      const child = scripted(
+         [JSON.stringify({ type: 'message', role: 'assistant', content: [{ type: 'text', text: 'Done.' }] })],
+         async (spec) => {
+            args = spec.args;
+            config = await readFile(join(spec.cwd, '.vibe', 'config.toml'), 'utf8');
+         }
+      );
+      const adapter = new MistralAgentAdapter({ launcher: child.launch });
+      try {
+         const result = await adapter.start({
+            envelope: envelope(),
+            credential,
+            workingDirectory: directory,
+            stateDirectory: join(directory, 'state'),
+            tools: [],
+            emit: () => undefined,
+            signal: new AbortController().signal,
+         });
+         assert.equal(result.text, 'Done.');
+         const enabled = args.flatMap((arg, index) => (args[index - 1] === '--enabled-tools' ? [arg] : []));
+         assert.deepEqual(enabled, [...MISTRAL_ENABLED_TOOLS]);
+         assert.ok(enabled.every((pattern) => /^(?:mcp_)?berry/.test(pattern)));
+         // Auto-approve stays, but only after the allowlist.
+         assert.ok(args.indexOf('--approval-policy') > args.lastIndexOf('--enabled-tools'));
+         assert.match(config, /^enabled_tools = \["berry_\*", "mcp_berry\*"\]$/m);
+         assert.match(config, /^disabled_tools = \[.*"bash".*"process_start".*\]$/m);
+         assert.match(config, /\[\[mcp_servers\]\]\nname = "berry"/);
+      } finally {
+         await rm(directory, { recursive: true, force: true });
+      }
+   });
+
+   test('the tool flags allow nothing a built-in is called', () => {
+      const args = mistralToolArgs();
+      const enabled = args.filter((_, index) => args[index - 1] === '--enabled-tools');
+      for (const native of ['bash', 'read_file', 'write_file', 'search_replace', 'process_start', 'todo', 'web_fetch', 'run_typescript']) {
+         assert.equal(
+            enabled.some((pattern) => new RegExp(`^${pattern.replace('*', '.*')}$`).test(native)),
+            false,
+            native
+         );
+      }
+   });
+
+   test('a forbidden built-in seen running stops the run; a refused call does not', async () => {
+      assert.equal(mistralForbiddenTool('bash'), true);
+      assert.equal(mistralForbiddenTool('agents.spawn'), true);
+      assert.equal(mistralForbiddenTool('berry_bash'), false);
+      assert.equal(mistralForbiddenTool('mcp_berry.write_file'), false);
+      const running = readEvent(
+         JSON.stringify({ type: 'effect', id: 'e1', detail: { toolName: 'bash' }, state: { status: 'running' } }),
+         'devstral'
+      );
+      assert.equal(running?.failure?.code, 'RUNTIME_PROTOCOL');
+      assert.equal(running?.failure?.retryable, false);
+      const refused = readEvent(
+         JSON.stringify({ type: 'effect', id: 'e2', detail: { toolName: 'bash' }, state: { status: 'failed' } }),
+         'devstral'
+      );
+      assert.equal(refused?.failure, null);
+      const berry = readEvent(
+         JSON.stringify({ type: 'effect', id: 'e3', detail: { toolName: 'berry_bash' }, state: { status: 'running' } }),
+         'devstral'
+      );
+      assert.equal(berry?.failure, null);
+
+      const directory = await mkdtemp(join(tmpdir(), 'berry-vibe-run-'));
+      const child = scripted(
+         [
+            JSON.stringify({ type: 'effect', id: 'e1', detail: { toolName: 'process_start' }, state: { status: 'running' } }),
+            JSON.stringify({ type: 'message', role: 'assistant', content: [{ type: 'text', text: 'Done.' }] }),
+         ],
+         () => undefined
+      );
+      const adapter = new MistralAgentAdapter({ launcher: child.launch });
+      try {
+         await assert.rejects(
+            adapter.start({
+               envelope: envelope(),
+               credential,
+               workingDirectory: directory,
+               stateDirectory: join(directory, 'state'),
+               tools: [],
+               emit: () => undefined,
+               signal: new AbortController().signal,
+            }),
+            (error: unknown) => error instanceof RuntimeAdapterError && error.code === 'RUNTIME_PROTOCOL'
+         );
+         assert.equal(child.killed(), true);
+      } finally {
+         await rm(directory, { recursive: true, force: true });
+      }
+   });
+});

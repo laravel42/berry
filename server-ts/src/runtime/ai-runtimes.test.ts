@@ -7,7 +7,13 @@ import {
    AiRuntimeRepository,
    AiRuntimeSelectionError,
    NATIVE_AI_RUNTIME,
+   completionTiers,
+   firstConnectedPlacement,
+   modelOf,
    resolveAiRuntimeSelection,
+   resolveCompletionRuntime,
+   rotatedConnectedPlacement,
+   rotatedTierModel,
 } from './ai-runtimes.ts';
 import { cleanupFixture, createIssue, seedFixture, type Fixture } from './test-fixture.ts';
 
@@ -149,6 +155,60 @@ describe('personal AI runtime connections', { skip: url ? false : 'BERRY_TEST_DA
       }
    });
 
+   test('a task a reviewer sent back runs on the tier’s next model', async () => {
+      const world = current();
+      await connect();
+      await repository.savePreference(world.workspaceId, world.userId, { runtimeId: null, modelId: null });
+      await repository.saveTierModels(world.workspaceId, world.userId, {
+         berry_max: ['kiro/first', 'kiro/second'],
+         berry_xhigh: [],
+         berry_high: [],
+         berry_mid: [],
+         berry_low: [],
+      });
+      await sql`UPDATE agents SET model_tier = 'berry_max' WHERE id = ${world.agentId}`;
+      const issueId = await createIssue(sql, world, 'Rejected task');
+      const select = () =>
+         resolveAiRuntimeSelection(sql, {
+            workspaceId: world.workspaceId,
+            userId: world.userId,
+            issueId,
+            overrideRuntimeId: null,
+            overrideModelId: null,
+            berryAgentId: world.agentId,
+         });
+      try {
+         assert.equal((await select()).modelId, 'first');
+         await sql`UPDATE issues SET review_rejections = 1 WHERE id = ${issueId}`;
+         assert.equal((await select()).modelId, 'second');
+         await sql`UPDATE issues SET review_rejections = 2 WHERE id = ${issueId}`;
+         assert.equal((await select()).modelId, 'first');
+      } finally {
+         await sql`UPDATE agents SET model_tier = NULL WHERE id = ${world.agentId}`;
+         await sql`DELETE FROM workspace_tier_models WHERE workspace_id = ${world.workspaceId}`;
+      }
+   });
+
+   test('a light completion runs on berry_low, and on the agent’s tier when berry_low is empty', async () => {
+      const world = current();
+      await connect();
+      await sql`UPDATE agents SET model_tier = 'berry_max' WHERE id = ${world.agentId}`;
+      const tiers = (low: string[]) => ({ berry_max: ['kiro/big'], berry_xhigh: [], berry_high: [], berry_mid: [], berry_low: low });
+      try {
+         await repository.saveTierModels(world.workspaceId, world.userId, tiers(['kiro/small']));
+         const pick = (purpose: string) =>
+            resolveCompletionRuntime(sql, { workspaceId: world.workspaceId, berryAgentId: world.agentId, userId: null, purpose });
+         assert.equal((await pick('chat_title')).modelId, 'small');
+         assert.equal((await pick('review_gate')).modelId, 'big');
+         assert.equal((await pick('chat')).modelId, 'big');
+         await repository.saveTierModels(world.workspaceId, world.userId, tiers([]));
+         assert.equal((await pick('chat_title')).modelId, 'big');
+      } finally {
+         await sql`UPDATE agents SET model_tier = NULL WHERE id = ${world.agentId}`;
+         await sql`DELETE FROM workspace_tier_models WHERE workspace_id = ${world.workspaceId}`;
+      }
+   });
+
    test('an explicit native override is refused', async () => {
       const world = current();
       await connect();
@@ -210,5 +270,44 @@ describe('personal AI runtime connections', { skip: url ? false : 'BERRY_TEST_DA
          (error: unknown) =>
             error instanceof AiRuntimeSelectionError && error.code === 'AI_RUNTIME_UNAVAILABLE'
       );
+   });
+});
+
+describe('tier model choice', () => {
+   test('rotation walks the tier’s connected models and wraps round', () => {
+      const entries = ['claude/opus', 'kiro/auto', 'codex/gpt', 'claude/sonnet'];
+      const connected = new Set(['claude', 'codex']);
+      assert.deepEqual(firstConnectedPlacement(entries, connected), { runtimeId: 'claude', modelId: 'opus' });
+      assert.deepEqual(rotatedConnectedPlacement(entries, connected, 1), { runtimeId: 'codex', modelId: 'gpt' });
+      assert.deepEqual(rotatedConnectedPlacement(entries, connected, 2), { runtimeId: 'claude', modelId: 'sonnet' });
+      assert.deepEqual(rotatedConnectedPlacement(entries, connected, 3), { runtimeId: 'claude', modelId: 'opus' });
+      assert.equal(rotatedConnectedPlacement(entries, new Set(), 1), null);
+      assert.equal(rotatedTierModel(entries, 'claude', 0), 'opus');
+      assert.equal(rotatedTierModel(entries, 'claude', 1), 'sonnet');
+      assert.equal(rotatedTierModel(entries, 'claude', 4), 'opus');
+      assert.equal(rotatedTierModel(entries, 'cursor', 1), null);
+   });
+
+   test('light purposes try berry_low first; the review gate and chat keep the agent’s tier', () => {
+      assert.deepEqual(completionTiers('berry_max', 'chat_title'), ['berry_low', 'berry_max']);
+      assert.deepEqual(completionTiers('berry_high', 'editor_assist'), ['berry_low', 'berry_high']);
+      assert.deepEqual(completionTiers('berry_low', 'chat_title'), ['berry_low']);
+      assert.deepEqual(completionTiers('berry_max', 'review_gate'), ['berry_max']);
+      assert.deepEqual(completionTiers('berry_max', 'chat'), ['berry_max']);
+      assert.deepEqual(completionTiers('berry_max', null), ['berry_max']);
+   });
+
+   test('a Bedrock connection defaults to a tool-capable Claude, not the first id alphabetically', () => {
+      const metadata = {
+         models: [
+            { id: 'ai21.j2-ultra-v1' },
+            { id: 'amazon.nova-lite-v1:0' },
+            { id: 'us.anthropic.claude-3-5-haiku-20241022-v1:0' },
+            { id: 'us.anthropic.claude-sonnet-4-5-20250929-v1:0' },
+         ],
+      };
+      assert.equal(modelOf(metadata, { id: 'bedrock', defaultModel: null }), 'us.anthropic.claude-sonnet-4-5-20250929-v1:0');
+      assert.equal(modelOf(metadata, { id: 'openai', defaultModel: null }), 'ai21.j2-ultra-v1');
+      assert.equal(modelOf({}, { id: 'bedrock', defaultModel: null }), 'default');
    });
 });

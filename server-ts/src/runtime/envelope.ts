@@ -109,6 +109,13 @@ export const mcpServerRefSchema = z.object({
    allowedTools: z.array(z.string().min(1)).nullable(),
 });
 
+/**
+ * An AWS Region name, such as `us-east-1` or `ap-southeast-2`. It becomes part
+ * of a hostname, so nothing else passes. The one copy: the envelope, the
+ * runtime's Bedrock client and the control plane's connect check all use it.
+ */
+export const AWS_REGION_PATTERN = /^[a-z]{2}(?:-[a-z]+)+-\d{1,2}$/;
+
 const runtimeCredentialSchema = z.object({
    type: z.enum(['oauth', 'api_key']),
    token: z.string().min(1),
@@ -121,7 +128,7 @@ const runtimeCredentialSchema = z.object({
     */
    baseUrl: z.url({ protocol: /^https?$/ }).max(2048).optional(),
    /** The AWS Region an Amazon Bedrock key calls. Not a secret. */
-   region: z.string().regex(/^[a-z]{2}(?:-[a-z]+)+-\d{1,2}$/).optional(),
+   region: z.string().regex(AWS_REGION_PATTERN).optional(),
 });
 
 export const taskEnvelopeSchema = z.object({
