@@ -16,11 +16,12 @@ import {
 } from '@/components/ui/context-menu';
 import { colorForAgent } from '@/lib/agent-color';
 import { cn } from '@/lib/utils';
-import { useAgentAvatarSrc, type Agent, type AgentRoster } from '@/lib/agents';
+import { agentTier, useAgentAvatarSrc, type Agent, type AgentRoster } from '@/lib/agents';
 import type { AgentColumn } from '@/store/agents-list-store';
 import { AgentRowFields } from './agent-row-fields';
 import { AgentSparkline } from './agent-sparkline';
 import { AgentWorkloadChip } from './agent-workload-chip';
+import { TierChip } from './tier-chip';
 
 export interface AgentRowActions {
    onDuplicate: (agent: Agent) => void;
@@ -41,6 +42,7 @@ interface AgentLineProps {
 
 /** The widths every cell shares with its header, so the two line up. */
 export const COLUMN_WIDTH: Record<AgentColumn, string> = {
+   tier: 'w-20',
    activity: 'w-24',
    lastActive: 'w-28',
    access: 'w-28',
@@ -48,6 +50,7 @@ export const COLUMN_WIDTH: Record<AgentColumn, string> = {
 
 /** Columns that drop out before the row starts crowding the name. */
 export const COLUMN_BREAKPOINT: Partial<Record<AgentColumn, string>> = {
+   tier: 'hidden sm:flex',
    activity: 'hidden md:flex',
    lastActive: 'hidden lg:flex',
    access: 'hidden 2xl:flex',
@@ -173,6 +176,10 @@ export default function AgentLine({
                      ) : null}
                   </div>
                </Link>
+
+               <Cell column="tier" columns={columns}>
+                  <TierChip tier={agentTier(agent)} />
+               </Cell>
 
                <Cell column="activity" columns={columns}>
                   {roster ? (

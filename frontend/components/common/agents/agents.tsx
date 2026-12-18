@@ -452,6 +452,7 @@ export default function Agents() {
                            <span aria-hidden>{sortDescending ? ' ↓' : ' ↑'}</span>
                         ) : null}
                      </button>
+                     {header('tier', t('colTier'))}
                      {header('activity', t('colActivity'))}
                      {header('lastActive', t('colLastActive'))}
                      {header('access', t('colAccess'), 'justify-end')}

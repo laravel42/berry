@@ -15,13 +15,13 @@ export type AgentsScope = 'all' | 'archived';
 
 export type AgentsSortKey = 'activity' | 'name' | 'runs' | 'created';
 
-export type AgentColumn = 'activity' | 'lastActive' | 'access';
+export type AgentColumn = 'tier' | 'activity' | 'lastActive' | 'access';
 
 /** Every column the picker offers, in the order the table lays them out. */
-export const AGENT_COLUMNS: AgentColumn[] = ['activity', 'lastActive', 'access'];
+export const AGENT_COLUMNS: AgentColumn[] = ['tier', 'activity', 'lastActive', 'access'];
 
 /** The columns a fresh workspace sees. */
-const DEFAULT_COLUMNS: AgentColumn[] = ['activity', 'lastActive'];
+const DEFAULT_COLUMNS: AgentColumn[] = ['tier', 'activity', 'lastActive'];
 
 interface AgentsListState {
    scope: AgentsScope;

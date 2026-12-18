@@ -101,7 +101,8 @@
       "hoverNoSkills": "No skills",
       "hoverOpen": "Open profile",
       "runtimeDefault": "Default",
-      "sparkEmptyShort": "No runs"
+      "sparkEmptyShort": "No runs",
+      "colTier": "Tier"
    },
    "detail": {
       "loading": "Loading agent…",
