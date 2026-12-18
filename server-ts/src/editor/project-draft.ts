@@ -27,6 +27,8 @@ export interface ProjectDraftFields {
    priority: ProjectDraftPriority;
    startDate: string | null;
    targetDate: string | null;
+   /** The repository the project delivers into (`owner/name` or GitLab path), or null. */
+   repository: string | null;
 }
 
 /** What the assistant wants changed. A field left out is left alone. */
@@ -73,7 +75,7 @@ function system(today: string): string {
 
 A project has these fields:
 - name: short and specific, a few words.
-- description: a Markdown brief. Open with a sentence on the outcome, then sections such as "Scope", "Out of scope", "Milestones" and "Risks" when they earn their place. Keep the person's own text and headings where they still make sense. Rewrite the whole field, never a fragment.
+- description: a Markdown brief. Open with a sentence on the outcome, then sections such as "Scope", "Out of scope", "Milestones" and "Risks" when they earn their place. When the project has a linked repository, use its name and purpose as context — the description is also read by AI agents assigned to tasks in this project, so write it so an agent dropped into a task understands what the project is about, what the repository contains, and what is expected of work in it. Keep the person's own text and headings where they still make sense. Rewrite the whole field, never a fragment.
 - status: one of ${PROJECT_DRAFT_STATUSES.map((status) => `"${status}" (${STATUS_WORDS[status]})`).join(', ')}.
 - priority: one of ${PROJECT_DRAFT_PRIORITIES.map((priority) => `"${priority}"`).join(', ')}.
 - startDate and targetDate: YYYY-MM-DD. Today is ${today}. The target is on or after the start.
@@ -162,6 +164,7 @@ function userTurn(draft: ProjectDraftFields, message: string): string {
       priority: draft.priority,
       startDate: draft.startDate,
       targetDate: draft.targetDate,
+      repository: draft.repository,
    };
    return `The form as it stands (JSON):\n${JSON.stringify(fields, null, 2)}\n\nMessage:\n${message}`;
 }

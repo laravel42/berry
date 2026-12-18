@@ -41,6 +41,7 @@ const projectDraftSchema = z.strictObject({
       priority: z.enum(PROJECT_DRAFT_PRIORITIES),
       startDate: isoDate.nullable(),
       targetDate: isoDate.nullable(),
+      repository: z.string().max(500).nullable(),
    }),
 });
 

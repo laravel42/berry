@@ -88,6 +88,7 @@ function toDraftFields(form: ProjectFormState): ProjectDraftFields {
       priority: isProjectDraftPriority(form.priority.id) ? form.priority.id : 'no-priority',
       startDate: toIsoDate(form.startDate) ?? null,
       targetDate: toIsoDate(form.targetDate) ?? null,
+      repository: form.githubRepo ?? form.gitlabRepo ?? null,
    };
 }
 
