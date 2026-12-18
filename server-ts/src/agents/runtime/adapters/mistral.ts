@@ -58,6 +58,11 @@ const INHERITED = [
    'SSL_CERT_FILE',
    'SSL_CERT_DIR',
    'NODE_EXTRA_CA_CERTS',
+   // Vibe reads its OIDC token from the system keyring over D-Bus. Without
+   // these the CLI cannot reach the keyring and reports the sign-in expired.
+   'DBUS_SESSION_BUS_ADDRESS',
+   'XDG_RUNTIME_DIR',
+   'SSH_AUTH_SOCK',
    // Vibe's own config home. Inherited so a probe finds the user's own
    // subscription login; Berry never reads the credential files.
    'VIBE_HOME',

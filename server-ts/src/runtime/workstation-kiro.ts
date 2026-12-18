@@ -28,6 +28,12 @@ const INHERITED = new Set([
    // Grok reads its subscription login from $GROK_HOME (default ~/.grok);
    // forward it so a non-default config home still finds the user's login.
    'GROK_HOME',
+   // Vibe reads its OIDC token from the system keyring over D-Bus. Without
+   // these, a workstation child process cannot reach the keyring and reports
+   // the sign-in as expired.
+   'DBUS_SESSION_BUS_ADDRESS',
+   'XDG_RUNTIME_DIR',
+   'SSH_AUTH_SOCK',
 ]);
 
 export interface WorkstationKiro {
