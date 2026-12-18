@@ -11,6 +11,8 @@ export const API_SCOPES = [
    'issues:write',
    'comments:read',
    'comments:write',
+   'projects:read',
+   'projects:write',
    'storage:read',
    'storage:write',
 ] as const;

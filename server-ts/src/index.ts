@@ -1162,6 +1162,8 @@ registry.registerAll(
       sql,
       issues,
       comments,
+      boards,
+      projects,
       plugins: pluginRuntime,
       installations: pluginRepository,
       broadcaster,
