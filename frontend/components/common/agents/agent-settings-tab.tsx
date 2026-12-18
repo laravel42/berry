@@ -243,7 +243,9 @@ export default function AgentSettingsTab({
                         tier={tier}
                         model={model}
                         disabled={
-                           readOnly && !tierEditable ? true : !aiAvailable || hasTierModels !== true
+                           readOnly && !tierEditable
+                              ? true
+                              : !aiAvailable || (tierEditable ? false : hasTierModels !== true)
                         }
                         onTierChange={setTier}
                         onUnpin={() => {
