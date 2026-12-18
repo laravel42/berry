@@ -258,7 +258,8 @@
          },
          "leaderboardUnavailable": "Leaderboard unavailable",
          "pinned": "Pinned: {model}",
-         "useTier": "Use tier"
+         "useTier": "Use tier",
+         "noModels": "No models on this tier"
       },
       "tabGeneral": "General",
       "heroRunning": "Running now",
@@ -346,7 +347,7 @@
       "headerMenu": "Conversation actions",
       "tierModel": "Model",
       "tierModelFailed": "The model could not be changed.",
-      "composerPlaceholder": "Message {name}…",
+      "composerPlaceholder": "Plan, search, build anything",
       "send": "Send",
       "voiceOpen": "Talk",
       "queue": "Queue",
@@ -395,7 +396,6 @@
       "followingQueued": "Waiting to start",
       "pin": "Pin",
       "unpin": "Unpin",
-      "composerPlaceholder": "Plan, search, build anything",
       "repositoryCurrent": "Repository: {name}",
       "repositoryNone": "Repository",
       "repositoryClear": "No repository",

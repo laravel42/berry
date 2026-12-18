@@ -19,7 +19,14 @@ import { UnsavedChangesBar } from '@/components/common/unsaved-changes-bar';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { BerryApiError } from '@/lib/api';
-import { getModelTiers, isTier, updateAgentConfig, type Agent, type Tier } from '@/lib/agents';
+import {
+   getModelTiers,
+   isTier,
+   updateAgentConfig,
+   type Agent,
+   type Tier,
+   type TierPlacement,
+} from '@/lib/agents';
 import { cn } from '@/lib/utils';
 import { useAiAvailable } from '@/hooks/use-ai-available';
 
@@ -62,26 +69,21 @@ export default function AgentSettingsTab({
    // The tier picks a provider's model: shown but disabled when no AI provider
    // is connected (no models are listed on any tier).
    const aiAvailable = useAiAvailable() === true;
-   // Tiers with no models placed on any of them cannot run anything: disable
-   // the selector so a tier cannot be picked that has nothing to run on.
-   const [hasTierModels, setHasTierModels] = useState<boolean | null>(null);
+   // Which models are placed on each tier, so tiers with none are not selectable.
+   const [placement, setPlacement] = useState<TierPlacement | null>(null);
    useEffect(() => {
       if (!aiAvailable) {
-         setHasTierModels(false);
+         setPlacement(null);
          return;
       }
       let cancelled = false;
       getModelTiers()
          .then((mt) => {
             if (cancelled) return;
-            const placement = mt.placement?.tiers;
-            const any = placement
-               ? Object.values(placement).some((list) => list.length > 0)
-               : mt.tiers.some((entry) => entry.models.length > 0);
-            setHasTierModels(any);
+            setPlacement(mt.placement?.tiers ?? null);
          })
          .catch(() => {
-            if (!cancelled) setHasTierModels(false);
+            if (!cancelled) setPlacement(null);
          });
       return () => {
          cancelled = true;
@@ -242,11 +244,8 @@ export default function AgentSettingsTab({
                         agent={agent}
                         tier={tier}
                         model={model}
-                        disabled={
-                           readOnly && !tierEditable
-                              ? true
-                              : !aiAvailable || (tierEditable ? false : hasTierModels !== true)
-                        }
+                        placement={placement}
+                        disabled={readOnly && !tierEditable ? true : !aiAvailable}
                         onTierChange={setTier}
                         onUnpin={() => {
                            setProvider(null);

@@ -4,7 +4,14 @@ import { Check } from 'lucide-react';
 import { useTranslations } from 'next-intl';
 
 import { Button } from '@/components/ui/button';
-import { gatewayPin, isTier, MAIN_TIERS, type Agent, type Tier } from '@/lib/agents';
+import {
+   gatewayPin,
+   isTier,
+   MAIN_TIERS,
+   type Agent,
+   type Tier,
+   type TierPlacement,
+} from '@/lib/agents';
 import { useTierNames } from '@/lib/tier-names';
 import { cn } from '@/lib/utils';
 
@@ -61,6 +68,8 @@ interface AgentTierSectionProps {
    /** Draft pinned model; a gateway id (`vendor/model`) overrides the tier. */
    model: string | null;
    disabled?: boolean;
+   /** Which models are placed on each tier; a tier with none is not selectable. */
+   placement?: TierPlacement | null;
    onTierChange: (tier: Tier | null) => void;
    /** Clear the pinned model so the tier chooses again. */
    onUnpin: () => void;
@@ -78,6 +87,7 @@ export function AgentTierSection({
    tier,
    model,
    disabled = false,
+   placement = null,
    onTierChange,
    onUnpin,
    bare = false,
@@ -91,23 +101,31 @@ export function AgentTierSection({
 
    const names = useTierNames();
 
+   /** A tier with no models placed cannot run anything: it is not selectable. */
+   const tierHasModels = (name: Tier): boolean => {
+      if (!placement) return true;
+      return (placement[name]?.length ?? 0) > 0;
+   };
+
    const choose = (next: Tier) => {
-      if (disabled) return;
+      if (disabled || !tierHasModels(next)) return;
       onTierChange(next === recommended ? null : next);
    };
 
    const option = (name: Tier) => {
       const selected = name === effective;
+      const empty = !tierHasModels(name);
       return (
          <button
             key={name}
             type="button"
             role="radio"
             aria-checked={selected}
-            disabled={disabled}
+            disabled={disabled || empty}
+            title={empty ? t('noModels') : undefined}
             onClick={() => choose(name)}
             className={cn(
-               'relative flex min-w-0 items-center justify-between gap-2 rounded-md border px-4 py-3 text-left outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-default',
+               'relative flex min-w-0 items-center justify-between gap-2 rounded-md border px-4 py-3 text-left outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-default disabled:opacity-40',
                selected ? TIER_CARD[name].chosen : TIER_CARD[name].idle
             )}
          >
