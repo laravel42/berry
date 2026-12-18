@@ -32,6 +32,8 @@ const tierOf = (agent: Agent): Tier | null => (isTier(agent.tier) ? agent.tier :
 interface AgentSettingsTabProps {
    agent: Agent;
    readOnly: boolean;
+   /** The Orchestrator: name/description stay locked, but its tier is editable. */
+   tierEditable?: boolean;
    onChange: (agent: Agent) => void;
    /** Told whenever an editor holds unsaved settings, for the page's leave guard. */
    onDirtyChange: (dirty: boolean) => void;
@@ -49,6 +51,7 @@ interface AgentSettingsTabProps {
 export default function AgentSettingsTab({
    agent,
    readOnly,
+   tierEditable = false,
    onChange,
    onDirtyChange,
    onForbidden,
@@ -56,7 +59,8 @@ export default function AgentSettingsTab({
 }: AgentSettingsTabProps) {
    const t = useTranslations('agentsChat.detail');
    const common = useTranslations('agentsChat.common');
-   // The tier picks a provider's model: hidden with no AI provider connected.
+   // The tier picks a provider's model: shown but disabled when no AI provider
+   // is connected (no models are listed on any tier).
    const aiAvailable = useAiAvailable() === true;
 
    const failed = useCallback(
@@ -207,22 +211,20 @@ export default function AgentSettingsTab({
                         onChange={(event) => setDescription(event.target.value)}
                      />
                   </FormRow>
-                  {aiAvailable ? (
-                     <FormRow label={t('tiers.title')} caption={t('setTierHint')}>
-                        <AgentTierSection
-                           bare
-                           agent={agent}
-                           tier={tier}
-                           model={model}
-                           disabled={readOnly}
-                           onTierChange={setTier}
-                           onUnpin={() => {
-                              setProvider(null);
-                              setModel(null);
-                           }}
-                        />
-                     </FormRow>
-                  ) : null}
+                  <FormRow label={t('tiers.title')} caption={t('setTierHint')}>
+                     <AgentTierSection
+                        bare
+                        agent={agent}
+                        tier={tier}
+                        model={model}
+                        disabled={readOnly && !tierEditable ? true : !aiAvailable}
+                        onTierChange={setTier}
+                        onUnpin={() => {
+                           setProvider(null);
+                           setModel(null);
+                        }}
+                     />
+                  </FormRow>
                </div>
             </div>
 

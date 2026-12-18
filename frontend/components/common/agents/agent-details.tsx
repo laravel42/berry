@@ -381,6 +381,7 @@ export default function AgentDetails({ agentId }: { agentId: string }) {
                   <AgentSettingsTab
                      agent={agent}
                      readOnly={locked}
+                     tierEditable={managed}
                      onChange={onChanged}
                      onDirtyChange={setDirty}
                      onForbidden={() => setReadOnly(true)}
