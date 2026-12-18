@@ -173,7 +173,7 @@ them:
    (the planner's calls).
 2. **Dispatcher** (`src/runs/dispatcher.ts`) — claims a queued run with
    `SKIP LOCKED` under a renewed lease and sweeps expired leases. Runs only
-   when an executor exists. Task runs are bounded by `BERRY_RUN_CONCURRENCY`;
+   when an executor exists. Task runs are bounded by `BERRY_MAX_CONCURRENCY`;
    interactive runs (single model calls and chat replies) have their own
    `interactiveConcurrency` slots (default 2), claimed first, so a backlog of
    task runs never leaves a chat unanswered.

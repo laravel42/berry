@@ -601,7 +601,7 @@ function localArtifactDirectory(env: NodeJS.ProcessEnv): string {
 function agents(env: NodeJS.ProcessEnv): AgentConfig {
    return {
       defaultModel: (env.BERRY_AGENT_DEFAULT_MODEL ?? '').trim(),
-      concurrency: positive(env.BERRY_RUN_CONCURRENCY, 2),
+      concurrency: positive(env.BERRY_MAX_CONCURRENCY, 2),
       maxRepairs: positive(env.PLANNER_MAX_REPAIRS, 2),
       maxCriticRounds: positive(env.PLANNER_MAX_CRITIC_ROUNDS, 1),
       maxTokens: env.BERRY_AGENT_MAX_TOKENS ? positive(env.BERRY_AGENT_MAX_TOKENS, 32_000) : null,
@@ -1073,7 +1073,7 @@ function runtime(env: NodeJS.ProcessEnv): RuntimeConfig {
       authToken: (env.BERRY_RUNTIME_AUTH_TOKEN ?? '').trim() || null,
       maxTokens: env.BERRY_AGENT_MAX_TOKENS ? positive(env.BERRY_AGENT_MAX_TOKENS, 32_000) : null,
       defaultModel: (env.BERRY_AGENT_DEFAULT_MODEL ?? '').trim(),
-      concurrency: positive(env.BERRY_RUN_CONCURRENCY, 2),
+      concurrency: positive(env.BERRY_MAX_CONCURRENCY, 2),
       maxContinuations: continuations(env.BERRY_RUN_MAX_CONTINUATIONS),
       tokenTtlSeconds: Math.min(positive(env.BERRY_TASK_TOKEN_TTL_SECONDS, 28_800), 28_800),
       callbackUrl: origin(env.BERRY_RUNTIME_CALLBACK_URL),

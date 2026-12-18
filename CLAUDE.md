@@ -56,7 +56,7 @@ To run DB-backed tests, create a schema-only copy of the dev database and point 
 
 **Agent runs (ADR-0014, the current design):** Berry is the control plane and imports no model SDK.
 1. A trigger such as `POST /api/v1/issues/{ref}/runs`, auto-dispatch or an autopilot queues a task.
-2. `src/runs/dispatcher.ts` claims it with `SKIP LOCKED` under a renewed lease and sweeps expired leases. Task runs share `BERRY_RUN_CONCURRENCY` slots; chat replies and `kind: 'completion'` runs have their own slots, claimed first.
+2. `src/runs/dispatcher.ts` claims it with `SKIP LOCKED` under a renewed lease and sweeps expired leases. Task runs share `BERRY_MAX_CONCURRENCY` slots; chat replies and `kind: 'completion'` runs have their own slots, claimed first.
 3. The dispatcher builds a `TaskEnvelope` and sends it via `InvokeAgentRuntime` (`src/runtime/agentcore-transport.ts`). With only `BERRY_AGENT_RUNTIME_URL` set, it goes over HTTP to the same image instead.
 4. The runtime streams `LifecycleEvent`s back (`task.started|message|usage|completed|failed`). `src/runs/ledger.ts` is the only writer of run state.
 5. The Strands loop still ships in the runtime image, built from `server-ts/sandbox/agentcore/Dockerfile` using the sources in `src/agents/runtime/`. That image has no native model factory. Agent runs and completions use a connected subscription CLI (ADR-0019).
