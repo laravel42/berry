@@ -560,18 +560,31 @@ export class RuntimeTaskExecutor implements Executor {
       let verified: Extract<TaskMessage, { kind: 'verified' }> | null = null;
       const usageEvents = run.usageEvents ?? new Set<string>();
       let frame = run.cursor;
+      // The idle deadline keys off *recorded* events, not raw stream frames: a
+      // runtime can trickle frames (the prompt, model notices) while recording
+      // nothing, and that is exactly the stuck case the deadline exists for.
+      // Total frame silence is caught by the race in #idleGuard instead.
+      const idleMs = this.#streamIdleMs;
+      let lastRecordedAt = Date.now();
       for await (const event of events) {
          log?.event(event);
          if (abort.aborted) break;
+         if (Date.now() - lastRecordedAt > idleMs) {
+            run.onIdle?.();
+            throw new StreamIdleTimeout();
+         }
          const frameIndex = frame++;
+         let recorded = false;
          if (event.type === 'task.started') {
             // A resumed run started long ago; only a fresh one is moved to running.
             if (!run.resumed) await recorder.started();
+            recorded = true;
          } else if (event.type === 'task.prompt') {
             this.#o.logger?.info('runtime prompt', { runId, role: event.prompt.role, prompt: event.prompt.text });
          } else if (event.type === 'task.message') {
             if (event.message.kind === 'verified') verified = event.message;
             await recorder.message(event.message);
+            recorded = true;
          } else if (event.type === 'task.usage') {
             const eventId = usageEventIdentity(event.usage.eventId, run.session, frameIndex);
             if (!usageEvents.has(eventId)) {
@@ -596,6 +609,7 @@ export class RuntimeTaskExecutor implements Executor {
                      throw new RuntimeUnavailable('Usage could not be recorded; execution accounting is incomplete');
                   });
             }
+            recorded = true;
          } else if (event.type === 'task.failed') {
             const reported = {
                code: event.failure.code,
@@ -611,6 +625,7 @@ export class RuntimeTaskExecutor implements Executor {
          } else if (event.type === 'task.completed') {
             return await this.#succeed(task, recorder, usage, event.result, delivery, verified);
          }
+         if (recorded) lastRecordedAt = Date.now();
          await advance();
       }
       if (partial) return null;
