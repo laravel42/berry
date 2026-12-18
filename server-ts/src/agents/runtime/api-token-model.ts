@@ -402,8 +402,9 @@ function anthropicRequest(
    const lastTool = tools.at(-1);
    if (lastTool) lastTool.cache_control = EPHEMERAL;
    const conversation = anthropicMessages(messages);
-   const lastBlock = conversation.at(-1)?.content.at(-1);
-   if (lastBlock) lastBlock.cache_control = EPHEMERAL;
+   // Anthropic refuses a breakpoint on an empty text block or on thinking.
+   const lastBlock = conversation.at(-1)?.content.at(-1) as Record<string, unknown> | undefined;
+   if (lastBlock && cacheable(lastBlock)) lastBlock.cache_control = EPHEMERAL;
    const body: Record<string, unknown> = {
       model: options.model,
       max_tokens: options.maxTokens ?? DEFAULT_MAX_TOKENS,
@@ -421,6 +422,11 @@ function anthropicRequest(
 }
 
 const EPHEMERAL = { type: 'ephemeral' } as const;
+
+function cacheable(block: Record<string, unknown>): boolean {
+   if (block.type === 'text') return typeof block.text === 'string' && block.text.trim() !== '';
+   return block.type === 'tool_use' || block.type === 'tool_result' || block.type === 'image';
+}
 const CACHE_POINT = { cachePoint: { type: 'default' } } as const;
 
 /**
@@ -429,7 +435,9 @@ const CACHE_POINT = { cachePoint: { type: 'default' } } as const;
  * messages. Any other model refuses a request that carries one.
  */
 function bedrockCaching(model: string): { system: boolean; tools: boolean; messages: boolean } {
-   if (/anthropic\.claude/i.test(model)) return { system: true, tools: true, messages: true };
+   // Only Claude 3.5 Haiku, 3.7 Sonnet and Claude 4 or later take cache
+   // points; older Claude models refuse a request that carries one.
+   if (/anthropic\.claude-(?:3-5-haiku|3-7-|(?:opus|sonnet|haiku)-[4-9]|[4-9])/i.test(model)) return { system: true, tools: true, messages: true };
    if (/amazon\.nova/i.test(model)) return { system: true, tools: false, messages: true };
    return { system: false, tools: false, messages: false };
 }

@@ -22,6 +22,8 @@ export interface SnapshotCache {
 }
 
 export interface SnapshotKey {
+   /** Part of the key so a copy is only served to the workspace that fetched it. */
+   workspaceId: string;
    provider: string;
    repository: string;
    commit: string;
@@ -59,7 +61,7 @@ export function snapshotCache(options: { directory: string; maxBytes: number }):
    return {
       async open(key, fetch) {
          if (!/^[0-9a-f]{40,64}$/i.test(key.commit)) return bodyOf(await fetch());
-         const path = join(directory, `${createHash('sha256').update(`${key.provider}\0${key.repository}\0${key.commit.toLowerCase()}`).digest('hex')}.tar.gz`);
+         const path = join(directory, `${createHash('sha256').update(`${key.workspaceId}\0${key.provider}\0${key.repository}\0${key.commit.toLowerCase()}`).digest('hex')}.tar.gz`);
          const cached = await openFile(path);
          if (cached) return cached;
          const body = bodyOf(await fetch());

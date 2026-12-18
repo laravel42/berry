@@ -20,13 +20,16 @@ test('an archive at a commit is fetched once, then served from disk', async () =
       fetched += 1;
       return new Response('archive bytes');
    };
-   const key = { provider: 'github', repository: 'acme/app', commit: COMMIT };
+   const key = { workspaceId: 'ws-1', provider: 'github', repository: 'acme/app', commit: COMMIT };
    assert.equal(await text(await cache.open(key, fetch)), 'archive bytes');
    assert.equal(await text(await cache.open(key, fetch)), 'archive bytes');
    assert.equal(fetched, 1);
    // Another repository or commit is its own entry.
    await text(await cache.open({ ...key, repository: 'acme/other' }, fetch));
    assert.equal(fetched, 2);
+   // A copy is never served to another workspace.
+   await text(await cache.open({ ...key, workspaceId: 'ws-2' }, fetch));
+   assert.equal(fetched, 3);
 });
 
 test('a name that is not a full commit id is never cached', async () => {
@@ -37,7 +40,7 @@ test('a name that is not a full commit id is never cached', async () => {
       fetched += 1;
       return new Response('main');
    };
-   const key = { provider: 'github', repository: 'acme/app', commit: 'main' };
+   const key = { workspaceId: 'ws-1', provider: 'github', repository: 'acme/app', commit: 'main' };
    await text(await cache.open(key, fetch));
    await text(await cache.open(key, fetch));
    assert.equal(fetched, 2);
@@ -48,7 +51,7 @@ test('the directory is kept under its cap, least recently used out first', async
    const directory = mkdtempSync(join(tmpdir(), 'snapshot-cache-'));
    const cache = snapshotCache({ directory, maxBytes: 25 });
    const body = (fill: string) => async () => new Response(fill.repeat(10));
-   const key = (n: number) => ({ provider: 'github', repository: 'acme/app', commit: String(n).repeat(40) });
+   const key = (n: number) => ({ workspaceId: 'ws-1', provider: 'github', repository: 'acme/app', commit: String(n).repeat(40) });
    await text(await cache.open(key(1), body('a')));
    await new Promise((resolve) => setTimeout(resolve, 20));
    await text(await cache.open(key(2), body('b')));
@@ -68,7 +71,7 @@ test('the directory is kept under its cap, least recently used out first', async
 test('an archive past the cap is served but not kept', async () => {
    const directory = mkdtempSync(join(tmpdir(), 'snapshot-cache-'));
    const cache = snapshotCache({ directory, maxBytes: 4 });
-   const key = { provider: 'github', repository: 'acme/app', commit: COMMIT };
+   const key = { workspaceId: 'ws-1', provider: 'github', repository: 'acme/app', commit: COMMIT };
    assert.equal(await text(await cache.open(key, async () => new Response('too large'))), 'too large');
    assert.deepEqual(readdirSync(directory).filter((name) => !name.endsWith('.partial')), []);
 });

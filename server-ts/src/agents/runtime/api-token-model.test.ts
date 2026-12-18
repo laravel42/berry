@@ -293,6 +293,17 @@ test('Amazon Bedrock defaults its output ceiling and sends no cache point to a m
    assert.deepEqual(nova.body.system, [{ text: 'Be brief.' }, { cachePoint: { type: 'default' } }]);
 });
 
+test('Amazon Bedrock sends no cache point to a Claude model older than 3.5 Haiku and 3.7 Sonnet', () => {
+   for (const model of ['anthropic.claude-3-sonnet-20240229-v1:0', 'us.anthropic.claude-3-5-sonnet-20240620-v1:0', 'anthropic.claude-v2:1']) {
+      const request = buildRequest({ runtimeId: 'bedrock', model, token: TOKEN, region: 'us-east-1' }, [user('hi')], { systemPrompt: 'Be brief.' });
+      assert.equal(JSON.stringify(request.body).includes('cachePoint'), false, model);
+   }
+   for (const model of ['us.anthropic.claude-3-5-haiku-20241022-v1:0', 'us.anthropic.claude-3-7-sonnet-20250219-v1:0', 'us.anthropic.claude-opus-4-1-20250805-v1:0']) {
+      const request = buildRequest({ runtimeId: 'bedrock', model, token: TOKEN, region: 'us-east-1' }, [user('hi')], { systemPrompt: 'Be brief.' });
+      assert.equal(JSON.stringify(request.body).includes('cachePoint'), true, model);
+   }
+});
+
 test('Amazon Bedrock declares the history’s tools when a turn offers none', () => {
    const request = buildRequest(
       { runtimeId: 'bedrock', model: 'us.anthropic.claude-sonnet-4-6', token: TOKEN, region: 'us-east-1' },

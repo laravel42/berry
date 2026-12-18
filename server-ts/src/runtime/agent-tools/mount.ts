@@ -88,7 +88,7 @@ export function agentToolMounts(options: {
       // same commit is served from disk without asking the host again (and
       // without minting a token for it). Authorization was decided above.
       const body = options.snapshotCache
-         ? await options.snapshotCache.open({ provider, repository: `${owner}/${name}`, commit: snapshot.commit as string }, fetchArchive)
+         ? await options.snapshotCache.open({ workspaceId: task.workspaceId, provider, repository: `${owner}/${name}`, commit: snapshot.commit as string }, fetchArchive)
          : (await fetchArchive()).body;
       if (!body) throw ApiError.notFound('Repository snapshot');
       // Never relay upstream headers, redirect URLs, or credentials to the runtime.
