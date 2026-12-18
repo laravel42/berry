@@ -99,6 +99,11 @@ export interface RuntimeTaskExecutorOptions {
    newId?: () => string;
    /** Writes each prompt the runtime hands a model. Absent in tests. */
    logger?: Logger;
+   /**
+    * How long the runtime stream may go without a frame before the run fails
+    * as idle (retryable). Defaults to five minutes.
+    */
+   streamIdleMs?: number;
 }
 
 /** What finishing a run needs that only its envelope build knew; kept on the row for a resume. */
@@ -121,10 +126,28 @@ interface Consuming extends Resumable {
    /** How many frames of the stream were recorded before this one began. */
    cursor: number;
    resumed: boolean;
+   /** Aborts the in-flight runtime call when the stream goes idle. */
+   onIdle?: () => void;
 }
 
 /** How often the frame count is saved while a stream flows: a crash replays at most this much. */
 const CURSOR_SAVE_MS = 500;
+
+/**
+ * How long a run's runtime stream may go without a single frame before the
+ * run is failed as idle. The dispatcher's lease is renewed while the executor
+ * awaits the stream, so a runtime that stops responding would otherwise hold
+ * its slot forever; five minutes without an event means the stream is dead.
+ */
+const STREAM_IDLE_MS = 5 * 60_000;
+
+/** The runtime stream produced no frame within the idle window. */
+export class StreamIdleTimeout extends Error {
+   override readonly name = 'StreamIdleTimeout';
+   constructor() {
+      super('The runtime stream produced no event within the idle timeout.');
+   }
+}
 
 /** `first`, then the rest of `rest`: a stream whose first read was taken to see whether it opened. */
 async function* prepend<T>(first: IteratorResult<T>, rest: AsyncIterator<T>): AsyncGenerator<T> {
@@ -193,10 +216,13 @@ export class RuntimeTaskExecutor implements Executor {
       return this.#o.hosts ?? singleHost(this.#o.defaultTarget);
    }
 
+   readonly #streamIdleMs: number;
+
    constructor(options: RuntimeTaskExecutorOptions) {
       this.#o = options;
       this.#ledger = options.ledger ?? new RunLedger({ sql: options.sql });
       this.#memory = options.memory ?? nullRunMemory();
+      this.#streamIdleMs = options.streamIdleMs ?? STREAM_IDLE_MS;
    }
 
    /** Prepare a pull delivery without probing or invoking a compute host. */
@@ -348,12 +374,16 @@ export class RuntimeTaskExecutor implements Executor {
             }
          );
 
+         // The idle timeout gets its own controller so it can abort the runtime
+         // call without looking like a dispatcher detach or a cancellation.
+         const idle = new AbortController();
+         const streamSignal = AbortSignal.any([abort, idle.signal]);
          const stream =
             onWorkstation && this.#o.workstation
-               ? this.#o.workstation.invoke(envelope, abort)
-               : this.#o.transport.invoke({ target, envelope, signal: abort, observe: log?.observer });
+               ? this.#o.workstation.invoke(envelope, streamSignal)
+               : this.#o.transport.invoke({ target, envelope, signal: streamSignal, observe: log?.observer });
          const outcome = await this.#consume(
-            { task, recorder, usage, target, session: envelopeSession, abort, log, cursor: 0, resumed: false, ...resumable },
+            { task, recorder, usage, target, session: envelopeSession, abort, log, cursor: 0, resumed: false, onIdle: () => idle.abort(new StreamIdleTimeout()), ...resumable },
             stream
          );
          if (outcome === null) detached = true;
@@ -362,6 +392,9 @@ export class RuntimeTaskExecutor implements Executor {
          if (isDetached(abort)) {
             detached = true;
             return null;
+         }
+         if (error instanceof StreamIdleTimeout) {
+            return await this.#fail(task, recorder, usage, { code: 'STREAM_IDLE_TIMEOUT', message: error.message, retryable: true });
          }
          if (abort.aborted) return await this.#cancel(task, recorder, usage, target, envelopeSession);
          if (error instanceof RuntimeMisconfigured) {
@@ -414,7 +447,8 @@ export class RuntimeTaskExecutor implements Executor {
       const session = row.runtime_session_id;
       const recorder: TaskRecorder = task.issueId ? ledgerRecorder(this.#ledger, runId, true) : directRecorder(sql, runId, this.#ledger);
       const usage: Usage = { ...ZERO };
-      const stream = transport.resume({ target, runtimeSessionId: session, runId, after: row.runtime_cursor, signal })[Symbol.asyncIterator]();
+      const idle = new AbortController();
+      const stream = transport.resume({ target, runtimeSessionId: session, runId, after: row.runtime_cursor, signal: AbortSignal.any([signal, idle.signal]) })[Symbol.asyncIterator]();
       let first: IteratorResult<LifecycleEvent>;
       try {
          first = await stream.next();
@@ -425,7 +459,7 @@ export class RuntimeTaskExecutor implements Executor {
       let detached = false;
       try {
          const outcome = await this.#consume(
-            { task, recorder, usage, target, session, abort: signal, log: null, cursor: row.runtime_cursor, resumed: true, ...row.runtime_resume },
+            { task, recorder, usage, target, session, abort: signal, log: null, cursor: row.runtime_cursor, resumed: true, onIdle: () => idle.abort(new StreamIdleTimeout()), ...row.runtime_resume },
             prepend(first, stream)
          );
          if (outcome === null) detached = true;
@@ -434,6 +468,9 @@ export class RuntimeTaskExecutor implements Executor {
          if (isDetached(signal)) {
             detached = true;
             return null;
+         }
+         if (error instanceof StreamIdleTimeout) {
+            return await this.#fail(task, recorder, usage, { code: 'STREAM_IDLE_TIMEOUT', message: error.message, retryable: true });
          }
          if (signal.aborted) return await this.#cancel(task, recorder, usage, target, session);
          if (error instanceof RuntimeMisconfigured) {
@@ -470,16 +507,49 @@ export class RuntimeTaskExecutor implements Executor {
          await sql`UPDATE runs SET runtime_cursor = ${cursor} WHERE id = ${runId}`.catch(() => undefined);
       };
       try {
-         return await this.#record(run, events, async () => {
+         return await this.#record(run, this.#idleGuard(events, this.#streamIdleMs), async () => {
             cursor += 1;
             // The first frame at once, so a resume never replays the start.
             await save(cursor === 1);
          });
       } catch (error) {
+         if (error instanceof StreamIdleTimeout) {
+            // Free the runtime call too, not just the run.
+            run.onIdle?.();
+            throw error;
+         }
          if (!isDetached(abort)) throw error;
       }
       await save(true);
       return null;
+   }
+
+   /**
+    * The stream, with a deadline on every frame: a runtime that stops
+    * responding fails the run instead of holding its slot until the lease
+    * runs out — which the heartbeat keeps renewing, so without this the run
+    * would never time out at all.
+    */
+   async *#idleGuard(
+      events: AsyncIterable<LifecycleEvent>,
+      idleMs: number
+   ): AsyncGenerator<LifecycleEvent> {
+      const iterator = events[Symbol.asyncIterator]();
+      while (true) {
+         let timer: ReturnType<typeof setTimeout> | undefined;
+         try {
+            const next = await Promise.race([
+               iterator.next(),
+               new Promise<IteratorResult<LifecycleEvent>>((_, reject) => {
+                  timer = setTimeout(() => reject(new StreamIdleTimeout()), idleMs);
+               }),
+            ]);
+            if (next.done) return;
+            yield next.value;
+         } finally {
+            clearTimeout(timer);
+         }
+      }
    }
 
    /** The frames, recorded in order; `advance` after each one that does not end the run. */
