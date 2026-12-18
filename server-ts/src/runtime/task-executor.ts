@@ -7,6 +7,7 @@ import { nullRunMemory, type RunMemory } from '../agentcore/memory.ts';
 import { gitWriteInvisible, type GitHubClient } from '../integrations/github.ts';
 import type { GitLabClient } from '../integrations/gitlab.ts';
 import { isDetached, type Executor } from '../runs/dispatcher.ts';
+import { WORKSTATION_RUNTIME_KEYS } from '../runs/execution-policy.ts';
 import { RunLedger, type Dispatch, type Failure, type Usage } from '../runs/ledger.ts';
 import { handoffDocument, isHandoffDocument, withHandoffFile } from '../runs/handoff.ts';
 import { postRunResult } from '../runs/result-comment.ts';
@@ -149,15 +150,7 @@ const WORKSTATION_TARGET: RuntimeTarget = {
 };
 
 function runsOnWorkstation(aiRuntimeId: string | null): boolean {
-   return (
-      aiRuntimeId === 'kiro' ||
-      aiRuntimeId === 'claude' ||
-      aiRuntimeId === 'codex' ||
-      aiRuntimeId === 'kimi' ||
-      aiRuntimeId === 'cursor' ||
-      aiRuntimeId === 'grok' ||
-      aiRuntimeId === 'qoder'
-   );
+   return aiRuntimeId !== null && (WORKSTATION_RUNTIME_KEYS as readonly string[]).includes(aiRuntimeId);
 }
 const STREAM_ENDED: Failure = {
    code: 'RUNTIME_STREAM_ENDED',
