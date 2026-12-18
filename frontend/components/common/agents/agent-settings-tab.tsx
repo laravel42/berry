@@ -19,14 +19,8 @@ import { UnsavedChangesBar } from '@/components/common/unsaved-changes-bar';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { BerryApiError } from '@/lib/api';
-import {
-   getModelTiers,
-   isTier,
-   updateAgentConfig,
-   type Agent,
-   type Tier,
-   type TierPlacement,
-} from '@/lib/agents';
+import { isTier, updateAgentConfig, type Agent, type Tier } from '@/lib/agents';
+import { getTierModels, type RuntimeAgentTierPlacement } from '@/lib/runtimes';
 import { cn } from '@/lib/utils';
 import { useAiAvailable } from '@/hooks/use-ai-available';
 
@@ -70,17 +64,17 @@ export default function AgentSettingsTab({
    // is connected (no models are listed on any tier).
    const aiAvailable = useAiAvailable() === true;
    // Which models are placed on each tier, so tiers with none are not selectable.
-   const [placement, setPlacement] = useState<TierPlacement | null>(null);
+   const [placement, setPlacement] = useState<RuntimeAgentTierPlacement | null>(null);
    useEffect(() => {
       if (!aiAvailable) {
          setPlacement(null);
          return;
       }
       let cancelled = false;
-      getModelTiers()
+      getTierModels()
          .then((mt) => {
             if (cancelled) return;
-            setPlacement(mt.placement?.tiers ?? null);
+            setPlacement(mt.tiers);
          })
          .catch(() => {
             if (!cancelled) setPlacement(null);

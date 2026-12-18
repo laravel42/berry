@@ -4,14 +4,8 @@ import { Check } from 'lucide-react';
 import { useTranslations } from 'next-intl';
 
 import { Button } from '@/components/ui/button';
-import {
-   gatewayPin,
-   isTier,
-   MAIN_TIERS,
-   type Agent,
-   type Tier,
-   type TierPlacement,
-} from '@/lib/agents';
+import { gatewayPin, isTier, MAIN_TIERS, type Agent, type Tier } from '@/lib/agents';
+import type { RuntimeAgentTierPlacement } from '@/lib/runtimes';
 import { useTierNames } from '@/lib/tier-names';
 import { cn } from '@/lib/utils';
 
@@ -69,7 +63,7 @@ interface AgentTierSectionProps {
    model: string | null;
    disabled?: boolean;
    /** Which models are placed on each tier; a tier with none is not selectable. */
-   placement?: TierPlacement | null;
+   placement?: RuntimeAgentTierPlacement | null;
    onTierChange: (tier: Tier | null) => void;
    /** Clear the pinned model so the tier chooses again. */
    onUnpin: () => void;
