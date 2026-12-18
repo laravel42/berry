@@ -1115,6 +1115,15 @@ async function pickConnectedRuntime(
                    WHEN ${userId}::uuid IS NOT NULL AND connection.user_id = ${userId}::uuid THEN 0
                    ELSE 1
                 END,
+                -- A runtime whose recent runs all failed is tried last: a
+                -- workstation CLI that no longer answers must not hold every
+                -- task's slot while a working runtime sits idle beside it.
+                COALESCE((
+                   SELECT count(*)::int FROM runs AS recent
+                    WHERE recent.ai_runtime_connection_id = connection.id
+                      AND recent.status = 'failed'
+                      AND recent.completed_at > now() - interval '1 hour'
+                ), 0) ASC,
                 connection.connected_at DESC, connection.id DESC
        LIMIT 1
        FOR SHARE OF connection`;

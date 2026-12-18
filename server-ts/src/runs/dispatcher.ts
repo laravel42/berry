@@ -36,6 +36,15 @@ import { pickupReadyAgentTasks } from './pickup.ts';
 /** How long a claim is good for without a renewal. */
 const LEASE_MS = 60_000;
 
+/**
+ * How long a claimed run may produce no event at all before the sweep treats
+ * it as abandoned even though its lease is still fresh. The heartbeat renews
+ * the lease while the executor awaits the runtime stream, so a runtime that
+ * goes silent would otherwise hold its slot forever; model calls stream
+ * deltas, so five minutes without a single event means the stream is dead.
+ */
+const SILENT_MS = 5 * 60_000;
+
 /** Renewed well inside the lease, so one slow beat is not a lost run. */
 const HEARTBEAT_MS = 15_000;
 
@@ -87,6 +96,13 @@ export interface DispatcherOptions {
    leaseMs?: number;
    heartbeatMs?: number;
    /**
+    * How long a claimed run may stay silent — no `run_events` row — before
+    * the sweep abandons it regardless of lease freshness. Defaults to five
+    * minutes: the heartbeat keeps the lease alive while the runtime stream
+    * is awaited, so lease expiry alone cannot detect a dead stream.
+    */
+   silentMs?: number;
+   /**
     * The workspaces this dispatcher serves. Omitted — what a deployment does —
     * means every run in the database.
     *
@@ -115,6 +131,7 @@ export class Dispatcher {
    readonly #pollMs: number;
    readonly #leaseMs: number;
    readonly #heartbeatMs: number;
+   readonly #silentMs: number;
    /** The workspaces this dispatcher serves, or null for all of them. */
    readonly #workspaceIds: readonly string[] | null;
    /** AI runtimes this dispatcher may claim, or null when it claims every run. */
@@ -149,6 +166,7 @@ export class Dispatcher {
       this.#pollMs = options.pollMs ?? POLL_MS;
       this.#leaseMs = options.leaseMs ?? LEASE_MS;
       this.#heartbeatMs = options.heartbeatMs ?? HEARTBEAT_MS;
+      this.#silentMs = options.silentMs ?? SILENT_MS;
       this.#workspaceIds =
          options.workspaceIds && options.workspaceIds.length > 0
             ? [...options.workspaceIds]
@@ -420,11 +438,17 @@ export class Dispatcher {
    }
 
    /**
-    * Fails runs whose lease has expired.
+    * Fails runs whose lease has expired, and runs whose stream has gone silent.
     *
     * `dispatch_state <> 'pending'` is what separates abandoned from waiting: a
     * run still pending has not been claimed by anyone, expired lease or not,
     * and belongs to `#claim` rather than here.
+    *
+    * The silent check exists because the heartbeat renews the lease for as long
+    * as the executor is awaiting the runtime stream: a runtime that stops
+    * responding keeps a fresh lease forever, and lease expiry alone would
+    * never reap it. A claimed run with no `run_events` row (or none newer than
+    * `silentMs`) is treated as abandoned.
     *
     * Retryable, and phrased for whoever reads it on the task: nothing about
     * the work was wrong, the process doing it went away.
@@ -435,7 +459,13 @@ export class Dispatcher {
           WHERE status IN ('queued', 'running')
             AND dispatch_state <> 'pending'
             AND NOT EXISTS (SELECT 1 FROM ai_runtime_connections c WHERE c.id = runs.ai_runtime_connection_id AND c.metadata ? 'companionId')
-            AND dispatch_lease_until < now()
+            AND (
+               dispatch_lease_until < now()
+               OR COALESCE(
+                    (SELECT max(occurred_at) FROM run_events WHERE run_id = runs.id),
+                    runs.started_at
+                  ) < now() - ${`${this.#silentMs} milliseconds`}::interval
+            )
             ${this.#scope('runs')}
           LIMIT 20`;
 

@@ -359,6 +359,42 @@ describe('run dispatcher', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
       assert.ok(retry);
    });
 
+   test('a claimed run whose stream has gone silent is abandoned even with a fresh lease', async () => {
+      // The heartbeat renews the lease while the executor awaits the runtime,
+      // so lease expiry alone never reaps a dead stream. A run that started
+      // long ago and produced no event at all is abandoned anyway.
+      const run = await admit(runs, fixture, issueId);
+      await sql`
+         UPDATE runs
+            SET status = 'running', dispatch_state = 'streaming',
+                started_at = now() - interval '10 minutes',
+                dispatch_lease_until = now() + interval '1 minute'
+          WHERE id = ${run.id}`;
+      const dispatcher = build(sql, { execute: () => new Promise<unknown>(() => {}) }, { silentMs: 5 * 60_000 });
+      await dispatcher.sweep();
+      const failed = await runs.get(run.id);
+      assert.equal(failed.status, 'failed');
+      assert.equal(failed.failure?.code, 'DISPATCH_ABANDONED');
+      await dispatcher.stop();
+   });
+
+   test('a claimed run that is still emitting is left alone even past the silence window', async () => {
+      const run = await admit(runs, fixture, issueId);
+      await sql`
+         UPDATE runs
+            SET status = 'running', dispatch_state = 'streaming',
+                started_at = now() - interval '10 minutes',
+                dispatch_lease_until = now() + interval '1 minute'
+          WHERE id = ${run.id}`;
+      await sql`
+         INSERT INTO run_events (run_id, board_id, issue_id, sequence, event_type, payload, occurred_at)
+         VALUES (${run.id}, ${fixture.boardId}, ${issueId}, 1, 'run.output.delta', '{}'::jsonb, now())`;
+      const dispatcher = build(sql, { execute: () => new Promise<unknown>(() => {}) }, { silentMs: 5 * 60_000 });
+      await dispatcher.sweep();
+      assert.equal((await runs.get(run.id)).status, 'running');
+      await dispatcher.stop();
+   });
+
    test('a run waiting in the queue is not mistaken for an abandoned one', async () => {
       // Queued, never claimed, so no lease. The sweep must leave it alone —
       // failing the queue would be the worst possible bug here.
@@ -459,13 +495,14 @@ describe('run dispatcher', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
 function build(
    sql: Sql,
    executor: Executor,
-   options: { concurrency?: number } = {}
+   options: { concurrency?: number; silentMs?: number } = {}
 ): Dispatcher {
    return new Dispatcher({
       sql,
       executor,
       logger: { info: () => undefined, warn: () => undefined, error: () => undefined },
       concurrency: options.concurrency ?? 4,
+      ...(options.silentMs !== undefined ? { silentMs: options.silentMs } : {}),
       // This file's workspace and no other. See `beforeEach`.
       workspaceIds: [fixture.workspaceId],
       ...MANUAL,
