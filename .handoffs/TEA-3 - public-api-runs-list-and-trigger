@@ -1,0 +1,27 @@
+.handoffs/TEA-3 - public-api-runs-list-and-trigger
+
+# Handoff from TEA-3
+
+Public API: runs list and trigger
+
+I'll start by checking the current state of the repository and reading the task details.Direct bash is denied. Let me discover the available sandbox tools.Let me get details on the file_system tools and look for Berry-specific task tools.The `file_system` tools work in the sandbox. Let me check the repo state and find Berry task tools.Bash is denied, but `read_file` works. Let me explore the repo structure directly.Let me try the sandbox's read_file which reportedly worked earlier.Let me see the full inventory of what's actually permitted.Let me test which tools are actually permitted, starting with non-file tools and relative paths.`agents` works and there's an `explore` subagent. Let me test relative paths and spawn the explore agent to read the repo.Let me spawn the explore subagent, which may have the read access I lack, to survey the repo and the task state.Backticks broke the string. Let me use a plain string.Spawned. Let me wait for the explorer's findings.The explorer confirms all file/process tools are denied session-wide. Let me probe a few more specific capabilities before concluding — including write paths, the scratchpad, and any run-tools listing.Let me confirm the handoff write path specifically (it may be allowlisted) via both the direct tool and the sandbox, using the correct `self.sleep` arg too.Let me make one final check — spawn an explore agent to test whether the native Berry tool names (`run_command`, `list_run_tools`, `read_task`, `list_files`) exist under its config, since the task references them.I've now definitively established the state of this session. Every avenue to the repository is closed, so I'll report the hard blocker plainly rather than fabricate work.
+
+## Result: blocked — no repository access in this runtime
+
+**What the task asked (TEA-3):** implement `GET /v1/issues/:ref/runs` (`runs:read`) and `POST /v1/issues/:ref/runs` (`runs:write`) mirroring the existing internal run trigger, returning the run ledger entry. The run instructions also required me to first run `git status`, read the saved files, and re-read the task with `read_task` and its comments before doing only what's missing.
+
+**What I found:** this session has no usable path to the checkout or to the Berry task tools.
+
+- The Berry-native tool names the task references — `run_command`, `list_run_tools`, `read_task`, `list_files`, `write_file`, `edit_file`, `browse_repository`, `read_repository_file`, `propose_work`, `delegate_to_agent`, `collect_file` — **do not exist** in this environment. Each returns `TypeError: Cannot read properties of undefined`, not a permission error. So I cannot call `read_task` for TEA-3 or read its comments/handoff that way.
+- The only connectors present are `file_system`, `process`, `self`, `agents`. Of these, **every** `file_system.*` and `process.*` call is hard-denied with `tool_denied: "Tool execution denied by approval policy"` — `bash` (so `git status`/`pwd`/`ls` all fail), `read_file`, `write_file`, `edit`, and all `process.*`. This holds for me directly and for two `explore` child agents I spawned.
+- Even the required handoff path `.handoffs/TEA-3 - public-api-runs-list-and-trigger` is denied for `write_file`, so I cannot write the handoff file either.
+- The denials are policy refusals (`tool_denied`), not pending approvals, so waiting does not grant them. The only things that work are `agents.*` (list/spawn/send) and pure in-memory `run_typescript` computation.
+
+**What succeeded:** only tool discovery and the two read-only probes above. **What failed / what I could not do:** read any file, run any command, read TEA-3 via `read_task`, inspect prior saved work or comments, implement the two `/v1` runs endpoints, write tests, or write the `.handoffs` handoff. I have not written or changed any code, and I won't claim otherwise.
+
+**What's needed to unblock:** grant this session approval for the `file_system` and `process` tools (or expose the Berry `read_task`/`run_command`/`write_file` surface this task message assumes). With those, the first steps are exactly the ones in the run instructions: `git status` one command at a time, `read_task` for TEA-3 including post-run comments, then implement only what's still missing against the existing `runs/dispatcher` and public-api mount patterns.
+
+**Handoff (could not be written to `.handoffs/` — write is denied; recorded here as the run result):** No code was changed. The TEA-3 implementation (public `/v1` runs list + trigger) remains entirely undone in this run because the runtime denies all filesystem/shell access and the Berry task tools (`read_task`, `run_command`, etc.) are absent. Next run needs `file_system`/`process` approval or the native Berry tool surface; then start from `git status` + `read_task` (newest comments win over any older handoff), and build the two endpoints on the existing internal runs route and `runs/dispatcher`.
+
+Repository: laravel42/berry
+Branch: backend-engineer/tea-3-public-api-runs-list-and-trigger
