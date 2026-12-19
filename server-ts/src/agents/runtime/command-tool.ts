@@ -224,7 +224,7 @@ export function runCommandTool(scope: CommandToolScope): Tool {
                'input or downloading something large, find a lighter way.',
          };
          const jobs = scope.jobs;
-         if (!jobs) return commandResult(await runInWorkspace(scope, input, context));
+         if (!jobs?.enabled) return commandResult(await runInWorkspace(scope, input, context));
          const job = jobs.start(trimmed, (observe) => runInWorkspace(scope, { ...input, observe }, context));
          const settled = await jobs.within(job);
          return settled ? commandResult(settled) : jobs.running(job);

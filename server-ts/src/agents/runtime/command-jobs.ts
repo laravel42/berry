@@ -29,6 +29,16 @@ export class CommandJobs {
    readonly replyWithinMs: number;
    readonly #jobs = new Map<string, CommandJob>();
    #next = 1;
+   #enabled = true;
+
+   /** False once the run turned out not to have wait_for_command (handler.ts). */
+   get enabled(): boolean {
+      return this.#enabled;
+   }
+
+   disable(): void {
+      this.#enabled = false;
+   }
 
    constructor(replyWithinMs: number) {
       this.replyWithinMs = replyWithinMs;

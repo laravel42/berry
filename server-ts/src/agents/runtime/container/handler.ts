@@ -395,6 +395,9 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
       const agentProcess = envelope.runtime?.executionMode === 'agent_process';
       const visible = [...tools, ...mcp.tools].filter((entry) => !agentProcess || entry.name !== 'summarize');
       const callable = authorizedAgentTools(visible, envelope, table, exempt);
+      // A job id nothing can collect is worse than waiting: without
+      // wait_for_command on this run, run_command waits for the command.
+      if (jobs && !callable.some((entry) => entry.name === 'wait_for_command')) jobs.disable();
       const declaration = listRunToolsTool(
          callable.map((entry) => ({ name: entry.name, description: entry.description })),
          envelope.runtime?.id
@@ -748,6 +751,10 @@ export function authorizedAgentTools(
 ): Tool[] {
    const permissions = permissionsOf(envelope.agent.permissions, envelope.agent.name);
    const allowed = envelope.agent.tools ? new Set(envelope.agent.tools) : null;
+   // Waiting for a command comes with running one. Said here as well as in
+   // the role's tools, so an envelope a server built before the tool existed
+   // still gets it: the run's own code hands out job ids either way.
+   if (allowed?.has('run_command')) allowed.add('wait_for_command');
    return tools.filter((tool) => {
       if (!exempt.has(tool.name) && allowed && !allowed.has(tool.name)) return false;
       if (exempt.has(tool.name)) return true;

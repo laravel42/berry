@@ -19,6 +19,8 @@ import { PermissionDenied, type Permission, type PermissionSet } from '../../per
 
 export const TOOL_PERMISSIONS: Readonly<Record<string, Permission | null>> = {
    run_command: 'run_commands',
+   // Waits for a command run_command started (command-jobs.ts): the same reach.
+   wait_for_command: 'run_commands',
    // A command in the same workspace, so the same permission: these are
    // `berry-screenshots` and `berry-lighthouse`, named rather than recalled.
    check_page: 'run_commands',
