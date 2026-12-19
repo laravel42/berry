@@ -157,6 +157,7 @@ export const API_SCOPES = [
    'comments:write',
    'projects:read',
    'projects:write',
+   'agents:read',
 ] as const;
 
 /**

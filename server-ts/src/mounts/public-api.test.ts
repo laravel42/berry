@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
+import { AgentRepository } from '../agents/repository.ts';
 import { personalTokenResolver } from '../auth/credentials.ts';
 import { CommentRepository } from '../core/comments.ts';
 import { BoardRepository } from '../core/boards.ts';
@@ -25,7 +26,7 @@ describe('/v1 public API', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
    let w1: World;
    let w2: World;
    let viewerId = '';
-   const tokens = { full: '', readOnly: '', plugin: '', viewer: '' };
+   const tokens = { full: '', readOnly: '', plugin: '', pluginAgents: '', viewer: '' };
    let installations: PluginRepository;
    let installationId = '';
 
@@ -42,6 +43,7 @@ describe('/v1 public API', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
             comments: new CommentRepository(sql),
             boards: new BoardRepository(sql),
             projects: new ProjectRepository(sql),
+            agents: new AgentRepository(sql),
             plugins: runtime,
             installations,
          })
@@ -78,7 +80,7 @@ describe('/v1 public API', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
             // would get INSUFFICIENT_SCOPE instead of exercising storage.
             pkg: parsePackage({
                ...HELLO,
-               manifest: { ...HELLO.manifest, scopes: ['issues:read', 'comments:write', 'storage:read', 'storage:write'] },
+               manifest: { ...HELLO.manifest, scopes: ['issues:read', 'comments:write', 'storage:read', 'storage:write', 'agents:read'] },
             }),
             source: 'upload', sourceUrl: null, config: { greeting: 'hi' },
          })
@@ -89,6 +91,12 @@ describe('/v1 public API', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
          await runtime.mintToken({
             workspaceId: w1.workspaceId, installationId: installation.id,
             scopes: ['issues:read', 'comments:write', 'storage:read', 'storage:write'], ttlMs: 60_000,
+         })
+      ).token;
+      tokens.pluginAgents = (
+         await runtime.mintToken({
+            workspaceId: w1.workspaceId, installationId: installation.id,
+            scopes: ['agents:read'], ttlMs: 60_000,
          })
       ).token;
    });
@@ -294,5 +302,91 @@ describe('/v1 public API', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
       assert.deepEqual(((await listed.json()) as { nodes: { key: string }[] }).nodes.map((n) => n.key), ['sync/cursor']);
       assert.equal((await call('/v1/storage/sync/cursor', tokens.plugin, { method: 'DELETE' })).status, 204);
       assert.equal((await call('/v1/storage/sync/cursor', tokens.plugin)).status, 404);
+   });
+
+   test('agents routes need the agents:read scope', async () => {
+      const listed = await call(`/v1/agents?workspaceId=${w1.workspaceId}`, tokens.readOnly);
+      assert.equal(listed.status, 403);
+      assert.equal(await code(listed), 'INSUFFICIENT_SCOPE');
+      const plugin = await call(`/v1/agents?workspaceId=${w1.workspaceId}`, tokens.plugin);
+      assert.equal(await code(plugin), 'INSUFFICIENT_SCOPE');
+      const one = await call(`/v1/agents/${randomUUID()}`, tokens.readOnly);
+      assert.equal(await code(one), 'INSUFFICIENT_SCOPE');
+   });
+
+   test('agents are listed live and archived with the public shape', async () => {
+      const agents = new AgentRepository(sql);
+      const created = await agents.create({ workspaceId: w1.workspaceId, name: 'API agent' });
+      await agents.archive(created.id, w1.workspaceId, new Date());
+
+      const listed = await call(`/v1/agents?workspaceId=${w1.workspaceId}`, tokens.full);
+      assert.equal(listed.status, 200);
+      const nodes = ((await listed.json()) as { nodes: Record<string, unknown>[] }).nodes;
+      // The seeded Orchestrator and the agent archived above, nothing else.
+      assert.equal(nodes.length, 2);
+      for (const node of nodes) {
+         assert.deepEqual(Object.keys(node).sort(), [
+            'archived', 'autonomyLevel', 'id', 'isOrchestrator', 'modelTier', 'name', 'roleKey',
+         ]);
+      }
+      const orchestrator = nodes.find((node) => node.isOrchestrator === true);
+      assert.equal(orchestrator?.name, 'Orchestrator');
+      assert.equal(orchestrator?.archived, false);
+      const archived = nodes.find((node) => node.name === 'API agent');
+      assert.equal(archived?.archived, true);
+      assert.equal(archived?.isOrchestrator, false);
+
+      // An archived agent still reads by id, flagged as archived.
+      const one = await call(`/v1/agents/${created.id}`, tokens.full);
+      assert.equal(one.status, 200);
+      const body = (await one.json()) as Record<string, unknown>;
+      assert.equal(body.name, 'API agent');
+      assert.equal(body.archived, true);
+   });
+
+   test('an agent reads by id; another tenant and a malformed id read as missing', async () => {
+      const [own] = await sql`SELECT id FROM agents WHERE workspace_id = ${w1.workspaceId} AND protected`;
+      const ownId = own?.id as string;
+      const [foreign] = await sql`SELECT id FROM agents WHERE workspace_id = ${w2.workspaceId} AND protected`;
+      const foreignId = foreign?.id as string;
+
+      const read = await call(`/v1/agents/${ownId}`, tokens.full);
+      assert.equal(read.status, 200);
+      const body = (await read.json()) as Record<string, unknown>;
+      assert.deepEqual(Object.keys(body).sort(), [
+         'archived', 'autonomyLevel', 'id', 'isOrchestrator', 'modelTier', 'name', 'roleKey',
+      ]);
+      assert.equal(body.isOrchestrator, true);
+
+      assert.equal((await call(`/v1/agents/${foreignId}`, tokens.full)).status, 404);
+      assert.equal((await call(`/v1/agents/${randomUUID()}`, tokens.full)).status, 404);
+      assert.equal((await call('/v1/agents/not-a-uuid', tokens.full)).status, 404);
+      // A viewer reads: the role ceiling is the product API's own.
+      assert.equal((await call(`/v1/agents/${ownId}`, tokens.viewer)).status, 200);
+   });
+
+   test('the agents list validates and scopes the workspace', async () => {
+      // A personal token names its workspace; a missing or malformed one is 422.
+      assert.equal((await call('/v1/agents', tokens.full)).status, 422);
+      assert.equal((await call('/v1/agents?workspaceId=nope', tokens.full)).status, 422);
+      // Another tenant's workspace reads as missing.
+      assert.equal((await call(`/v1/agents?workspaceId=${w2.workspaceId}`, tokens.full)).status, 404);
+      // A viewer reads the list too.
+      assert.equal((await call(`/v1/agents?workspaceId=${w1.workspaceId}`, tokens.viewer)).status, 200);
+   });
+
+   test('a plugin token with agents:read sees only its own workspace', async () => {
+      const [foreign] = await sql`SELECT id FROM agents WHERE workspace_id = ${w2.workspaceId} AND protected`;
+      const foreignId = foreign?.id as string;
+
+      // No workspaceId needed: a plugin token is bound to its own workspace.
+      const listed = await call('/v1/agents', tokens.pluginAgents);
+      assert.equal(listed.status, 200);
+      const nodes = ((await listed.json()) as { nodes: { name: string }[] }).nodes;
+      assert.ok(nodes.some((node) => node.name === 'Orchestrator'));
+
+      assert.equal((await call(`/v1/agents?workspaceId=${w1.workspaceId}`, tokens.pluginAgents)).status, 200);
+      assert.equal((await call(`/v1/agents?workspaceId=${w2.workspaceId}`, tokens.pluginAgents)).status, 404);
+      assert.equal((await call(`/v1/agents/${foreignId}`, tokens.pluginAgents)).status, 404);
    });
 });

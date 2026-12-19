@@ -216,6 +216,7 @@ describe(
                comments: new CommentRepository(sql),
                boards: new BoardRepository(sql),
                projects: new ProjectRepository(sql),
+               agents: new AgentRepository(sql),
                plugins: pluginRuntime,
                installations: pluginRepo,
             })
