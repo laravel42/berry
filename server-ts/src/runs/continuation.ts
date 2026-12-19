@@ -315,7 +315,9 @@ export async function retryAfterFault(sql: Sql, input: { runId: string }): Promi
          kind: 'agent',
          source: run.source as TaskSource,
          ...(run.prompt ? { prompt: run.prompt as string } : {}),
-         origin: { runId: run.id as string },
+         // Fresh, like a person's restart: the fault retry does not rebuild
+         // the failed run's transcript — the saved branch carries the work.
+         origin: { runId: run.id as string, fresh: true },
          ...(run.requested_by ? { requestedBy: run.requested_by as string } : {}),
          ...(aiRuntime ? { aiRuntime } : { forceNativeRuntime: true }),
       });

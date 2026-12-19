@@ -112,6 +112,8 @@ export const EMPTIED_TABLES: readonly string[] = [
    'task_usage_hourly',
    'run_artifacts',
    'run_events',
+   // Learned per-model stats: derived from runs, emptied with them.
+   'run_model_stats',
    'run_exchanges',
    'run_followups',
    'run_provider_events',
