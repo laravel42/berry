@@ -7,6 +7,7 @@ import { after, before, describe, test } from 'node:test';
 import { personalTokenResolver } from '../auth/credentials.ts';
 import { CommentRepository } from '../core/comments.ts';
 import { IssueRepository } from '../core/issues.ts';
+import { ReviewRepository } from '../core/reviews.ts';
 import { closeDatabase, openDatabase, type Sql } from '../db/pool.ts';
 import { createApp, type BerryApp } from '../http/app.ts';
 import { Registry } from '../http/registry.ts';
@@ -15,6 +16,7 @@ import { dropWorld, HELLO, seedWorld, testSealer, testSessions, type World } fro
 import { parsePackage } from '../plugins/manifest.ts';
 import { PluginRepository } from '../plugins/repository.ts';
 import { PluginRuntimeStore } from '../plugins/runtime-store.ts';
+import { RunRepository } from '../runs/repository.ts';
 import { pluginMounts } from './plugins.ts';
 import { publicApiMounts } from './public-api.ts';
 
@@ -46,6 +48,8 @@ describe('Feature: plugins, cross-tenant leakage', { skip: url ? false : 'BERRY_
             sql,
             issues: new IssueRepository(sql),
             comments: new CommentRepository(sql),
+            reviews: new ReviewRepository(sql),
+            runs: new RunRepository(sql),
             plugins: runtime,
             installations: plugins,
          })

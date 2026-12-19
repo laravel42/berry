@@ -21,5 +21,7 @@ test('a null scope list grants everything; a list grants only what it names', ()
    assert.equal(grants(['issues:read'], 'issues:read'), true);
    assert.equal(grants(['issues:read'], 'issues:write'), false);
    assert.equal(isApiScope('storage:write'), true);
+   assert.equal(isApiScope('reviews:read'), true);
+   assert.equal(isApiScope('reviews:write'), false);
    assert.equal(isApiScope('storage'), false);
 });

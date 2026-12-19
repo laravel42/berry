@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import type { BearerResolver } from '../auth/credentials.ts';
 import { InvalidParent, type Comment, type CommentRepository } from '../core/comments.ts';
+import { type AutoReview, type ReviewRepository } from '../core/reviews.ts';
 import {
    apiStatusToDb,
    dbStatusToApi,
@@ -20,6 +21,7 @@ import { Forbidden, NotFound } from '../identity/errors.ts';
 import type { Permission } from '../identity/roles.ts';
 import { InvalidPluginInput } from '../plugins/errors.ts';
 import type { PluginRepository } from '../plugins/repository.ts';
+import type { RunRepository } from '../runs/repository.ts';
 import { validStorageKey, type PluginRuntimeStore } from '../plugins/runtime-store.ts';
 import {
    actorId,
@@ -49,6 +51,8 @@ export interface PublicApiOptions {
    sql: Sql;
    issues: IssueRepository;
    comments: CommentRepository;
+   reviews: ReviewRepository;
+   runs: RunRepository;
    plugins: PluginRuntimeStore | null;
    /** Null without INTEGRATION_ENCRYPTION_KEY: a plugin cannot read its sealed secrets. */
    installations: PluginRepository | null;
@@ -170,6 +174,35 @@ function publicApiRoutes(options: PublicApiOptions): Hono<{ Variables: PublicApi
          });
       await publish(options.broadcaster, result.events);
       return json(serializeIssue(result.issue));
+   });
+
+   route.get('/issues/:ref/reviews', async (context) => {
+      const principal = context.get('principal');
+      requireScope(principal, 'reviews:read');
+      const issue = await loadIssue(options, principal, context.req.param('ref'), 'product.read');
+      const first = Math.min(100, Math.max(1, Number(context.req.query('first') ?? '50') || 50));
+      const found = await options.reviews.list(issue.id, first);
+      return json({ nodes: found.map(serializeReview) });
+   });
+
+   route.get('/runs/:runId/reviews', async (context) => {
+      const principal = context.get('principal');
+      requireScope(principal, 'reviews:read');
+      const run = await options.runs.get(context.req.param('runId')).catch((error: unknown) => {
+         if (error instanceof NotFound) throw ApiError.notFound('Run');
+         throw error;
+      });
+      // A plugin is bound to one workspace; outside it, a run does not exist.
+      if (principal.kind === 'plugin' && run.workspaceId !== principal.plugin.workspaceId) {
+         throw ApiError.notFound('Run');
+      }
+      // A run without an issue (a chat or completion) cannot have a review:
+      // the verdict table requires one. Nothing to authorize against either.
+      if (!run.issueId) return json({ nodes: [] });
+      await options.issues.authorize(actorId(principal), run.issueId, 'product.read').catch(mapIssueError);
+      const first = Math.min(100, Math.max(1, Number(context.req.query('first') ?? '50') || 50));
+      const found = await options.reviews.listByRun(run.id, first);
+      return json({ nodes: found.map(serializeReview) });
    });
 
    route.get('/issues/:ref/comments', async (context) => {
@@ -328,6 +361,17 @@ function serializeIssue(issue: Issue): Record<string, unknown> {
       assignee: issue.assignee ? { type: issue.assignee.type, id: issue.assignee.id, name: issue.assignee.name } : null,
       createdAt: issue.createdAt,
       updatedAt: issue.updatedAt,
+   };
+}
+
+function serializeReview(review: AutoReview): Record<string, unknown> {
+   return {
+      id: review.id,
+      runId: review.runId,
+      reviewer: review.reviewer,
+      decision: review.approved === null ? 'pending' : review.approved ? 'approved' : 'rejected',
+      note: review.reason,
+      createdAt: review.startedAt,
    };
 }
 

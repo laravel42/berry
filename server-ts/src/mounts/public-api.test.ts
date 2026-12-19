@@ -4,6 +4,7 @@ import { after, before, describe, test } from 'node:test';
 import { personalTokenResolver } from '../auth/credentials.ts';
 import { CommentRepository } from '../core/comments.ts';
 import { IssueRepository } from '../core/issues.ts';
+import { ReviewRepository } from '../core/reviews.ts';
 import { closeDatabase, openDatabase, type Sql } from '../db/pool.ts';
 import { createApp, type BerryApp } from '../http/app.ts';
 import { Registry } from '../http/registry.ts';
@@ -12,6 +13,7 @@ import { dropWorld, HELLO, seedWorld, testSealer, type World } from '../plugins/
 import { parsePackage } from '../plugins/manifest.ts';
 import { PluginRepository } from '../plugins/repository.ts';
 import { PluginRuntimeStore } from '../plugins/runtime-store.ts';
+import { RunRepository } from '../runs/repository.ts';
 import { publicApiMounts } from './public-api.ts';
 
 const url = process.env.BERRY_TEST_DATABASE_URL;
@@ -25,6 +27,7 @@ describe('/v1 public API', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
    const tokens = { full: '', readOnly: '', plugin: '', viewer: '' };
    let installations: PluginRepository;
    let installationId = '';
+   let reviewRunId = '';
 
    before(async () => {
       sql = openDatabase({ url: url as string });
@@ -37,6 +40,8 @@ describe('/v1 public API', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
             sql,
             issues: new IssueRepository(sql),
             comments: new CommentRepository(sql),
+            reviews: new ReviewRepository(sql),
+            runs: new RunRepository(sql),
             plugins: runtime,
             installations,
          })
@@ -44,6 +49,19 @@ describe('/v1 public API', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
       app = createApp(registry);
       w1 = await seedWorld(sql, 'v1-a');
       w2 = await seedWorld(sql, 'v1-b');
+
+      // A decided review verdict on W1's issue, for the reviews routes.
+      const [author] = await sql`
+         INSERT INTO agents (id, workspace_id, board_id, name) VALUES (${randomUUID()}, ${w1.workspaceId}, ${w1.boardId}, 'author-agent') RETURNING id`;
+      const [reviewer] = await sql`
+         INSERT INTO agents (id, workspace_id, board_id, name) VALUES (${randomUUID()}, ${w1.workspaceId}, ${w1.boardId}, 'reviewer-agent') RETURNING id`;
+      reviewRunId = randomUUID();
+      await sql`
+         INSERT INTO runs (id, workspace_id, issue_id, board_id, agent_id, kind, source, status, requested_by, completed_at)
+         VALUES (${reviewRunId}, ${w1.workspaceId}, ${w1.issueId}, ${w1.boardId}, ${author?.id as string}, 'agent', 'assignment', 'succeeded', ${w1.userId}, now())`;
+      await sql`
+         INSERT INTO issue_auto_reviews (id, workspace_id, issue_id, run_id, reviewer_id, author_id, attempt, started_at, approved, reason, decided_at, reviewer_role, authority)
+         VALUES (${randomUUID()}, ${w1.workspaceId}, ${w1.issueId}, ${reviewRunId}, ${reviewer?.id as string}, ${author?.id as string}, 1, now(), true, 'Looks good.', now(), 'reviewer', 'blocking')`;
 
       const secrets = new SecretsRepository(sql);
       const make = async (key: string, scopes: ['issues:read'] | null) =>
@@ -162,6 +180,39 @@ describe('/v1 public API', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
       const listed = await call(`/v1/issues/${w1.identifier}/comments`, tokens.full);
       const nodes = ((await listed.json()) as { nodes: { body: string }[] }).nodes;
       assert.ok(nodes.some((n) => n.body === 'From the API.'));
+   });
+
+   test('reading reviews needs the reviews:read scope', async () => {
+      const denied = await call(`/v1/issues/${w1.identifier}/reviews`, tokens.readOnly);
+      assert.equal(denied.status, 403);
+      assert.equal(await code(denied), 'INSUFFICIENT_SCOPE');
+      assert.equal((await call(`/v1/runs/${reviewRunId}/reviews`, tokens.readOnly)).status, 403);
+      // The plugin's granted scopes do not include reviews:read either.
+      assert.equal(await code(await call(`/v1/issues/${w1.identifier}/reviews`, tokens.plugin)), 'INSUFFICIENT_SCOPE');
+   });
+
+   test('issue and run review reads return the verdict, tenant-isolated', async () => {
+      const byIssue = await call(`/v1/issues/${w1.identifier}/reviews`, tokens.full);
+      assert.equal(byIssue.status, 200);
+      const nodes = ((await byIssue.json()) as { nodes: { id: string; runId: string; reviewer: string; decision: string; note: string; createdAt: string }[] }).nodes;
+      assert.equal(nodes.length, 1);
+      const [verdict] = nodes;
+      assert.ok(verdict);
+      assert.equal(verdict.runId, reviewRunId);
+      assert.equal(verdict.reviewer, 'reviewer-agent');
+      assert.equal(verdict.decision, 'approved');
+      assert.equal(verdict.note, 'Looks good.');
+      assert.equal(typeof verdict.createdAt, 'string');
+
+      const byRun = await call(`/v1/runs/${reviewRunId}/reviews`, tokens.full);
+      assert.equal(byRun.status, 200);
+      const runNodes = ((await byRun.json()) as { nodes: { id: string }[] }).nodes;
+      assert.deepEqual(runNodes.map((n) => n.id), nodes.map((n) => n.id));
+
+      // Another tenant's issue and an unknown run read as missing; a viewer may read, as with the issue itself.
+      assert.equal((await call(`/v1/issues/${w2.identifier}/reviews`, tokens.full)).status, 404);
+      assert.equal((await call(`/v1/runs/${randomUUID()}/reviews`, tokens.full)).status, 404);
+      assert.equal((await call(`/v1/issues/${w1.identifier}/reviews`, tokens.viewer)).status, 200);
    });
 
    test('a session-shaped or missing credential is 401', async () => {

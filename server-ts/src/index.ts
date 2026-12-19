@@ -1139,6 +1139,8 @@ registry.registerAll(
       sql,
       issues,
       comments,
+      reviews,
+      runs: runOptions.runs,
       plugins: pluginRuntime,
       installations: pluginRepository,
       broadcaster,

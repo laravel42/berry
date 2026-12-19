@@ -52,9 +52,11 @@ import { usageMounts } from './usage.ts';
 import { workCatalogRoutes } from './work-catalogs.ts';
 import { savedViewRoutes } from './view-routes.ts';
 import { CommentRepository } from '../core/comments.ts';
+import { ReviewRepository } from '../core/reviews.ts';
 import { sealerFromKey } from '../integrations/sealing.ts';
 import { parsePackage } from '../plugins/manifest.ts';
 import { PluginRepository } from '../plugins/repository.ts';
+import { RunRepository } from '../runs/repository.ts';
 import { PluginRuntimeStore } from '../plugins/runtime-store.ts';
 import { pluginMounts } from './plugins.ts';
 import { publicApiMounts } from './public-api.ts';
@@ -212,6 +214,8 @@ describe(
                sql,
                issues: new IssueRepository(sql),
                comments: new CommentRepository(sql),
+               reviews: new ReviewRepository(sql),
+               runs: new RunRepository(sql),
                plugins: pluginRuntime,
                installations: pluginRepo,
             })
