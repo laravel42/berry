@@ -3,8 +3,10 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { ModelFactory } from '../model.ts';
 import { snapshotRepository } from '../container/snapshot-repository.ts';
+import { sweepOrphanedTestServices } from '../test-services.ts';
 import { handleInvocation } from '../container/handler.ts';
 import { SessionRegistry } from '../container/sessions.ts';
+import { LocalSession } from '../container/local-session.ts';
 import { handleRuntimeControl } from '../adapters/control.ts';
 import { ClaudeAgentAdapter } from '../adapters/claude.ts';
 import { CodexAgentAdapter } from '../adapters/codex.ts';
@@ -73,6 +75,8 @@ const task = envelope.success
 const caller = new AbortController();
 process.once('SIGTERM', () => caller.abort());
 try {
+   // Containers a previous, dead runtime process left behind go before any run starts.
+   await sweepOrphanedTestServices(new LocalSession({ id: 'sweep', root: workRoot })).catch(() => undefined);
    await handleInvocation(
       task,
       (event) => {

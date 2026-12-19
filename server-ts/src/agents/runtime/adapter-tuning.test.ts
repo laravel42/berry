@@ -32,11 +32,13 @@ test('reasoningForTier prefers the tier override, else the lowest offered', () =
 test('codex reads the lowest reasoning level from its own catalog', () => {
    const catalog = JSON.stringify({
       models: [
-         { slug: 'gpt-5', display_name: 'GPT-5', supported_reasoning_levels: ['low', 'medium', 'high'] },
+         { slug: 'gpt-5', display_name: 'GPT-5', supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'low' }, { effort: 'high' }] },
          { slug: 'gpt-5-codex', display_name: 'Codex', supported_reasoning_levels: null },
+         { slug: 'gpt-5-strings', display_name: 'Legacy', supported_reasoning_levels: ['medium', 'low'] },
       ],
    });
    assert.equal(lowestReasoningForCatalog(catalog, 'gpt-5'), 'low');
+   assert.equal(lowestReasoningForCatalog(catalog, 'gpt-5-strings'), 'low', 'plain string levels still read');
    assert.equal(lowestReasoningForCatalog(catalog, 'gpt-5-codex'), null);
    assert.equal(lowestReasoningForCatalog(catalog, 'missing'), null);
    assert.equal(lowestReasoningForCatalog('not json', 'gpt-5'), null);

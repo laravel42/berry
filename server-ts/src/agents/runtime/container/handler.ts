@@ -352,6 +352,15 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
       });
       if (servicesStarted.note) await emitterSink(emit).appendOutput(envelope.runId, 'setup', servicesStarted.note);
       const commandEnv = { ...baseCommitEnv(envelope.repo?.snapshotCommit), ...servicesStarted.env };
+      // The agent must know the per-run services exist and which env vars
+      // carry them: the run log note alone is not something it reads.
+      if (envelope.kind === 'agent' && Object.keys(servicesStarted.env).length > 0) {
+         const names = Object.keys(servicesStarted.env).sort();
+         envelope.task.prompt =
+            `Test services for this run (one empty instance each, on 127.0.0.1; they are set in every command's environment): ` +
+            `${names.join(', ')}. ${servicesStarted.note ?? ''}\n\n` +
+            envelope.task.prompt;
+      }
       const handoff: Handoff = { open: false, summary: null, blocked: null };
       const budget = new StepBudgetPlugin({ maxTurns: envelope.agent.maxTurns, handoff });
       const dependsOn = envelope.task.dependencies.filter((dependency) => dependency.direction === 'depends_on');

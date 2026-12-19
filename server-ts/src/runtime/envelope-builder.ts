@@ -1130,16 +1130,28 @@ export class EnvelopeBuilder {
     * while the replayed conversation describes the lost work: the run must
     * be told the earlier work is gone and start fresh, with no replay.
     */
-   async #earlierWorkGone(task: TaskRow, branchHead: string | null, readOnly: boolean): Promise<boolean> {
+   async #earlierWorkGone(
+      task: TaskRow,
+      branchHead: string | null,
+      readOnly: boolean,
+      scm: { owner: string; name: string; defaultCommit: string; mergeBase: (owner: string, name: string, base: string, head: string) => Promise<{ commit: string } | null> }
+   ): Promise<boolean> {
       if (readOnly || task.fresh || branchHead !== null) return false;
       const [previous] = await this.#deps.sql`
          SELECT r.branch, r.head_commit FROM runs r
           WHERE r.issue_id = ${task.issueId} AND r.kind = 'agent' AND r.id <> ${task.runId}
-            AND r.branch IS NOT NULL
+            AND r.branch IS NOT NULL AND r.head_commit IS NOT NULL
           ORDER BY r.created_at DESC, r.id DESC LIMIT 1`;
-      // The branch the earlier run wrote is gone: the checkout falls back to
-      // the default branch, and the earlier work is not in it.
-      return previous !== undefined && branchHead === null;
+      if (!previous || typeof previous.head_commit !== 'string') return false;
+      // The branch the earlier run wrote is gone. But when its commit is
+      // reachable from the default branch — the pull request merged and the
+      // branch was auto-deleted — the work is in this checkout after all,
+      // and the run continues from it rather than starting fresh.
+      const merged = await scm
+         .mergeBase(scm.owner, scm.name, scm.defaultCommit, previous.head_commit as string)
+         .catch(() => null);
+      if (merged && merged.commit === (previous.head_commit as string)) return false;
+      return true;
    }
 
    async #repository(
@@ -1196,7 +1208,7 @@ export class EnvelopeBuilder {
          : existingHead || branch !== remote.defaultBranch
            ? branchHead
            : await client.branchHead(owner, name, branch);
-      const workGone = await this.#earlierWorkGone(task, branchHead, readOnly);
+      const workGone = await this.#earlierWorkGone(task, branchHead, readOnly, { owner, name, defaultCommit, mergeBase: (o, n, b, h) => client.mergeBase(o, n, b, h) });
       // A branch that conflicts with the default branch gets a run that can
       // resolve it. Decided here, from the repository itself, rather than from
       // who sent the task back or why: whatever brought the run about, the
@@ -1309,7 +1321,7 @@ export class EnvelopeBuilder {
          : existingHead || branch !== remote.defaultBranch
            ? branchHead
            : await client.branchHead(owner, name, branch);
-      const workGone = await this.#earlierWorkGone(task, branchHead, readOnly);
+      const workGone = await this.#earlierWorkGone(task, branchHead, readOnly, { owner, name, defaultCommit, mergeBase: (o, n, b, h) => client.mergeBase(o, n, b, h) });
       await this.#deps.sql`INSERT INTO run_repository_snapshots (run_id, repository, provider, branch, base_commit, default_commit, expected_head, read_only, merge_parent, merge_base)
          VALUES (${task.runId}, ${repository.fullName}, 'gitlab', ${branch}, ${expectedHead ?? defaultCommit}, ${defaultCommit}, ${expectedHead}, ${readOnly},
                  ${null}, ${null})

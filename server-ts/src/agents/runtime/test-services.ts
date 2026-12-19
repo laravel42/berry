@@ -160,12 +160,26 @@ export function serviceEnvVars(spec: TestServiceSpec, connection: ServiceConnect
    const def = SERVICE_CATALOG[spec.service];
    if (!def) return {};
    const named = spec.env && spec.env.length > 0 ? spec.env : Object.keys(def.env);
+   // A name the project chose that the catalog does not know (e.g.
+   // BERRY_TEST_DATABASE_URL) gets the service's connection URL, like its
+   // default twin.
+   const primary = Object.values(def.env)[0]!;
    const env: Record<string, string> = {};
    for (const name of named) {
-      const build = def.env[name];
-      if (build) env[name] = build(connection);
+      env[name] = (def.env[name] ?? primary)(connection);
    }
    return env;
+}
+
+/** Removes test-service containers a dead runtime process left behind. Once per process: concurrent runs each own their labels, so this only runs before any of them starts. */
+let swept = false;
+export async function sweepOrphanedTestServices(session: ExecutionSession): Promise<void> {
+   if (swept) return;
+   swept = true;
+   const list = await session.exec('docker ps -aq --filter label=berry.managed=true', { timeoutMs: 15_000 }).catch(() => null);
+   if (!list || list.exitCode !== 0) return;
+   const ids = list.stdout.split('\n').map((line) => line.trim()).filter(Boolean);
+   if (ids.length > 0) await session.exec(`docker rm -f ${ids.map(shellQuote).join(' ')} >/dev/null 2>&1 || true`, { timeoutMs: 30_000 }).catch(() => undefined);
 }
 
 export interface RunningServices {
@@ -207,6 +221,7 @@ export async function startTestServices(options: {
       const name = `${prefix}-${spec.service}`;
       const run = await options.session.exec(
          `docker run -d --rm --name ${shellQuote(name)} ` +
+            `--label berry.managed=true --label berry.test-service=${options.runId} ` +
             (def.passwordEnv ? `-e ${shellQuote(`${def.passwordEnv}=${def.password}`)} ` : '') +
             (def.databaseEnv && def.database ? `-e ${shellQuote(`${def.databaseEnv}=${def.database}`)} ` : '') +
             `-p 127.0.0.1::${def.port} ${shellQuote(def.image)}`,

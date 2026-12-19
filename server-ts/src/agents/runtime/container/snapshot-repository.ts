@@ -12,7 +12,7 @@ import type { RepositoryStep } from './handler.ts';
 import type { LocalSession } from './local-session.ts';
 import { applyMergeOverlay } from './merge-overlay.ts';
 import { checkCommands, LOCKFILES, readPackageChecks, type PackageChecks, type PackageManager } from './package-checks.ts';
-import { detectInstallCommand, INSTALL_LOCKFILE_NAMES, INSTALL_TIMEOUT_MS, installTail, type InstallOutcome } from '../dependency-install.ts';
+import { detectInstallCommands, INSTALL_LOCKFILE_NAMES, INSTALL_TIMEOUT_MS, installTail, type InstallOutcome } from '../dependency-install.ts';
 import type { TaskEnvelope } from '../../../runtime/envelope.ts';
 import { CANDIDATE_MAX_BYTES, CANDIDATE_MAX_DELETED, CANDIDATE_MAX_WRITTEN, type TaskDelivery } from '../../../runtime/lifecycle.ts';
 import { killProcessesIn } from './process-reaper.ts';
@@ -124,7 +124,7 @@ export function snapshotRepository(options: {
          // committed lockfiles, so no run spends its first steps installing.
          // A failure is reported, not thrown: the agent can fix or run it itself.
          if (install && !carried.has(session)) {
-            const outcome = await installDependencies({ envelope, session, directory });
+            const outcome = await installDependencies({ envelope, session, directory, signal });
             if (outcome) {
                installs.set(session, outcome);
                const sink = emitterSink(emit);
@@ -592,7 +592,12 @@ async function describeToolchain(
  * Returns null when there is nothing to run, and never throws: a failed
  * install is reported to the run log and the agent's first message.
  */
-async function installDependencies(options: { envelope: TaskEnvelope; session: LocalSession; directory: string }): Promise<InstallOutcome | null> {
+async function installDependencies(options: {
+   envelope: TaskEnvelope;
+   session: LocalSession;
+   directory: string;
+   signal?: AbortSignal | undefined;
+}): Promise<InstallOutcome | null> {
    const repo = options.envelope.repo;
    if (!repo) return null;
    const override = repo.installCommand;
@@ -600,17 +605,29 @@ async function installDependencies(options: { envelope: TaskEnvelope; session: L
    const present = (await Promise.all(INSTALL_LOCKFILE_NAMES.map(async (file) => (await lstat(join(options.directory, file)).then((i) => i.isFile(), () => false)) ? file : null))).filter(
       (file): file is string => file !== null
    );
-   const detected = override ? null : detectInstallCommand(present);
-   const command = override ?? detected?.command ?? null;
-   if (command === null || command.trim() === '') return null;
-   const result = await options.session.exec(command, { cwd: options.directory, timeoutMs: INSTALL_TIMEOUT_MS });
+   // Every recognized lockfile installs, not only the first: a repository
+   // with a Node lockfile and a stray requirements.txt gets both. The
+   // project's override replaces them all.
+   const detected = override ? [{ command: override, lockfile: null as string | null, ecosystem: 'custom' }] : detectInstallCommands(present);
+   if (detected.length === 0) return null;
+   const results = [];
+   for (const step of detected) {
+      if (options.signal?.aborted) break;
+      // The run's own cancellation reaches the install: a cancelled run must
+      // not sit in a twenty-minute install nobody will read.
+      const result = await options.session.exec(step.command, { cwd: options.directory, timeoutMs: INSTALL_TIMEOUT_MS, ...(options.signal ? { signal: options.signal } : {}) });
+      results.push({ step, result });
+   }
+   const failed = results.find((entry) => entry.result.exitCode !== 0);
+   const last = results[results.length - 1];
+   if (!last) return null;
    return {
-      command,
-      lockfile: detected?.lockfile ?? null,
-      ecosystem: detected?.ecosystem ?? 'custom',
-      ok: result.exitCode === 0,
-      exitCode: result.exitCode,
-      tail: installTail(result.stdout, result.stderr),
+      command: results.map((entry) => entry.step.command).join(' && '),
+      lockfile: results.map((entry) => entry.step.lockfile).filter((l): l is string => l !== null).join(', ') || null,
+      ecosystem: failed ? failed.step.ecosystem : last.step.ecosystem,
+      ok: !failed,
+      exitCode: (failed ?? last).result.exitCode,
+      tail: installTail((failed ?? last).result.stdout, (failed ?? last).result.stderr),
    };
 }
 
@@ -695,7 +712,9 @@ async function readRegularFile(path: string): Promise<string | null> {
  * None of them is ever source, whatever the repository's .gitignore says.
  */
 export const INSTALLED_DIRECTORIES: readonly string[] = [
-   'node_modules', 'bower_components', '.pnpm-store', 'vendor',
+   // No 'vendor': Go repositories commit their vendored dependencies, and an
+   // added file under vendor/ is work, not an install.
+   'node_modules', 'bower_components', '.pnpm-store',
    '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.venv', '.tox',
    '.next', '.nuxt', '.svelte-kit', '.turbo', '.parcel-cache',
 ];

@@ -217,6 +217,20 @@ export class GitLabClient {
       }
    }
 
+   /** The merge base of two commits, or null when there is none. */
+   async mergeBase(owner: string, name: string, base: string, head: string): Promise<{ commit: string; behindBy: number } | null> {
+      try {
+         const body = await this.#json<{ commit?: { id?: unknown } }>(
+            'GET',
+            `/projects/${project(owner, name)}/repository/merge_base?refs[]=${encodeURIComponent(base)}&refs[]=${encodeURIComponent(head)}`
+         );
+         return typeof body.commit?.id === 'string' ? { commit: body.commit.id, behindBy: 0 } : null;
+      } catch (error) {
+         if (error instanceof GitLabError && error.status === 404) return null;
+         throw error;
+      }
+   }
+
    /**
     * The first commit of an empty project, on `branch`: a README, as GitHub's
     * seed writes. A branch that appeared meanwhile is answered with its head.

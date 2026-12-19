@@ -49,11 +49,12 @@ Wrap every `run_command` execution in an OS sandbox, chosen per platform:
 
 ## Where it hooks in
 
-`LocalSession.stream` in `server-ts/src/agents/runtime/container/` is the
-single place every command on the workstation path goes through (it is shared
-by the workstation host). The wrap happens there — after the existing
-`set -o pipefail` prefix, before spawn — so the ledger keeps the command as
-the agent wrote it. `bwrap`/`sandbox-exec` availability is probed once per
+`runInWorkspace` in `server-ts/src/agents/runtime/command-tool.ts` is the
+single place every agent command goes through (shared by `run_command`,
+`wait_for_command`, the page checks, the container runtime and the
+workstation host). The sandbox wrap happens there — the executed command
+already carries the `set -o pipefail` prefix from that same function — so
+the ledger keeps the command as the agent wrote it. `bwrap`/`sandbox-exec` availability is probed once per
 session and cached; the probe result is reported in the run's `setup` output.
 
 ## Rollout

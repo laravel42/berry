@@ -34,6 +34,9 @@ test('each service sets its default env vars against the run instance', () => {
    // The project names the env vars: only those are set.
    const named = serviceEnvVars({ service: 'postgres', env: ['DATABASE_URL'] }, { host: '127.0.0.1', port: 1, user: 'u', password: 'p', database: 'd' });
    assert.deepEqual(Object.keys(named), ['DATABASE_URL']);
+   // A project-chosen name the catalog does not know still gets the connection URL.
+   const custom = serviceEnvVars({ service: 'postgres', env: ['BERRY_TEST_DATABASE_URL'] }, { host: '127.0.0.1', port: 5433, user: 'postgres', password: 'berry', database: 'berry_test' });
+   assert.deepEqual(custom, { BERRY_TEST_DATABASE_URL: 'postgresql://postgres:berry@127.0.0.1:5433/berry_test' });
    assert.deepEqual(serviceEnvVars({ service: 'nope' }, { host: '', port: 0, user: '', password: '', database: '' }), {});
 });
 
@@ -70,6 +73,7 @@ test('local services start as per-run containers, set env in every command, and 
    assert.ok(run?.includes("--name 'berry-test-run1234a-postgres'"), run ?? 'no docker run');
    assert.ok(run?.includes('-p 127.0.0.1::5432'));
    assert.ok(run?.includes('postgres:16-alpine'));
+   assert.ok(run?.includes('--label berry.managed=true') && run?.includes('--label berry.test-service=run-1234abcd'), run ?? 'no docker run');
    assert.equal(running.env.DATABASE_URL, 'postgresql://postgres:berry@127.0.0.1:54333/berry_test');
    assert.match(running.note ?? '', /postgres/);
    await running.stop();

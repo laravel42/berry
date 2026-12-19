@@ -1,5 +1,3 @@
-import type { RuntimeModel } from './adapters/types.ts';
-
 /**
  * Per-run tuning every runtime adapter applies where the CLI offers it.
  *
@@ -29,20 +27,6 @@ export function lowestOfLevels(levels: readonly string[]): string | null {
       return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
    });
    return sorted[0] ?? null;
-}
-
-/**
- * The lowest reasoning level the run's model offers, from the runtime's own
- * model catalogue. Null when the model offers none or is not in the catalogue.
- */
-export function lowestReasoningLevel(
-   catalogue: readonly RuntimeModel[],
-   modelId: string | null | undefined
-): string | null {
-   if (!modelId || modelId === 'default') return null;
-   const model = catalogue.find((entry) => entry.id === modelId || entry.name === modelId);
-   if (!model || !model.reasoning) return null;
-   return null;
 }
 
 /**

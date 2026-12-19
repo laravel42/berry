@@ -507,6 +507,13 @@ export function catalogWithoutApplyPatch(body: string): string {
    return `${JSON.stringify({ ...(parsed as Record<string, unknown>), models: stripped })}\n`;
 }
 
+/** One `supported_reasoning_levels` entry: a plain level, or `{effort: "low"}` as Codex's real catalog lists them. */
+function levelOf(entry: unknown): string | null {
+   if (typeof entry === 'string') return entry;
+   if (entry && typeof entry === 'object' && typeof (entry as { effort?: unknown }).effort === 'string') return (entry as { effort: string }).effort;
+   return null;
+}
+
 /** The lowest `supported_reasoning_levels` entry for a model in Codex's catalog. */
 export function lowestReasoningForCatalog(catalogJson: string, model: string): string | null {
    try {
@@ -517,7 +524,8 @@ export function lowestReasoningForCatalog(catalogJson: string, model: string): s
          const item = entry as Record<string, unknown>;
          if (item.slug !== model) continue;
          const levels = item.supported_reasoning_levels;
-         return Array.isArray(levels) ? lowestOfLevels(levels.filter((l): l is string => typeof l === 'string')) : null;
+         if (!Array.isArray(levels)) return null;
+         return lowestOfLevels(levels.map(levelOf).filter((l): l is string => l !== null));
       }
    } catch {
       // Unreadable catalog: no override.

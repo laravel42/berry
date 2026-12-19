@@ -25,8 +25,8 @@ export interface InstallCommand {
 export const INSTALL_LOCKFILES: ReadonlyArray<readonly [string, string, string]> = [
    ['uv.lock', 'uv sync --frozen', 'python'],
    ['poetry.lock', 'poetry install --no-root', 'python'],
-   ['requirements.txt', 'pip install -r requirements.txt', 'python'],
-   ['Gemfile.lock', 'bundle install --frozen', 'ruby'],
+   ['requirements.txt', 'python3 -m venv .venv && .venv/bin/pip install -r requirements.txt', 'python'],
+   ['Gemfile.lock', 'bundle config set --local path vendor/bundle && bundle install --frozen', 'ruby'],
    ['composer.lock', 'composer install --no-interaction --no-progress', 'php'],
    ['Cargo.lock', 'cargo fetch', 'rust'],
    ['go.mod', 'go mod download', 'go'],
@@ -41,14 +41,18 @@ export const INSTALL_LOCKFILES: ReadonlyArray<readonly [string, string, string]>
 export const INSTALL_LOCKFILE_NAMES: readonly string[] = INSTALL_LOCKFILES.map(([file]) => file);
 
 /**
- * The frozen install a checkout's lockfiles imply, or null when it commits
- * none. `present` are the lockfile names found in the checkout root.
+ * The frozen installs a checkout's lockfiles imply, in trust order — one per
+ * recognized lockfile, so a stray requirements.txt does not crowd out the
+ * Node lockfile and a monorepo with two ecosystems gets both. Empty when it
+ * commits none.
  */
+export function detectInstallCommands(present: readonly string[]): InstallCommand[] {
+   return INSTALL_LOCKFILES.filter(([lockfile]) => present.includes(lockfile)).map(([lockfile, command, ecosystem]) => ({ command, lockfile, ecosystem }));
+}
+
+/** The first of `detectInstallCommands`, for callers that name one. */
 export function detectInstallCommand(present: readonly string[]): InstallCommand | null {
-   for (const [lockfile, command, ecosystem] of INSTALL_LOCKFILES) {
-      if (present.includes(lockfile)) return { command, lockfile, ecosystem };
-   }
-   return null;
+   return detectInstallCommands(present)[0] ?? null;
 }
 
 /**
