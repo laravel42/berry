@@ -26,7 +26,7 @@ describe('/v1 public API', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
    let w1: World;
    let w2: World;
    let viewerId = '';
-   const tokens = { full: '', readOnly: '', plugin: '', viewer: '' };
+   const tokens = { full: '', readOnly: '', plugin: '', pluginWorkspaces: '', viewer: '' };
    let installations: PluginRepository;
    let installationId = '';
    let createdWorkspaceId = '';
@@ -81,7 +81,7 @@ describe('/v1 public API', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
             // would get INSUFFICIENT_SCOPE instead of exercising storage.
             pkg: parsePackage({
                ...HELLO,
-               manifest: { ...HELLO.manifest, scopes: ['issues:read', 'comments:write', 'storage:read', 'storage:write'] },
+               manifest: { ...HELLO.manifest, scopes: ['issues:read', 'comments:write', 'storage:read', 'storage:write', 'workspaces:read', 'workspaces:write'] },
             }),
             source: 'upload', sourceUrl: null, config: { greeting: 'hi' },
          })
@@ -92,6 +92,12 @@ describe('/v1 public API', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
          await runtime.mintToken({
             workspaceId: w1.workspaceId, installationId: installation.id,
             scopes: ['issues:read', 'comments:write', 'storage:read', 'storage:write'], ttlMs: 60_000,
+         })
+      ).token;
+      tokens.pluginWorkspaces = (
+         await runtime.mintToken({
+            workspaceId: w1.workspaceId, installationId: installation.id,
+            scopes: ['workspaces:read', 'workspaces:write'], ttlMs: 60_000,
          })
       ).token;
    });
@@ -300,6 +306,7 @@ describe('/v1 public API', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
       const listed = await call('/v1/storage?prefix=sync/', tokens.plugin);
       assert.deepEqual(((await listed.json()) as { nodes: { key: string }[] }).nodes.map((n) => n.key), ['sync/cursor']);
       assert.equal((await call('/v1/storage/sync/cursor', tokens.plugin, { method: 'DELETE' })).status, 204);
+      assert.equal((await call('/v1/storage/sync/cursor', tokens.plugin)).status, 404);
    });
 
    test('workspaces need the workspaces scope and list only own workspaces', async () => {
@@ -391,5 +398,36 @@ describe('/v1 public API', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
       });
       assert.equal(removed.status, 204);
       assert.equal((await call('/v1/workspaces/' + w1.workspaceId + '/members/' + viewerId, tokens.full)).status, 404);
+   });
+
+   test('a plugin token lists only its own workspace, and never manages members or settings', async () => {
+      const listed = await call('/v1/workspaces', tokens.pluginWorkspaces);
+      assert.equal(listed.status, 200);
+      const nodes = ((await listed.json()) as { nodes: { id: string }[] }).nodes;
+      assert.deepEqual(nodes.map((n) => n.id), [w1.workspaceId]);
+      assert.equal((await call('/v1/workspaces/' + w1.workspaceId, tokens.pluginWorkspaces)).status, 200);
+      const settings = await call('/v1/workspaces/' + w1.workspaceId, tokens.pluginWorkspaces, {
+         method: 'PATCH',
+         body: JSON.stringify({ name: 'Taken over' }),
+      });
+      assert.equal(settings.status, 403);
+      const role = await call('/v1/workspaces/' + w1.workspaceId + '/members/' + w1.userId, tokens.pluginWorkspaces, {
+         method: 'PATCH',
+         body: JSON.stringify({ role: 'viewer' }),
+      });
+      assert.equal(role.status, 403);
+      const removed = await call('/v1/workspaces/' + w1.workspaceId + '/members/' + w1.userId, tokens.pluginWorkspaces, { method: 'DELETE' });
+      assert.equal(removed.status, 403);
+      const created = await call('/v1/workspaces', tokens.pluginWorkspaces, {
+         method: 'POST',
+         body: JSON.stringify({ name: 'Nope', slug: 'nope-' + randomUUID().slice(0, 6) }),
+      });
+      assert.equal(created.status, 403);
+   });
+
+   test('a page size is a whole number: a fraction is truncated, anything else is a 422', async () => {
+      assert.equal((await call('/v1/workspaces?first=2.5', tokens.full)).status, 200);
+      assert.equal((await call('/v1/workspaces/' + w1.workspaceId + '/members?first=1.9', tokens.full)).status, 200);
+      assert.equal((await call('/v1/workspaces?first=lots', tokens.full)).status, 422);
    });
 });

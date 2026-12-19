@@ -240,7 +240,7 @@ function publicApiRoutes(options: PublicApiOptions): Hono<{ Variables: PublicApi
       if (principal.kind === 'plugin' && scope.workspaceId !== principal.plugin.workspaceId) {
          throw ApiError.notFound('Board');
       }
-      const first = Math.min(100, Math.max(1, Number(context.req.query('first') ?? '50') || 50));
+      const first = pageSize(context.req.query('first'));
       const statuses = z.enum(STATUSES).array().safeParse(splitParam(context.req.query('status')));
       const priorities = z.enum(PRIORITIES).array().safeParse(splitParam(context.req.query('priority')));
       if (!statuses.success || !priorities.success) {
@@ -356,7 +356,7 @@ function publicApiRoutes(options: PublicApiOptions): Hono<{ Variables: PublicApi
       const principal = context.get('principal');
       requireScope(principal, 'comments:read');
       const issue = await loadIssue(options, principal, context.req.param('ref'), 'product.read');
-      const first = Math.min(100, Math.max(1, Number(context.req.query('first') ?? '50') || 50));
+      const first = pageSize(context.req.query('first'));
       const found = await options.comments.list(issue.id, null, first);
       return json({ nodes: found.map(serializeComment) });
    });
@@ -388,7 +388,7 @@ function publicApiRoutes(options: PublicApiOptions): Hono<{ Variables: PublicApi
       const principal = context.get('principal');
       requireScope(principal, 'projects:read');
       const workspaceId = await resolveWorkspace(options, principal, context.req.query('workspaceId') ?? null, 'product.read');
-      const first = Math.min(100, Math.max(1, Number(context.req.query('first') ?? '50') || 50));
+      const first = pageSize(context.req.query('first'));
       const status = optionalEnum(context.req.query('status'), PROJECT_STATUSES);
       const priority = optionalEnum(context.req.query('priority'), PROJECT_PRIORITIES);
       const found = await options.projects.list(
@@ -459,24 +459,25 @@ function publicApiRoutes(options: PublicApiOptions): Hono<{ Variables: PublicApi
    route.get('/workspaces', async (context) => {
       const principal = context.get('principal');
       requireScope(principal, 'workspaces:read');
-      const first = Math.min(100, Math.max(1, Number(context.req.query('first') ?? '50') || 50));
-      // A plugin is bound to one workspace; that one is all it can list.
-      const userId = principal.kind === 'plugin' ? principal.plugin.installedBy : principal.user.id;
-      const bound = principal.kind === 'plugin' ? principal.plugin.workspaceId : null;
-      const found = await options.workspaces.list(userId, null, first + 1);
-      const nodes = found.filter((w) => bound === null || w.id === bound).slice(0, first);
+      const first = pageSize(context.req.query('first'));
+      // A plugin is bound to one workspace; that one is all it lists. Read
+      // directly: filtering its installer's first page lost it whenever the
+      // installer belonged to more workspaces than one page holds.
+      if (principal.kind === 'plugin') {
+         const own = await domain('Workspace', () => options.workspaces.get(principal.plugin.workspaceId, principal.plugin.installedBy));
+         return json({ nodes: [serializeWorkspace(own)], pageInfo: { hasNextPage: false } });
+      }
+      const found = await options.workspaces.list(principal.user.id, null, first + 1);
       return json({
-         nodes: nodes.map(serializeWorkspace),
-         pageInfo: { hasNextPage: found.length > first && bound === null },
+         nodes: found.slice(0, first).map(serializeWorkspace),
+         pageInfo: { hasNextPage: found.length > first },
       });
    });
 
    route.post('/workspaces', async (context) => {
       const principal = context.get('principal');
       requireScope(principal, 'workspaces:write');
-      if (principal.kind === 'plugin') {
-         throw new ApiError(403, 'FORBIDDEN', 'A plugin token is bound to one workspace and cannot create workspaces.');
-      }
+      refusePlugin(principal, 'create workspaces; it is bound to one workspace');
       const body = await readJson(context, workspaceCreateSchema);
       // The public API takes no Idempotency-Key header; a fresh key per call
       // means a retry is simply a new create, and a taken slug is a 409.
@@ -504,6 +505,7 @@ function publicApiRoutes(options: PublicApiOptions): Hono<{ Variables: PublicApi
    route.patch('/workspaces/:workspaceId', async (context) => {
       const principal = context.get('principal');
       requireScope(principal, 'workspaces:write');
+      refusePlugin(principal, "change a workspace's settings");
       const workspaceId = resolveWorkspaceId(principal, context.req.param('workspaceId'));
       const body = await readJson(context, workspacePatchSchema);
       const patch: WorkspacePatch = {
@@ -524,7 +526,7 @@ function publicApiRoutes(options: PublicApiOptions): Hono<{ Variables: PublicApi
       const principal = context.get('principal');
       requireScope(principal, 'workspaces:read');
       const workspaceId = resolveWorkspaceId(principal, context.req.param('workspaceId'));
-      const first = Math.min(100, Math.max(1, Number(context.req.query('first') ?? '50') || 50));
+      const first = pageSize(context.req.query('first'));
       const found = await domain('Workspace', () =>
          options.workspaces.listMembers(actorId(principal), workspaceId, null, first + 1)
       );
@@ -537,6 +539,7 @@ function publicApiRoutes(options: PublicApiOptions): Hono<{ Variables: PublicApi
    route.patch('/workspaces/:workspaceId/members/:userId', async (context) => {
       const principal = context.get('principal');
       requireScope(principal, 'workspaces:write');
+      refusePlugin(principal, "change a member's role");
       const workspaceId = resolveWorkspaceId(principal, context.req.param('workspaceId'));
       const targetId = resolveMemberId(context.req.param('userId'));
       const body = await readJson(context, memberRoleSchema);
@@ -549,6 +552,7 @@ function publicApiRoutes(options: PublicApiOptions): Hono<{ Variables: PublicApi
    route.delete('/workspaces/:workspaceId/members/:userId', async (context) => {
       const principal = context.get('principal');
       requireScope(principal, 'workspaces:write');
+      refusePlugin(principal, 'remove a member');
       const workspaceId = resolveWorkspaceId(principal, context.req.param('workspaceId'));
       const targetId = resolveMemberId(context.req.param('userId'));
       await domain('Member', () => options.workspaces.removeMember(workspaceId, actorId(principal), targetId));
@@ -560,7 +564,7 @@ function publicApiRoutes(options: PublicApiOptions): Hono<{ Variables: PublicApi
       const plugin = requirePlugin(principal);
       requireScope(principal, 'storage:read');
       const store = requireStore(options.plugins);
-      const first = Math.min(100, Math.max(1, Number(context.req.query('first') ?? '50') || 50));
+      const first = pageSize(context.req.query('first'));
       const found = await store.listValues(plugin.installationId, {
          prefix: context.req.query('prefix') ?? '',
          after: context.req.query('after') ?? null,
@@ -740,6 +744,29 @@ async function publish(
    }
 }
 
+
+/**
+ * A list's page size: a whole number from 1 to 100, 50 when absent. A
+ * fraction (`first=2.5`) used to reach SQL's LIMIT and fail the request with
+ * a 500; anything that is not a number is a 422.
+ */
+function pageSize(raw: string | undefined): number {
+   if (raw === undefined || raw === '') return 50;
+   const value = Number(raw);
+   if (!Number.isFinite(value)) throw new ApiError(422, 'VALIDATION_FAILED', 'first must be a number from 1 to 100.');
+   return Math.min(100, Math.max(1, Math.trunc(value)));
+}
+
+/**
+ * Membership and a workspace's own settings are a person's to change, not a
+ * plugin's: a plugin token acts with its installer's rights, and with
+ * `workspaces:write` it could otherwise promote, demote or remove members.
+ */
+function refusePlugin(principal: ApiPrincipal, action: string): asserts principal is Exclude<ApiPrincipal, { kind: 'plugin' }> {
+   if (principal.kind === 'plugin') {
+      throw new ApiError(403, 'FORBIDDEN', `A plugin token cannot ${action}.`);
+   }
+}
 
 /**
  * A workspace route names: a plugin token only ever names its own, and
