@@ -479,11 +479,11 @@ export class EnvelopeBuilder {
          this.#handoffs(dispatch.issueId),
          this.#projectResources(dispatch.issueId, task.workspaceId),
          input.companion
-            ? { repo: null, delivery: null, empty: false as const, checkout: null }
+            ? { repo: null, delivery: null, empty: false as const, checkout: null, workGone: false }
             : this.#repository(task, dispatch, agent),
       ]);
       const priorWork = priorWorkPrompt(recalled, transcript);
-      const { repo, delivery, empty, checkout } = checkedOut;
+      const { repo, delivery, empty, checkout, workGone } = checkedOut;
       const note = dependencyNote(dependencies, checkout ?? null);
       const handed = dependencyHandoffs(handoffs);
       // A person's comment written after the last run is already the review
@@ -516,6 +516,7 @@ export class EnvelopeBuilder {
                   ...(priorWork ? { priorWork } : {}),
                   ...(repo?.readOnly ? { repositoryReadOnly: true } : {}),
                   ...(empty ? { repositoryEmpty: true } : {}),
+                  ...(workGone ? { earlierWorkGone: true } : {}),
                   skills: (extensions?.skills ?? []).map((skill) => ({ name: skill.name, description: skillDescription(skill) })),
                   ...(attached.plugins.length > 0 ? { plugins: attached.plugins } : {}),
                   ...(repo?.merge
@@ -540,7 +541,9 @@ export class EnvelopeBuilder {
                projectResources,
                priorWork,
             },
-            transcript,
+            // The earlier work the replayed conversation describes is gone:
+            // the transcript is dropped with it, and the prompt says so.
+            transcript: workGone ? [] : transcript,
             repo,
             completion: null,
          },
@@ -1118,11 +1121,30 @@ export class EnvelopeBuilder {
       }
    }
 
+
+   /**
+    * Whether an earlier run on this task left work on the task branch and
+    * that branch is gone now. A restart then checks out the default branch
+    * while the replayed conversation describes the lost work: the run must
+    * be told the earlier work is gone and start fresh, with no replay.
+    */
+   async #earlierWorkGone(task: TaskRow, branchHead: string | null, readOnly: boolean): Promise<boolean> {
+      if (readOnly || task.fresh || branchHead !== null) return false;
+      const [previous] = await this.#deps.sql`
+         SELECT r.branch, r.head_commit FROM runs r
+          WHERE r.issue_id = ${task.issueId} AND r.kind = 'agent' AND r.id <> ${task.runId}
+            AND r.branch IS NOT NULL
+          ORDER BY r.created_at DESC, r.id DESC LIMIT 1`;
+      // The branch the earlier run wrote is gone: the checkout falls back to
+      // the default branch, and the earlier work is not in it.
+      return previous !== undefined && branchHead === null;
+   }
+
    async #repository(
       task: TaskRow,
       dispatch: Dispatch,
       agent: AgentConfig
-   ): Promise<{ repo: RepoPlan | null; delivery: DeliveryPlan | null; empty?: true; checkout?: Checkout }> {
+   ): Promise<{ repo: RepoPlan | null; delivery: DeliveryPlan | null; empty?: true; checkout?: Checkout; workGone?: boolean }> {
       const repository = await repositoryForIssue(this.#deps.sql, dispatch.issueId);
       if (!repository) return { repo: null, delivery: null };
       if (repository.provider === 'gitlab') return this.#gitlabRepository(task, dispatch, agent, repository);
@@ -1172,6 +1194,7 @@ export class EnvelopeBuilder {
          : existingHead || branch !== remote.defaultBranch
            ? branchHead
            : await client.branchHead(owner, name, branch);
+      const workGone = await this.#earlierWorkGone(task, branchHead, readOnly);
       // A branch that conflicts with the default branch gets a run that can
       // resolve it. Decided here, from the repository itself, rather than from
       // who sent the task back or why: whatever brought the run about, the
@@ -1209,6 +1232,7 @@ export class EnvelopeBuilder {
            : { from: 'default', baseBranch: remote.defaultBranch };
       return {
          checkout,
+         workGone,
          repo: {
             readOnly,
             // What the workspace is unpacked from: the default branch head on a
@@ -1251,7 +1275,7 @@ export class EnvelopeBuilder {
       dispatch: Dispatch,
       agent: AgentConfig,
       repository: RepositoryContext
-   ): Promise<{ repo: RepoPlan | null; delivery: DeliveryPlan | null; empty?: true; checkout?: Checkout }> {
+   ): Promise<{ repo: RepoPlan | null; delivery: DeliveryPlan | null; empty?: true; checkout?: Checkout; workGone?: boolean }> {
       const permissions = permissionsOf(agent.permissions, agent.name);
       permissions.require('read_repository');
       if (!this.#deps.gitlab) throw new Error('no GitLab connection is configured for this deployment');
@@ -1281,6 +1305,7 @@ export class EnvelopeBuilder {
          : existingHead || branch !== remote.defaultBranch
            ? branchHead
            : await client.branchHead(owner, name, branch);
+      const workGone = await this.#earlierWorkGone(task, branchHead, readOnly);
       await this.#deps.sql`INSERT INTO run_repository_snapshots (run_id, repository, provider, branch, base_commit, default_commit, expected_head, read_only, merge_parent, merge_base)
          VALUES (${task.runId}, ${repository.fullName}, 'gitlab', ${branch}, ${expectedHead ?? defaultCommit}, ${defaultCommit}, ${expectedHead}, ${readOnly},
                  ${null}, ${null})
@@ -1293,6 +1318,7 @@ export class EnvelopeBuilder {
          : { from: 'default', baseBranch: remote.defaultBranch };
       return {
          checkout,
+         workGone,
          repo: {
             readOnly,
             snapshotCommit: snapshot.base_commit as string,

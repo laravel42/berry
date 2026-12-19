@@ -176,6 +176,14 @@ const MAX_RECORDED_BYTES = 256 * 1024;
 const MODEL_HEAD_BYTES = 2 * 1024;
 const MODEL_TAIL_BYTES = 4 * 1024;
 
+/**
+ * Truthful exit codes for every command: a pipeline reports its first failing
+ * stage, not the last one's success — `cmd | grep x` used to exit 0 when grep
+ * found nothing. Prefixed to the executed command only; the ledger keeps the
+ * command as the agent wrote it.
+ */
+export const PIPEFAIL = 'set -o pipefail';
+
 /** One ledger row per this much output, or per the interval below. */
 const FLUSH_BYTES = 2 * 1024;
 const FLUSH_MS = 300;
@@ -190,6 +198,7 @@ export function runCommandTool(scope: CommandToolScope): Tool {
          'The workspace is yours alone and is destroyed when the run ends; a file a command produces ' +
          'is kept only if you collect_file it. ' +
          'A non-zero exit code is a result you should read and act on, not an error. ' +
+         'Pipelines are truthful (the command runs with `set -o pipefail`): a failing stage fails the command even when the last one succeeds. ' +
          'Do not run a web server here to look at a page: use check_page, or check_performance, which serve a ' +
          'folder themselves — a server you start in the background ends with the command that started it. ' +
          'Playwright with Chromium is already installed for anything else. ' +
@@ -202,7 +211,7 @@ export function runCommandTool(scope: CommandToolScope): Tool {
          // suite piped through `tail`, silent until it ended, after its own
          // tests had passed.
          'Test only what you changed: run the test files for the code you touched (or the runner\'s related-tests mode: ' +
-         '`vitest related <files>`, `jest --findRelatedTests <files>`, `pytest <test files>`, `go test ./<package>/...`), never the whole suite. ' +
+         '`vitest related <files>`, `jest --findRelatedTests <files>`, `pytest <test files>`, `go test ./<package>/...`, `cargo test -p <crate>`, `rspec <spec files>`), never the whole suite. ' +
          '$BERRY_BASE_COMMIT is the commit this run started from: `git diff --name-only "$BERRY_BASE_COMMIT"` lists what you changed, ' +
          'and a project test script that reads it runs only the tests your change reaches; the checks at the end get it too. ' +
          'Do not pipe a long command through tail or head: you already get the start and the end of its output, and a pipe hides it until the command ends.',
@@ -377,7 +386,7 @@ export async function runInWorkspace(
          signal: stop,
          timeoutMs: input.limitMs + SUBSTRATE_GRACE_MS,
       };
-      for await (const event of session.stream(input.command, options)) {
+      for await (const event of session.stream(`${PIPEFAIL}\n${input.command}`, options)) {
          switch (event.type) {
             case 'stdout':
             case 'stderr':

@@ -160,3 +160,11 @@ test('commands may be batched, and a code run is told to run the checks before i
    assert.match(policy, /Commands sent in the same reply run at the same time/);
    assert.match(policy, /run the repository's checks/);
 });
+
+test('a run whose earlier branch is gone is told the work is gone and to start fresh', () => {
+   const message = buildMessage({ ...base, earlierWorkGone: true });
+   assert.match(message, /branch no longer exists/);
+   assert.match(message, /Start fresh/);
+   assert.match(message, /earlier conversation was dropped/);
+   assert.doesNotMatch(buildMessage(base), /branch no longer exists/);
+});

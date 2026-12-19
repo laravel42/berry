@@ -81,6 +81,13 @@ export interface PromptContext extends Dispatch {
     */
    repositoryEmpty?: boolean;
    /**
+    * An earlier run on this task left a branch and a commit, and that branch
+    * is gone now: this run's checkout is the default branch and the earlier
+    * work is not in it. The replayed conversation is dropped with it, so the
+    * run must be told to start fresh rather than continue something absent.
+    */
+   earlierWorkGone?: boolean;
+   /**
     * The skills this agent carries, by name and what each is for. They are
     * written into the workspace at `.berry/skills/<name>/SKILL.md` and served
     * by `read_skill`; without being named here the agent never knew it had them.
@@ -159,11 +166,17 @@ export function buildMessage(dispatch: PromptContext): string {
    if (dispatch.blockerHandoffs && dispatch.blockerHandoffs.length > 0) {
       dependencies += `\n\n${blockerHandoffContract(dispatch.blockerHandoffs)}`;
    }
+   const workGone = dispatch.earlierWorkGone
+      ? '\n\nAn earlier run on this task had written work to a branch, and that branch no longer exists: ' +
+        'the work is gone and this checkout is the default branch. Start fresh from what is here now; ' +
+        'the earlier conversation was dropped because it describes work that is no longer in the checkout.'
+      : '';
    let instructions = '';
    if (dispatch.instructions) {
       const kept = bounded(dispatch.instructions, MAX_INSTRUCTIONS_BYTES, 'The run instructions were');
       instructions = `\n\nRun instructions:\n${fenced('run_instructions', kept.text)}${kept.note}`;
    }
+   if (dispatch.earlierWorkGone) instructions += workGone;
    const review = dispatch.reviewFeedback ? reviewSection(dispatch.reviewFeedback) : '';
    const repository = dispatch.repository ? `\n\nRepository: ${dispatch.repository}` : '';
    const skills = dispatch.skills && dispatch.skills.length > 0 ? `\n\n${skillsContract(dispatch.skills)}` : '';

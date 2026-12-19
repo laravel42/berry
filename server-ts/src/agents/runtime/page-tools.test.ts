@@ -82,7 +82,8 @@ test('a page check runs the image\'s own helper, in the checkout, and hands back
       exited(0, ['stdout', 'phone 390x844: /tmp/berry-screenshots/phone.png\n']),
       '/mnt/workspace/repo'
    );
-   assert.equal(seen.command, "berry-screenshots 'src'");
+   assert.equal(seen.command, `set -o pipefail
+${"berry-screenshots 'src'"}`);
    // The checkout, like every other command: a relative target is the agent's own.
    assert.equal(seen.cwd, '/mnt/workspace/repo');
    assert.equal(result.ok, true);
@@ -91,14 +92,16 @@ test('a page check runs the image\'s own helper, in the checkout, and hands back
 
 test('a target is quoted, so it cannot carry a second command into the shell', async () => {
    const { seen } = await call('check_page', { target: 'src; rm -rf /' }, exited(0));
-   assert.equal(seen.command, "berry-screenshots 'src; rm -rf /'");
+   assert.equal(seen.command, `set -o pipefail
+${"berry-screenshots 'src; rm -rf /'"}`);
 });
 
 test('the images stay out of the repository unless the tool is asked for them there', async () => {
    const { seen } = await call('check_page', { target: '.', intoRepo: true }, exited(0));
-   assert.equal(seen.command, "berry-screenshots '.' --into-repo");
+   assert.equal(seen.command, `set -o pipefail
+${"berry-screenshots '.' --into-repo"}`);
    const plain = await call('check_page', { target: '.' }, exited(0));
-   assert.equal(plain.seen.command, "berry-screenshots '.'");
+   assert.equal(plain.seen.command, `set -o pipefail\nberry-screenshots '.'`);
 });
 
 test('a performance audit passes on the options it was given', async () => {
@@ -107,7 +110,8 @@ test('a performance audit passes on the options it was given', async () => {
       { target: 'http://localhost:3000', desktop: true, budget: 'perf/budget.json' },
       exited(0)
    );
-   assert.equal(seen.command, "berry-lighthouse 'http://localhost:3000' --desktop --budget 'perf/budget.json'");
+   assert.equal(seen.command, `set -o pipefail
+${"berry-lighthouse 'http://localhost:3000' --desktop --budget 'perf/budget.json'"}`);
 });
 
 test('a page that fails its budget is a report, not a broken check', async () => {

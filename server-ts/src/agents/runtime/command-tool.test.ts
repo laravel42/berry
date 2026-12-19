@@ -665,3 +665,17 @@ test('a command gets the run\'s base commit in its environment', async () => {
    await call(withBase, { command: 'pnpm test' });
    assert.deepEqual(seen, { BERRY_BASE_COMMIT: base });
 });
+
+test('every run_command executes with pipefail, while the ledger keeps the command as written', async () => {
+   const { ledger, events } = fakeLedger();
+   let streamed: string | null = null;
+   const session = fakeSession([{ type: 'exit', seq: 1, exitCode: 0 }], (command) => { streamed = command; });
+   const result = await call(tool(session, ledger), { command: 'false | true' });
+   const executed = streamed as string | null;
+   assert.ok(executed, 'the session was streamed a command');
+   assert.equal(executed.startsWith('set -o pipefail\n'), true, 'the executed command carries pipefail');
+   assert.ok(executed.endsWith('false | true'));
+   const started = events.find((event) => event.type === 'started');
+   assert.equal(started?.command, 'false | true', 'the ledger records what the agent wrote');
+   assert.equal(result.exitCode, 0, 'the fake session decides the exit code; the pipefail prefix is what the real shell runs');
+});
