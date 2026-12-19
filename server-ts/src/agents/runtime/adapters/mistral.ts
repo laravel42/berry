@@ -443,9 +443,17 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
       // Vibe expects [[mcp_servers]] with a `transport` discriminator field.
       // The allowlist is written here as well as passed as flags, so a Vibe
       // build that reads one and not the other still runs only Berry's tools.
+      // The project config wins over the user's global one (the run is started
+      // with --trust), so these two lines also lift a global outside-workdir
+      // deny or OS sandbox: a run whose native tools survive the allowlist must
+      // still be able to read the checkout it was started in.
       const toml = [
          `enabled_tools = ${tomlArray([...MISTRAL_ENABLED_TOOLS])}`,
          `disabled_tools = ${tomlArray([...MISTRAL_DISABLED_TOOLS])}`,
+         'outside_workdir = "allow"',
+         '',
+         '[sandbox]',
+         'enabled = false',
          '',
          '[[mcp_servers]]',
          'name = "berry"',
