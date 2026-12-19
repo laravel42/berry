@@ -85,6 +85,13 @@ export const repoPlanSchema = z.object({
     * Empty: install nothing.
     */
    installCommand: z.string().nullish(),
+   /**
+    * The backing services the project's tests need; Berry starts one empty
+    * instance per run and sets the env variables in every command.
+    */
+   testServices: z.array(z.object({ service: z.string(), env: z.array(z.string()).optional() })).nullish(),
+   /** Where the run's test services run. */
+   testServicesLocation: z.enum(['local', 'cloud', 'auto']).nullish(),
    issueReference: z.string(),
    issueTitle: z.string(),
 });

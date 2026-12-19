@@ -16,6 +16,7 @@ import { skillTools } from '../skill-tool.ts';
 import { permissionsOf, type Permission } from '../../permissions.ts';
 import { buildRunAgent, pinnedUserMessage, unpinAll } from '../agent.ts';
 import { baseCommitEnv, verify } from '../../verification.ts';
+import { startTestServices, type RunningServices } from '../test-services.ts';
 import { plannedChecks, readPackageChecks, runChecks } from './package-checks.ts';
 import { logRuntimePrompt } from '../prompt-log.ts';
 import { classify } from '../failure.ts';
@@ -131,6 +132,12 @@ export interface HandlerDeps {
    adapters?: RuntimeAdapterRegistry;
    /** Where a dropped MCP tool is reported. Defaults to a JSON line on stderr. */
    warn?: Warn;
+   /**
+    * True where runs execute on a connected workstation, so the run's test
+    * services may run locally on that machine. False on the cloud runtime
+    * (AgentCore), which always uses "cloud".
+    */
+   allowLocalServices?: boolean;
 }
 
 const consoleWarn: Warn = (message, fields) => console.warn(JSON.stringify({ level: 'WARN', msg: message, ...fields }));
@@ -277,6 +284,8 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
    const api: BerryApi = { ...envelope.berry, ...(deps.fetch ? { fetch: deps.fetch } : {}) };
    let mcpClients: McpClient[] = [];
 
+   const services: RunningServices = { env: {}, note: null, stop: async () => {} };
+   let servicesStarted: RunningServices = services;
    try {
       const free = await (deps.freeBytes ?? statfsFree)(deps.workRoot);
       if (free !== null && free < MIN_FREE_WORKSPACE_BYTES) {
@@ -332,6 +341,17 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
          return remoteTools;
       })();
       const [remote, directory] = await settledAll([loading, preparing]);
+      // The run's test services, before the agent's first command: one empty
+      // instance per run, its env vars merged into every command below.
+      servicesStarted = await startTestServices({
+         runId: envelope.runId,
+         specs: envelope.repo?.testServices ?? [],
+         requestedLocation: envelope.repo?.testServicesLocation ?? null,
+         session: workspace,
+         workstationConnected: deps.allowLocalServices ?? false,
+      });
+      if (servicesStarted.note) await emitterSink(emit).appendOutput(envelope.runId, 'setup', servicesStarted.note);
+      const commandEnv = { ...baseCommitEnv(envelope.repo?.snapshotCommit), ...servicesStarted.env };
       const handoff: Handoff = { open: false, summary: null, blocked: null };
       const budget = new StepBudgetPlugin({ maxTurns: envelope.agent.maxTurns, handoff });
       const dependsOn = envelope.task.dependencies.filter((dependency) => dependency.direction === 'depends_on');
@@ -357,7 +377,7 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
       const replyWindow = envelope.runtime?.executionMode === 'agent_process' ? commandReplyWindowMs(envelope.runtime.id) : null;
       const jobs = replyWindow === null ? undefined : new CommandJobs(replyWindow);
       const tools: Tool[] = [
-         runCommandTool({ ledger: sink, runId: envelope.runId, session, newId: randomUUID, env: baseCommitEnv(envelope.repo?.snapshotCommit), ...(jobs ? { jobs } : {}) }),
+         runCommandTool({ ledger: sink, runId: envelope.runId, session, newId: randomUUID, env: commandEnv, ...(jobs ? { jobs } : {}) }),
          ...(jobs ? [waitForCommandTool(jobs)] : []),
          summarizeTool(handoff),
          ...(dependsOn.length ? [reportBlockedTool(handoff, dependsOn)] : []),
@@ -554,7 +574,7 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
             session: workspace,
             directory,
             commands,
-            env: baseCommitEnv(envelope.repo?.snapshotCommit),
+            env: commandEnv,
             commandTimeoutMs: IN_RUN_CHECK_COMMAND_MS,
             totalBudgetMs: IN_RUN_CHECK_TOTAL_MS,
             onProgress: () => emit({ type: 'task.progress' }),
@@ -650,6 +670,8 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
               : classify(error);
       emit({ type: 'task.failed', failure });
    } finally {
+      // The run's test service instances go with it, however it ends.
+      await servicesStarted.stop().catch(() => undefined);
       await workspace.stop();
       await Promise.all(mcpClients.map((client) => client.disconnect().catch(() => undefined)));
    }

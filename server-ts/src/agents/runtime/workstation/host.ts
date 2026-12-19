@@ -86,6 +86,9 @@ try {
          workRoot,
          repository: snapshotRepository(),
          adapters,
+         // Runs execute on this connected workstation, so the run's test
+         // services may run locally on this machine.
+         allowLocalServices: true,
       },
       caller.signal
    );
