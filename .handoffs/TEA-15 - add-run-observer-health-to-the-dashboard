@@ -1,0 +1,29 @@
+.handoffs/TEA-15 - add-run-observer-health-to-the-dashboard
+
+# Handoff from TEA-15
+
+Add run observer health to the dashboard
+
+All checks pass and the handoff is written. Final report:
+
+**TEA-15 — run observer health on the dashboard: done.**
+
+What changed (all in `frontend/`, no server changes needed):
+
+- `lib/usage.ts` — added Zod schemas and types for the learning endpoint plus `getWorkspaceLearning(workspaceId)`, which reads `GET /api/v1/learning/:workspaceId` (returns `{ models, lessons, runs, actions }`).
+- `components/common/usage/usage-observer.tsx` (new) — `UsageObserver` renders two `ChartPanel`s in a `lg:grid-cols-12` grid on the Usage "work" tab (the dashboard redirects to `/usage`, so that is the metrics view): a learning-actions list (`learning_actions` — `stall_auto_restart` with its silent-for span, `stall_not_restarted` with its reason, relative timestamp) and a per-model worst-silence table (`run_model_stats` — top 8 models sorted by `worstSilenceSeconds` descending, with run counts). Both have empty states; all copy goes through next-intl.
+- `components/common/usage/usage-work.tsx` — fetches learning alongside the existing work/usage data via `Promise.all` and renders the panel when models or actions exist.
+- `messages/en/areas.json` — new `areas.usage.observer` strings (en is the only locale).
+
+Verification: `tsc --noEmit` clean, `bun run lint` 0 errors (7 pre-existing warnings in unrelated files), locale catalogue check OK, and `next build` succeeded. One caveat: `bun run build:check` fails at its `prepare:marketing` step because it tries to fetch Astro for `apps/web` — a pre-existing environment issue unrelated to this change; I verified with a direct `NEXT_DIST_DIR=.next-verify bunx next build` instead.
+
+Handoff written to `.handoffs/TEA-15 - add-run-observer-health-to-the-dashboard` (first line is that path); no other files under `.handoffs/` were touched.
+
+## Files
+- frontend/components/common/usage/usage-observer.tsx
+- frontend/components/common/usage/usage-work.tsx
+- frontend/lib/usage.ts
+- frontend/messages/en/areas.json
+
+Repository: laravel42/berry
+Branch: frontend-engineer/tea-15-add-run-observer-health-to-the

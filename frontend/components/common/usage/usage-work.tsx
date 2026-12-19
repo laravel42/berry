@@ -4,6 +4,7 @@ import { EmptyStateLoading } from '@/components/common/empty-state';
 import {
    formatCost,
    formatSpan,
+   getWorkspaceLearning,
    getWorkspaceUsage,
    getWorkspaceWork,
    seriesLabel,
@@ -26,6 +27,7 @@ import {
    Squares,
 } from '@/components/common/charts/charts';
 import { useUsage } from './use-usage';
+import UsageObserver from './usage-observer';
 
 /** Tasks finishing, runs ending and usage being recorded all change this view. */
 const refreshOnWork = (type: string) => /^(issue\.|agent\.|usage\.recorded)/.test(type);
@@ -52,11 +54,12 @@ export default function UsageWork({
    const { data, error, loading, lastUpdated, reload } = useUsage(
       workspaceId
          ? async () => {
-              const [work, usage] = await Promise.all([
+              const [work, usage, learning] = await Promise.all([
                  getWorkspaceWork(workspaceId, query),
                  getWorkspaceUsage(workspaceId, query),
+                 getWorkspaceLearning(workspaceId),
               ]);
-              return { work, costMicros: usage.totals.costMicros };
+              return { work, costMicros: usage.totals.costMicros, learning };
            }
          : null,
       `work:${workspaceId}:${usageQueryKey(query)}`,
@@ -70,7 +73,7 @@ export default function UsageWork({
    if (error) return <p className="px-6 py-8 text-muted-foreground">{error}</p>;
    if (!data) return <EmptyStateLoading label={t('loading')} />;
 
-   const { work, costMicros } = data;
+   const { work, costMicros, learning } = data;
    if (work.runs === 0 && work.tasksDone === 0) {
       return <p className="px-6 py-8 text-muted-foreground">{t('empty', { days: work.days })}</p>;
    }
@@ -233,6 +236,10 @@ export default function UsageWork({
                </ChartPanel>
             ) : null}
          </div>
+
+         {learning.models.length > 0 || learning.actions.length > 0 ? (
+            <UsageObserver models={learning.models} actions={learning.actions} />
+         ) : null}
       </div>
    );
 }
