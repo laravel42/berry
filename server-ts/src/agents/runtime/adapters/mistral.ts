@@ -510,6 +510,12 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
          // only fail to load (a SKILL.md Vibe rejects) and fill the context.
          // Berry's skills reach the agent through Berry's tools.
          'disabled_skills = ["*"]',
+         // Vibe's own sub-agents and background processes are reached from
+         // inside its programs, where disabled_tools does not apply. Berry
+         // delegates with delegate_to_agent and runs long commands itself
+         // (command-jobs.ts).
+         'enable_subagents = false',
+         'enable_background_processes = false',
          '',
          '[[mcp_servers]]',
          'name = "berry"',

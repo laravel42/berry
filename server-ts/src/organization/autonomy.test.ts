@@ -70,6 +70,7 @@ describe('autonomy ceilings', () => {
    test('effective tools are the allowed tools inside the ceiling', () => {
       // Level 4 cannot review even when the contract lists the tool. The page
       // checks come with the shell: they are a command in the same workspace.
+      // So does waiting for a command the shell started.
       assert.deepEqual(effectiveTools(base), [
          'check_page',
          'check_performance',
@@ -78,6 +79,7 @@ describe('autonomy ceilings', () => {
          'read_task',
          'run_command',
          'search_knowledge',
+         'wait_for_command',
       ]);
    });
 

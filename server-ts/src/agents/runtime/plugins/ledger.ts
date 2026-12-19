@@ -39,6 +39,30 @@ export interface LedgerSink {
 export interface ToolCompletion {
    durationMs?: number;
    detail?: ToolDetail;
+   /** Why a failed call failed, for the run log; never the tool's output. */
+   error?: string;
+}
+
+/**
+ * Why a call failed: the thrown error, or the error a tool returned. Only the
+ * first line, cut short: a reason for the run log, not the tool's output.
+ */
+function failureReason(error: unknown, result: unknown): string | null {
+   if (error instanceof Error && error.message) return firstLine(error.message);
+   const returned = resultObject(result);
+   if (returned && typeof returned.error === 'string') return firstLine(returned.error);
+   const content = (result as { content?: unknown } | null)?.content;
+   if (Array.isArray(content)) {
+      for (const block of content) {
+         const text = (block as { text?: unknown } | null)?.text;
+         if (typeof text === 'string' && text.trim() !== '') return firstLine(text);
+      }
+   }
+   return null;
+}
+
+function firstLine(text: string): string {
+   return (text.trim().split('\n')[0] ?? '').slice(0, 300);
 }
 
 /** The result a tool returned, as an object, when it returned one. */
@@ -158,9 +182,11 @@ export class LedgerPlugin implements Plugin {
          // the ledger only learns by looking.
          const ok = !event.error && event.result.status !== 'error';
          const detail = ok ? toolDetail(event.toolUse.name, event.toolUse.input, event.result) : null;
+         const reason = ok ? null : failureReason(event.error, event.result);
          const extra: ToolCompletion = {
             ...(started === undefined ? {} : { durationMs: Math.max(0, Date.now() - started) }),
             ...(detail ? { detail } : {}),
+            ...(reason ? { error: reason } : {}),
          };
          await this.#write(() => this.#ledger.appendToolCompleted(this.#runId, id, ok, extra));
       });

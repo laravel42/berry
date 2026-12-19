@@ -1859,13 +1859,16 @@ const SHUTDOWN_GRACE_MS = 5_000;
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
    process.once(signal, () => {
       logger.info('shutting down', { signal });
+      // The dispatcher stops at once, before the HTTP drain: it aborts what it
+      // is running, and a run left mid-flight is reclaimed from its lease
+      // rather than recorded from a process on its way out. Stopped after the
+      // drain, it went on claiming queued runs for those seconds, and each one
+      // it claimed died with this process (2026-12-19).
+      const dispatcherStopped = dispatcher ? dispatcher.stop() : Promise.resolve();
       void drain(server, { graceMs: SHUTDOWN_GRACE_MS }).then(() => {
-         // The dispatcher first: it aborts what it is running, and a run left
-         // mid-flight is reclaimed from its lease rather than recorded from a
-         // process that is on its way out.
          void Promise.all([
             Promise.resolve(stopRuntimeDoctor()),
-            dispatcher ? dispatcher.stop() : Promise.resolve(),
+            dispatcherStopped,
             stopRunEventListener.then((stop) => stop()).catch(() => undefined),
             followupWorker ? followupWorker.stop() : Promise.resolve(),
             autopilotScheduler ? autopilotScheduler.stop() : Promise.resolve(),

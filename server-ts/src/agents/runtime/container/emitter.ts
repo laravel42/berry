@@ -39,6 +39,7 @@ export function emitterSink(emit: Emit): LedgerSink & CommandLedger & Repository
             succeeded,
             ...(extra?.durationMs === undefined ? {} : { durationMs: extra.durationMs }),
             ...(extra?.detail ? { detail: extra.detail } : {}),
+            ...(extra?.error && !succeeded ? { error: extra.error.slice(0, 500) } : {}),
          }),
       appendCommandStarted: (_runId, params) => message({ kind: 'command.started', ...params }),
       appendCommandOutput: (_runId, params) => message({ kind: 'command.output', ...params }),

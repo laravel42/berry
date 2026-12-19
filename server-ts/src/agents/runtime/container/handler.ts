@@ -6,7 +6,9 @@ import type { McpClient, Tool } from '@strands-agents/sdk';
 import type { TaskEnvelope } from '../../../runtime/envelope.ts';
 import type { TaskDelivery } from '../../../runtime/lifecycle.ts';
 import type { ExecutionSession } from '../../../execution/driver.ts';
-import { runCommandTool, WORKDIR_KEY } from '../command-tool.ts';
+import { runCommandTool, WORKDIR_KEY, waitForCommandTool } from '../command-tool.ts';
+import { CommandJobs } from '../command-jobs.ts';
+import { commandReplyWindowMs } from '../tool-call-budget.ts';
 import { withRuntimeAliases } from '../runtime-aliases.ts';
 import { pageTools } from '../page-tools.ts';
 import { repositoryTools } from '../repository-tools.ts';
@@ -350,8 +352,13 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
             ...(checkpoint ? { delivery: checkpoint } : {}),
          });
       };
+      // A runtime that cancels a tool call at its own limit gets commands
+      // that answer before it and run on (command-jobs.ts).
+      const replyWindow = envelope.runtime?.executionMode === 'agent_process' ? commandReplyWindowMs(envelope.runtime.id) : null;
+      const jobs = replyWindow === null ? undefined : new CommandJobs(replyWindow);
       const tools: Tool[] = [
-         runCommandTool({ ledger: sink, runId: envelope.runId, session, newId: randomUUID }),
+         runCommandTool({ ledger: sink, runId: envelope.runId, session, newId: randomUUID, ...(jobs ? { jobs } : {}) }),
+         ...(jobs ? [waitForCommandTool(jobs)] : []),
          summarizeTool(handoff),
          ...(dependsOn.length ? [reportBlockedTool(handoff, dependsOn)] : []),
          ...pageTools({ ledger: sink, runId: envelope.runId, session, newId: randomUUID }),

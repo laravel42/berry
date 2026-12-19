@@ -336,27 +336,59 @@ export class BerryMcpHost {
       return last === '' ? null : last.slice(0, 500);
    }
 
+   /**
+    * Answers each request when it is done, not in turn. Calls used to be
+    * answered one at a time: while a long test run held the connection,
+    * every other Berry tool the agent called waited behind it, and a CLI
+    * with a time budget (Vibe gives a program 60 seconds) cancelled calls
+    * that had not even started. JSON-RPC matches answers by id, so their
+    * order does not matter.
+    *
+    * A call the CLI gives up on is stopped: MCP's `notifications/cancelled`
+    * aborts it, and so does the CLI closing the connection. Before, the
+    * abandoned command ran on to its own limit.
+    */
    async #serve(socket: Socket): Promise<void> {
+      // A CLI that goes away mid-call resets the socket; that is not Berry's error.
+      socket.on('error', () => undefined);
       const lines = createInterface({ input: socket });
+      const inflight = new Map<string, AbortController>();
       for await (const line of lines) {
          const trimmed = line.trim();
          if (trimmed === '') continue;
-         let message: { id?: number; method?: string; params?: { name?: string; arguments?: unknown } };
+         let message: McpMessage;
          try {
-            message = JSON.parse(trimmed) as typeof message;
+            message = JSON.parse(trimmed) as McpMessage;
          } catch {
             continue;
          }
-         const response = await this.#respond(message);
-         if (response) socket.write(`${JSON.stringify(response)}\n`);
+         if (message.method === 'notifications/cancelled') {
+            const requestId = message.params?.requestId;
+            if (requestId !== undefined) inflight.get(JSON.stringify(requestId))?.abort(new Error('The CLI cancelled this call.'));
+            continue;
+         }
+         const key = JSON.stringify(message.id ?? null);
+         const call = new AbortController();
+         if (message.id !== undefined) inflight.set(key, call);
+         void this.#respond(message, call.signal)
+            .catch((cause: unknown) => ({
+               jsonrpc: '2.0',
+               id: message.id,
+               error: { code: -32603, message: cause instanceof Error ? cause.message : 'Internal error' },
+            }))
+            .then((response) => {
+               if (inflight.get(key) === call) inflight.delete(key);
+               // A CLI that closed its side no longer reads; writing would
+               // raise EPIPE out of this process.
+               if (response && socket.writable) socket.write(`${JSON.stringify(response)}\n`);
+            });
       }
+      // The CLI went away: nothing will read what is still running.
+      for (const call of inflight.values()) call.abort(new Error('The CLI closed its connection to Berry.'));
+      inflight.clear();
    }
 
-   async #respond(message: {
-      id?: number;
-      method?: string;
-      params?: { name?: string; arguments?: unknown; protocolVersion?: unknown };
-   }): Promise<unknown | null> {
+   async #respond(message: McpMessage, callSignal: AbortSignal): Promise<unknown | null> {
       if (message.id === undefined) return null;
       if (message.method === 'ping' || message.method === 'initialize') {
          return {
@@ -408,9 +440,12 @@ export class BerryMcpHost {
          try {
             const beat = setInterval(() => this.heartbeat(), TOOL_HEARTBEAT_MS);
             beat.unref();
-            const value = await invokeStrandsTool(tool, message.params?.arguments ?? {}, this.#workingDirectory, this.#signal).finally(() =>
-               clearInterval(beat)
-            );
+            const value = await invokeStrandsTool(
+               tool,
+               message.params?.arguments ?? {},
+               this.#workingDirectory,
+               AbortSignal.any([this.#signal, callSignal])
+            ).finally(() => clearInterval(beat));
             this.#declaration.note(name);
             return {
                jsonrpc: '2.0',
@@ -428,6 +463,12 @@ export class BerryMcpHost {
       }
       return { jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not found' } };
    }
+}
+
+interface McpMessage {
+   id?: number | string;
+   method?: string;
+   params?: { name?: string; arguments?: unknown; protocolVersion?: unknown; requestId?: number | string };
 }
 
 /** The client's requested revision, when it is a protocol date. */

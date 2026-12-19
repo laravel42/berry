@@ -4,6 +4,7 @@ import type { ExecutionSession } from '../../execution/driver.ts';
 import { ExecutionUnavailable } from '../../execution/driver.ts';
 import type { RunLedger } from '../../runs/ledger.ts';
 import { splitUtf8 } from './output-buffer.ts';
+import type { CommandJobs } from './command-jobs.ts';
 
 /**
  * The three ledger writes a command makes, and an optional liveness beat. The
@@ -149,6 +150,11 @@ export interface CommandToolScope {
    timeoutMs?: number;
    /** Test seam: how often a running command beats; `PROGRESS_INTERVAL_MS` by default. */
    progressIntervalMs?: number;
+   /**
+    * Set on a runtime that caps each tool call (command-jobs.ts): a command
+    * still running at the reply window is answered with a job id and runs on.
+    */
+   jobs?: CommandJobs;
 }
 
 /** How long a command may run unless the agent asks for longer, and the most it may ask for. */
@@ -209,31 +215,61 @@ export function runCommandTool(scope: CommandToolScope): Tool {
          if (searched !== null) return { error: searched, exitCode: null };
          const refusal = await refuseRepeatInstall(scope, trimmed, cwd, context);
          if (refusal !== null) return { error: refusal, exitCode: null };
-         const run = await runInWorkspace(
-            scope,
-            {
-               command: trimmed,
-               cwd,
-               limitMs: timeoutMinutes ? timeoutMinutes * 60_000 : (scope.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS),
-               timeoutAdvice:
-                  'If it is a long build or test, run it again with a larger timeoutMinutes; if it was waiting on ' +
-                  'input or downloading something large, find a lighter way.',
-            },
-            context
-         );
-         if ('unavailable' in run) return { error: run.unavailable, exitCode: null };
-         if (run.timedOut) {
-            return { error: run.failure, exitCode: null, stdout: run.stdout, stderr: run.stderr };
-         }
-         if (run.failure !== null && run.exitCode === null) {
-            return { error: run.failure, exitCode: null };
-         }
-         return {
-            exitCode: run.exitCode,
-            stdout: run.stdout,
-            stderr: run.stderr,
-            ...(run.truncated ? { note: 'output was truncated in the run log' } : {}),
+         const input = {
+            command: trimmed,
+            cwd,
+            limitMs: timeoutMinutes ? timeoutMinutes * 60_000 : (scope.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS),
+            timeoutAdvice:
+               'If it is a long build or test, run it again with a larger timeoutMinutes; if it was waiting on ' +
+               'input or downloading something large, find a lighter way.',
          };
+         const jobs = scope.jobs;
+         if (!jobs) return commandResult(await runInWorkspace(scope, input, context));
+         const job = jobs.start(trimmed, (observe) => runInWorkspace(scope, { ...input, observe }, context));
+         const settled = await jobs.within(job);
+         return settled ? commandResult(settled) : jobs.running(job);
+      },
+   });
+}
+
+/** What run_command, or wait_for_command, answers for a command that has ended. */
+export function commandResult(run: Executed | Unavailable): Record<string, unknown> {
+   if ('unavailable' in run) return { error: run.unavailable, exitCode: null };
+   if (run.timedOut) {
+      return { error: run.failure, exitCode: null, stdout: run.stdout, stderr: run.stderr };
+   }
+   if (run.failure !== null && run.exitCode === null) {
+      return { error: run.failure, exitCode: null };
+   }
+   return {
+      exitCode: run.exitCode,
+      stdout: run.stdout,
+      stderr: run.stderr,
+      ...(run.truncated ? { note: 'output was truncated in the run log' } : {}),
+   };
+}
+
+/**
+ * Waits for a command run_command answered while it was still running
+ * (command-jobs.ts). Offered only on a runtime that caps each tool call.
+ */
+export function waitForCommandTool(jobs: CommandJobs): Tool {
+   const seconds = Math.round(jobs.replyWithinMs / 1000);
+   return tool({
+      name: 'wait_for_command',
+      description:
+         `Wait up to ${seconds} seconds for a command that run_command reported as still running, and return its result ` +
+         'when it ends, or its output so far. Call it again while it is still running; do not run the command again.',
+      inputSchema: z.object({
+         jobId: z.string().describe('The jobId run_command returned, e.g. "cmd-1".'),
+      }),
+      callback: async ({ jobId }) => {
+         const job = jobs.get(jobId);
+         if (!job) {
+            return { error: `No running command has jobId ${jobId}. It may have ended and been reported already; run_command starts a new one.` };
+         }
+         const settled = await jobs.within(job);
+         return settled ? commandResult(settled) : jobs.running(job);
       },
    });
 }
@@ -265,7 +301,14 @@ export interface Unavailable {
  */
 export async function runInWorkspace(
    scope: CommandToolScope,
-   input: { command: string; cwd?: string | undefined; limitMs: number; timeoutAdvice?: string },
+   input: {
+      command: string;
+      cwd?: string | undefined;
+      limitMs: number;
+      timeoutAdvice?: string;
+      /** Sees the output as it arrives: a background command reports it before it ends. */
+      observe?: (stream: 'stdout' | 'stderr', text: string) => void;
+   },
    context?: ToolContext
 ): Promise<Executed | Unavailable> {
    const clock = scope.clock ?? (() => new Date());
@@ -325,6 +368,7 @@ export async function runInWorkspace(
             case 'stderr':
                await recorder.write(event.type, event.data);
                tail.write(event.type, event.data);
+               input.observe?.(event.type, event.data);
                break;
             case 'exit':
                exitCode = event.exitCode;
@@ -459,7 +503,7 @@ class OutputRecorder {
  * rewrote the same probe test thirteen times while React's warning sat in
  * the part it never saw.
  */
-class HeadAndTail {
+export class HeadAndTail {
    readonly #headLimit: number;
    readonly #tailLimit: number;
    readonly #head: Record<'stdout' | 'stderr', string> = { stdout: '', stderr: '' };

@@ -377,10 +377,11 @@ export class RunLedger {
       runId: string,
       toolCallId: string,
       succeeded: boolean,
-      extra: { durationMs?: number; detail?: ToolDetail; error?: string } = {}
+      extra: { durationMs?: number; detail?: ToolDetail; error?: string; name?: string } = {}
    ): Promise<void> {
       await this.appendActiveEvent(runId, 'run.tool.completed', {
          toolCallId,
+         ...(extra.name ? { name: extra.name } : {}),
          status: succeeded ? 'succeeded' : 'failed',
          // A failed call's reason; a tool's output is never recorded.
          outputSummary: !succeeded && extra.error ? extra.error.slice(0, 500) : null,

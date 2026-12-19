@@ -64,7 +64,8 @@ const LEVEL_3 = [...LEVEL_2, 'run_command', 'collect_file'] as const;
  * has to be rewritten (and no `contract_hash` drifts) to hand an agent a tool
  * it always had, and a contract can never hold one without the shell it needs.
  */
-const WITH_SHELL = ['check_page', 'check_performance'] as const;
+// `wait_for_command` waits for a command run_command started (command-jobs.ts).
+const WITH_SHELL = ['check_page', 'check_performance', 'wait_for_command'] as const;
 
 /** The knowledge base, read-only: what every valid role reaches. */
 export const KNOWLEDGE_TOOLS = ['search_knowledge', 'read_knowledge_page'] as const;

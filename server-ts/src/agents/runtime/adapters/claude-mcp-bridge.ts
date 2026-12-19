@@ -35,13 +35,7 @@ const connected: Promise<Socket | null> = socketPath
               process.exit(stdinClosed ? 0 : 1);
            });
            createInterface({ input: value }).on('line', (line) => {
-              if (wait) {
-                 const resolve = wait;
-                 wait = null;
-                 resolve(line);
-                 return;
-              }
-              queued.push(line);
+              process.stdout.write(encodeResponse(line, framingFor(line, framings)));
            });
            return value;
         },
@@ -52,16 +46,14 @@ const connected: Promise<Socket | null> = socketPath
      )
    : Promise.resolve(null);
 
-const queued: string[] = [];
-let wait: ((line: string) => void) | null = null;
-
-function nextLine(): Promise<string> {
-   const line = queued.shift();
-   if (line !== undefined) return Promise.resolve(line);
-   return new Promise((resolve) => {
-      wait = resolve;
-   });
-}
+/**
+ * The framing each request in flight used, by its JSON-RPC id. Requests go
+ * to Berry as they arrive and answers come back when each is done, in any
+ * order; each answer is written in its own request's framing. This bridge
+ * used to wait for one answer before sending the next request, so a long
+ * test run held every other Berry call behind it.
+ */
+const framings = new Map<string, McpFraming>();
 
 let incoming: Buffer = Buffer.alloc(0);
 let reading = false;
@@ -88,16 +80,16 @@ async function pump(): Promise<void> {
          const framed = takeFrame(incoming);
          if (framed === null) break;
          incoming = framed.rest;
-         let message: { id?: unknown };
+         let message: { id?: unknown; method?: unknown };
          try {
-            message = JSON.parse(framed.body) as { id?: unknown };
+            message = JSON.parse(framed.body) as { id?: unknown; method?: unknown };
          } catch {
             continue;
          }
+         // A request (it has a method) waits for its answer; a client's own
+         // answer to a server request, or a notification, does not.
+         if (message.id !== undefined && message.method !== undefined) framings.set(JSON.stringify(message.id), framed.framing);
          socket?.write(`${framed.body}\n`);
-         if (message.id === undefined) continue;
-         const response = await nextLine();
-         process.stdout.write(encodeResponse(response, framed.framing));
       }
    } finally {
       reading = false;
@@ -105,6 +97,21 @@ async function pump(): Promise<void> {
 }
 
 export type McpFraming = 'line' | 'content-length';
+
+/** The framing to answer `line` in: its request's, or a JSON line when it answers nothing known. */
+export function framingFor(line: string, framings: Map<string, McpFraming>): McpFraming {
+   let id: unknown;
+   try {
+      id = (JSON.parse(line) as { id?: unknown }).id;
+   } catch {
+      return 'line';
+   }
+   if (id === undefined) return 'line';
+   const key = JSON.stringify(id);
+   const framing = framings.get(key) ?? 'line';
+   framings.delete(key);
+   return framing;
+}
 
 /** One JSON-RPC message, either Content-Length framed or a single JSON line. */
 export function takeFrame(incoming: Buffer): { body: string; framing: McpFraming; rest: Buffer } | null {

@@ -28,6 +28,8 @@ export interface TaskRecorder {
 /** `alreadyRunning` for a run another process started, whose stream is resumed here. */
 export function ledgerRecorder(ledger: RunLedger, runId: string, alreadyRunning = false): TaskRecorder {
    let running = alreadyRunning;
+   // Each call's name, so its completion is recorded with it (see completionOf).
+   const toolNames = new Map<string, string>();
    const ignoreTerminal = (cause: unknown) => {
       if (!(cause instanceof RunTerminal)) throw cause;
    };
@@ -47,9 +49,10 @@ export function ledgerRecorder(ledger: RunLedger, runId: string, alreadyRunning 
                case 'thinking':
                   return ledger.appendThinking(runId, message.chars);
                case 'tool.started':
+                  toolNames.set(message.toolCallId, message.name);
                   return ledger.appendToolStarted(runId, message.toolCallId, message.name);
                case 'tool.completed':
-                  return ledger.appendToolCompleted(runId, message.toolCallId, message.succeeded, completionOf(message));
+                  return ledger.appendToolCompleted(runId, message.toolCallId, message.succeeded, completionOf(message, toolNames));
                case 'command.started':
                   return ledger.appendCommandStarted(runId, { commandId: message.commandId, command: message.command, cwd: message.cwd });
                case 'command.output':
@@ -111,6 +114,8 @@ export function directRecorder(
 ): TaskRecorder {
    // Only on the transition: a repeated terminal write changes no row and must
    // not announce a second time, even though the hooks are idempotent.
+   // Each call's name, so its completion is recorded with it (see completionOf).
+   const chatToolNames = new Map<string, string>();
    const announce = async (rows: readonly unknown[]) => {
       if (rows.length === 0) return;
       const run = await new RunRepository(sql).get(runId);
@@ -138,9 +143,10 @@ export function directRecorder(
          if (message.kind === 'output') {
             await ledger.appendOutput(runId, message.channel, message.text).catch(late);
          } else if (message.kind === 'tool.started' && ledger.appendToolStarted) {
+            chatToolNames.set(message.toolCallId, message.name);
             await ledger.appendToolStarted(runId, message.toolCallId, message.name).catch(late);
          } else if (message.kind === 'tool.completed' && ledger.appendToolCompleted) {
-            await ledger.appendToolCompleted(runId, message.toolCallId, message.succeeded, completionOf(message)).catch(late);
+            await ledger.appendToolCompleted(runId, message.toolCallId, message.succeeded, completionOf(message, chatToolNames)).catch(late);
          }
       },
       async succeeded({ summary, usage, result }) {
@@ -178,9 +184,15 @@ export function directRecorder(
 
 /** A finished tool's duration and file facts, as the ledger takes them. */
 function completionOf(
-   message: Extract<TaskMessage, { kind: 'tool.completed' }>
-): { durationMs?: number; detail?: NonNullable<typeof message.detail>; error?: string } {
+   message: Extract<TaskMessage, { kind: 'tool.completed' }>,
+   names?: Map<string, string>
+): { durationMs?: number; detail?: NonNullable<typeof message.detail>; error?: string; name?: string } {
+   // The name goes on the completion too, so failures can be counted by tool
+   // without joining each one to its start event. Read once: the id is done.
+   const name = names?.get(message.toolCallId);
+   names?.delete(message.toolCallId);
    return {
+      ...(name ? { name } : {}),
       ...(message.durationMs === undefined ? {} : { durationMs: message.durationMs }),
       ...(message.detail ? { detail: message.detail } : {}),
       ...(message.error && !message.succeeded ? { error: message.error } : {}),

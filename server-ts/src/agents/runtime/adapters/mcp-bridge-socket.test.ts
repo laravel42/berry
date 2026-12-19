@@ -5,6 +5,9 @@ import { access, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { tool, type ToolContext } from '@strands-agents/sdk';
+import { z } from 'zod';
+import { framingFor, type McpFraming } from './claude-mcp-bridge.ts';
 import { BerryMcpHost, bridgeLaunch, startBerryTools } from './kiro-mcp.ts';
 import { bridgeLogPath } from './mcp-bridge-socket.ts';
 import { RuntimeAdapterError } from './types.ts';
@@ -212,5 +215,98 @@ describe('startBerryTools', () => {
          await host.close();
          await rm(stale, { force: true });
       }
+   });
+});
+
+describe('BerryMcpHost answers calls concurrently', () => {
+   const slowAndFast = (seen: { aborted: boolean }) => [
+      tool({
+         name: 'slow',
+         description: 'slow',
+         inputSchema: z.object({}),
+         callback: (_input: unknown, context?: ToolContext) =>
+            new Promise<string>((resolve) => {
+               const timer = setTimeout(() => resolve('slow done'), 2_000);
+               context?.cancelSignal?.addEventListener('abort', () => {
+                  clearTimeout(timer);
+                  seen.aborted = true;
+                  resolve('slow stopped');
+               });
+            }),
+      }),
+      tool({ name: 'fast', description: 'fast', inputSchema: z.object({}), callback: async () => 'fast done' }),
+   ];
+
+   /** Spawns a bridge and collects the ids of the answers, in the order they arrive. */
+   function bridgeSession(bridge: string, path: string) {
+      const child = spawn(process.execPath, ['--experimental-strip-types', bridge, path], { stdio: ['pipe', 'pipe', 'ignore'] });
+      const answers: unknown[] = [];
+      let buffer = '';
+      child.stdout.on('data', (chunk: Buffer) => {
+         buffer += chunk.toString('utf8');
+         let newline = buffer.indexOf('\n');
+         while (newline !== -1) {
+            const line = buffer.slice(0, newline).trim();
+            buffer = buffer.slice(newline + 1);
+            if (line.startsWith('{')) answers.push((JSON.parse(line) as { id: unknown }).id);
+            newline = buffer.indexOf('\n');
+         }
+      });
+      const send = (message: unknown) => child.stdin.write(`${JSON.stringify(message)}\n`);
+      const until = async (count: number) => {
+         for (let i = 0; i < 150 && answers.length < count; i += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+      };
+      return { child, answers, send, until };
+   }
+
+   for (const [label, bridge] of [
+      ['line bridge', LINE_BRIDGE],
+      ['framed bridge', FRAMED_BRIDGE],
+   ] as const) {
+      it(`${label}: a slow call does not hold up a fast one`, async () => {
+         const path = socketPath();
+         const seen = { aborted: false };
+         const host = new BerryMcpHost(path, slowAndFast(seen), process.cwd(), new AbortController().signal);
+         await host.listen();
+         const session = bridgeSession(bridge, path);
+         try {
+            session.send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'slow', arguments: {} } });
+            session.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'fast', arguments: {} } });
+            await session.until(1);
+            assert.deepEqual(session.answers, [2], 'the fast call answered while the slow one still ran');
+         } finally {
+            session.child.kill();
+            await host.close();
+         }
+      });
+   }
+
+   it('a call the CLI cancels is stopped', async () => {
+      const path = socketPath();
+      const seen = { aborted: false };
+      const host = new BerryMcpHost(path, slowAndFast(seen), process.cwd(), new AbortController().signal);
+      await host.listen();
+      const session = bridgeSession(LINE_BRIDGE, path);
+      try {
+         session.send({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'slow', arguments: {} } });
+         await new Promise((resolve) => setTimeout(resolve, 300));
+         session.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 7, reason: 'timeout' } });
+         await session.until(1);
+         assert.equal(seen.aborted, true, 'the tool saw its call cancelled');
+         assert.deepEqual(session.answers, [7]);
+      } finally {
+         session.child.kill();
+         await host.close();
+      }
+   });
+});
+
+describe('framingFor', () => {
+   it('answers in the framing of the request with the same id, once', () => {
+      const framings = new Map<string, McpFraming>([['3', 'content-length']]);
+      assert.equal(framingFor('{"jsonrpc":"2.0","id":3,"result":{}}', framings), 'content-length');
+      assert.equal(framings.size, 0);
+      assert.equal(framingFor('{"jsonrpc":"2.0","id":4,"result":{}}', framings), 'line');
+      assert.equal(framingFor('not json', framings), 'line');
    });
 });
