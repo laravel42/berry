@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { isReadOnlyCheck, summarise, verify } from './verification.ts';
+import { baseCommitEnv, isReadOnlyCheck, summarise, verify } from './verification.ts';
 import type { ExecOptions, ExecResult, ExecutionSession } from '../execution/driver.ts';
 
 /**
@@ -220,4 +220,25 @@ test('a long verification beats progress until it ends', async () => {
    const after = beats;
    await new Promise((resolve) => setTimeout(resolve, 40));
    assert.equal(beats, after);
+});
+
+test('every check gets the base commit, so a test runner can run only what the change reaches', async () => {
+   const seen: Array<Record<string, string> | undefined> = [];
+   const session: ExecutionSession = {
+      ...fakeSession(() => ({})).session,
+      exec: async (_command: string, options?: ExecOptions) => {
+         seen.push(options?.env);
+         return { stdout: '', stderr: '', exitCode: 0 } as ExecResult;
+      },
+   };
+   const base = 'a'.repeat(40);
+   await verify({ session, directory: '/work', commands: ['pnpm test', 'pnpm lint'], env: baseCommitEnv(base) });
+   assert.deepEqual(seen, [{ BERRY_BASE_COMMIT: base }, { BERRY_BASE_COMMIT: base }]);
+});
+
+test('a missing or malformed base commit sets nothing', () => {
+   assert.deepEqual(baseCommitEnv(undefined), {});
+   assert.deepEqual(baseCommitEnv(null), {});
+   assert.deepEqual(baseCommitEnv('main; rm -rf /'), {});
+   assert.deepEqual(baseCommitEnv('4f2a9c1'), { BERRY_BASE_COMMIT: '4f2a9c1' });
 });

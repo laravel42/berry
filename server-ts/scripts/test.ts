@@ -1,19 +1,20 @@
 /**
  * Runs the server's tests: `node --test` over the test files, with three
- * savings that keep a CI run short on a 4-core VM.
+ * savings that keep a run short.
  *
  * - Without BERRY_TEST_DATABASE_URL, a file whose first line is `// db-only:`
  *   is left out. Every test in it would skip, but starting its process and
  *   loading its imports still cost about a quarter of the suite's CPU.
  * - Node's compile cache is on (NODE_COMPILE_CACHE, unless the caller set
- *   one), so the processes stop compiling the same modules again. CI keeps
- *   the cache between runs.
+ *   one), so the processes stop compiling the same modules again.
  * - `--changed=<git ref>` (or BERRY_TEST_CHANGED_SINCE) runs only the test
  *   files that import, directly or through other modules, a file changed
  *   since that ref, committed or not. A pull request touches a few modules,
  *   so this is a few dozen files rather than all of them. Anything the import
  *   graph cannot see (a dependency, a migration, a fixture, this script)
- *   runs everything. `main` still runs the whole suite.
+ *   runs everything. In a Berry agent run, BERRY_BASE_COMMIT (the commit the
+ *   run started from) is set for every command, so the agent's own test run
+ *   and the checks before delivery test only what the run changed.
  *
  * Other arguments pass through to `node --test`
  * (`--test-name-pattern=…`, `--test-only`, …).
@@ -28,10 +29,10 @@ const SOURCE_PATTERNS = ['src/**/*.ts', 'sandbox/docker/runtime/**/*.ts'];
 const DB_ONLY = '// db-only:';
 
 /** Outside server-ts, the only files that change what the server's tests do. */
-const REPOSITORY_WIDE = new Set(['package.json', 'bun.lock', 'bunfig.toml', '.github/workflows/verify.yml']);
+const REPOSITORY_WIDE = new Set(['package.json', 'bun.lock', 'bunfig.toml']);
 
 const passthrough: string[] = [];
-let since = (process.env.BERRY_TEST_CHANGED_SINCE ?? '').trim();
+let since = (process.env.BERRY_TEST_CHANGED_SINCE ?? process.env.BERRY_BASE_COMMIT ?? '').trim();
 for (const arg of process.argv.slice(2)) {
    if (arg.startsWith('--changed=')) since = arg.slice('--changed='.length).trim();
    else passthrough.push(arg);

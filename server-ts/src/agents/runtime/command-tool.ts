@@ -146,6 +146,12 @@ export interface CommandToolScope {
    session: () => Promise<ExecutionSession>;
    newId: () => string;
    clock?: () => Date;
+   /**
+    * Set in every command's environment (verification.ts `baseCommitEnv`):
+    * `BERRY_BASE_COMMIT`, the commit the run started from, so a test runner
+    * that takes a base runs only the tests the change reaches.
+    */
+   env?: Record<string, string>;
    /** A command's time limit when the agent asks for none; ten minutes by default. */
    timeoutMs?: number;
    /** Test seam: how often a running command beats; `PROGRESS_INTERVAL_MS` by default. */
@@ -195,7 +201,10 @@ export function runCommandTool(scope: CommandToolScope): Tool {
          // 2026-12-19: a run spent six of its minutes on a whole database-backed
          // suite piped through `tail`, silent until it ended, after its own
          // tests had passed.
-         'Test what you changed: run the test files for the code you touched, not the whole suite, which the review runs. ' +
+         'Test only what you changed: run the test files for the code you touched (or the runner\'s related-tests mode: ' +
+         '`vitest related <files>`, `jest --findRelatedTests <files>`, `pytest <test files>`, `go test ./<package>/...`), never the whole suite. ' +
+         '$BERRY_BASE_COMMIT is the commit this run started from: `git diff --name-only "$BERRY_BASE_COMMIT"` lists what you changed, ' +
+         'and a project test script that reads it runs only the tests your change reaches; the checks at the end get it too. ' +
          'Do not pipe a long command through tail or head: you already get the start and the end of its output, and a pipe hides it until the command ends.',
       inputSchema: z.object({
          command: z.string().describe('A shell command, e.g. "pnpm install" or "pnpm test"'),
@@ -364,6 +373,7 @@ export async function runInWorkspace(
    try {
       const options = {
          ...(directory === null ? {} : { cwd: directory }),
+         ...(scope.env && Object.keys(scope.env).length > 0 ? { env: scope.env } : {}),
          signal: stop,
          timeoutMs: input.limitMs + SUBSTRATE_GRACE_MS,
       };

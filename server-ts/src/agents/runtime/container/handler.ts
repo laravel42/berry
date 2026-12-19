@@ -15,7 +15,7 @@ import { repositoryTools } from '../repository-tools.ts';
 import { skillTools } from '../skill-tool.ts';
 import { permissionsOf, type Permission } from '../../permissions.ts';
 import { buildRunAgent, pinnedUserMessage, unpinAll } from '../agent.ts';
-import { verify } from '../../verification.ts';
+import { baseCommitEnv, verify } from '../../verification.ts';
 import { plannedChecks, readPackageChecks, runChecks } from './package-checks.ts';
 import { logRuntimePrompt } from '../prompt-log.ts';
 import { classify } from '../failure.ts';
@@ -357,7 +357,7 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
       const replyWindow = envelope.runtime?.executionMode === 'agent_process' ? commandReplyWindowMs(envelope.runtime.id) : null;
       const jobs = replyWindow === null ? undefined : new CommandJobs(replyWindow);
       const tools: Tool[] = [
-         runCommandTool({ ledger: sink, runId: envelope.runId, session, newId: randomUUID, ...(jobs ? { jobs } : {}) }),
+         runCommandTool({ ledger: sink, runId: envelope.runId, session, newId: randomUUID, env: baseCommitEnv(envelope.repo?.snapshotCommit), ...(jobs ? { jobs } : {}) }),
          ...(jobs ? [waitForCommandTool(jobs)] : []),
          summarizeTool(handoff),
          ...(dependsOn.length ? [reportBlockedTool(handoff, dependsOn)] : []),
@@ -554,6 +554,7 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
             session: workspace,
             directory,
             commands,
+            env: baseCommitEnv(envelope.repo?.snapshotCommit),
             commandTimeoutMs: IN_RUN_CHECK_COMMAND_MS,
             totalBudgetMs: IN_RUN_CHECK_TOTAL_MS,
             onProgress: () => emit({ type: 'task.progress' }),

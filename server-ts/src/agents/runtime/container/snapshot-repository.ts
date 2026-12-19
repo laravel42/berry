@@ -6,7 +6,7 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { shellQuote } from '../../checkout.ts';
 import { parseNumstat } from '../../delivery.ts';
-import { verify } from '../../verification.ts';
+import { baseCommitEnv, verify } from '../../verification.ts';
 import { emitterSink } from './emitter.ts';
 import type { RepositoryStep } from './handler.ts';
 import type { LocalSession } from './local-session.ts';
@@ -121,6 +121,7 @@ export function snapshotRepository(options: {
          if (!checkpoint) {
             const report = await verify({
                session, directory, commands: await commandsFor(repo.verifyCommands, packages.get(session), directory),
+               env: baseCommitEnv(repo.snapshotCommit),
                // A quiet suite must not read as a dead stream.
                onProgress: () => emit({ type: 'task.progress' }),
             });

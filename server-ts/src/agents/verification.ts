@@ -48,6 +48,12 @@ export interface VerifyOptions {
    /** The checkout, so commands run where the code is. */
    directory: string;
    commands: string[];
+   /**
+    * Set for every command. `BERRY_BASE_COMMIT` (see `baseCommitEnv`) is the
+    * commit the run started from, so a project's test runner can run only the
+    * tests the change reaches instead of the whole suite.
+    */
+   env?: Record<string, string>;
    /** Per command. A hung step must not hold the run open. */
    commandTimeoutMs?: number;
    /** Across the whole set, so ten slow steps cannot add up to an hour. */
@@ -67,6 +73,16 @@ const DEFAULT_TOTAL_BUDGET_MS = 20 * 60_000;
 
 /** Per command. A reviewer reads the end of a failure, not the middle of a build. */
 const MAX_OUTPUT_BYTES = 4 * 1024;
+
+/**
+ * The variable every command of a run gets: the commit its branch started
+ * from. `git diff --name-only "$BERRY_BASE_COMMIT"` lists what the run
+ * changed, and a runner that accepts a base (Berry's own `test:server` reads
+ * it) tests only that. Empty when the run has no base.
+ */
+export function baseCommitEnv(baseCommit: string | null | undefined): Record<string, string> {
+   return baseCommit && /^[0-9a-f]{7,64}$/.test(baseCommit) ? { BERRY_BASE_COMMIT: baseCommit } : {};
+}
 
 export async function verify(options: VerifyOptions): Promise<VerificationReport> {
    const clock = options.clock ?? (() => new Date());
@@ -97,6 +113,7 @@ export async function verify(options: VerifyOptions): Promise<VerificationReport
       try {
          const result = await options.session.exec(command, {
             cwd: options.directory,
+            ...(options.env ? { env: options.env } : {}),
             // Whichever is smaller: a command may not exceed what is left.
             timeoutMs: Math.min(perCommand, budget - spent),
          });

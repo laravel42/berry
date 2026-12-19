@@ -645,3 +645,23 @@ test('a command that ends inside the window answers at once, as without jobs', a
    assert.equal(result.exitCode, 0);
    assert.equal(result.status, undefined);
 });
+
+test('a command gets the run\'s base commit in its environment', async () => {
+   const { ledger } = fakeLedger();
+   let seen: unknown;
+   const session = fakeSession([{ type: 'exit', seq: 0, exitCode: 0 }], (_command, options) => {
+      seen = (options as { env?: unknown }).env;
+   });
+   let counter = 0;
+   const base = 'b'.repeat(40);
+   const withBase = runCommandTool({
+      ledger,
+      runId: 'run-1',
+      session: async () => session,
+      newId: () => `cmd-${++counter}`,
+      clock: tickingClock(),
+      env: { BERRY_BASE_COMMIT: base },
+   });
+   await call(withBase, { command: 'pnpm test' });
+   assert.deepEqual(seen, { BERRY_BASE_COMMIT: base });
+});
