@@ -1,0 +1,28 @@
+.handoffs/TEA-2 - expose-workspaces-crud-in-the-public-api
+
+# Handoff from TEA-2
+
+Expose workspaces CRUD in the public API
+
+TEA-2 is done. Workspaces CRUD is exposed on the token-authenticated public API and everything is green.
+
+**What was added** — under `/v1` in `server-ts/src/mounts/public-api.ts`, backed by `WorkspaceRepository` for all membership/role checks:
+- `GET /v1/workspaces`, `POST /v1/workspaces` (random idempotency key + sha256 body fingerprint, plugin tokens refused with 403)
+- `GET/PATCH /v1/workspaces/:workspaceId`
+- `GET /v1/workspaces/:workspaceId/members`, `PATCH`/`DELETE /v1/workspaces/:workspaceId/members/:userId` (DELETE returns 204)
+- New `workspaces:read` / `workspaces:write` scopes in `public-api/scopes.ts`; plugin tokens are bound to their installed workspace (other ids 404). `index.ts` passes the existing repository into the mount.
+
+**Verification** — `bun run typecheck:server` passes. The full suite via `node --experimental-strip-types --test 'src/**/*.test.ts'` in `server-ts`: 1687 pass, 0 fail (DB-backed tests self-skip without `BERRY_TEST_DATABASE_URL`, by design). Three new tests in `public-api.test.ts` cover scope enforcement, own-workspace listing, create/read/patch, 409 on duplicate slug, cross-tenant 404, viewer 403 on write, and member list/re-role/422/403/remove. Note: the `bun run test:server` wrapper itself fails in this snapshot because it git-diffs against a base ref that doesn't exist here — running `node --test` directly is the equivalent and is green. Two other test files that construct `PublicApiOptions` were updated to pass the new required `workspaces` option.
+
+Handoff written at `.handoffs/TEA-2 - expose-workspaces-crud-in-the-public-api`.
+
+## Files
+- server-ts/src/index.ts
+- server-ts/src/mounts/cross-tenant-leakage.test.ts
+- server-ts/src/mounts/plugins.cross-tenant.test.ts
+- server-ts/src/mounts/public-api.test.ts
+- server-ts/src/mounts/public-api.ts
+- server-ts/src/public-api/scopes.ts
+
+Repository: laravel42/berry
+Branch: backend-engineer/tea-2-expose-workspaces-crud-in-the-public

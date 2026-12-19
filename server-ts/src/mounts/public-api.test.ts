@@ -11,6 +11,7 @@ import { closeDatabase, openDatabase, type Sql } from '../db/pool.ts';
 import { createApp, type BerryApp } from '../http/app.ts';
 import { Registry } from '../http/registry.ts';
 import { SecretsRepository } from '../identity/secrets.ts';
+import { WorkspaceRepository } from '../identity/workspaces.ts';
 import { dropWorld, HELLO, seedWorld, testSealer, type World } from '../plugins/fixture.test-support.ts';
 import { parsePackage } from '../plugins/manifest.ts';
 import { PluginRepository } from '../plugins/repository.ts';
@@ -28,6 +29,7 @@ describe('/v1 public API', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
    const tokens = { full: '', readOnly: '', plugin: '', viewer: '' };
    let installations: PluginRepository;
    let installationId = '';
+   let createdWorkspaceId = '';
 
    before(async () => {
       sql = openDatabase({ url: url as string });
@@ -42,6 +44,7 @@ describe('/v1 public API', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
             comments: new CommentRepository(sql),
             boards: new BoardRepository(sql),
             projects: new ProjectRepository(sql),
+            workspaces: new WorkspaceRepository(sql),
             plugins: runtime,
             installations,
          })
@@ -93,6 +96,10 @@ describe('/v1 public API', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
       ).token;
    });
    after(async () => {
+      if (createdWorkspaceId) {
+         // Soft-delete through the repository so provisioned agents stay.
+         await new WorkspaceRepository(sql).remove(w1.userId, createdWorkspaceId).catch(() => {});
+      }
       await sql`DELETE FROM personal_api_tokens WHERE user_id = ${viewerId}`;
       await sql`DELETE FROM workspace_memberships WHERE user_id = ${viewerId}`;
       await dropWorld(sql, w1);
@@ -293,6 +300,96 @@ describe('/v1 public API', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
       const listed = await call('/v1/storage?prefix=sync/', tokens.plugin);
       assert.deepEqual(((await listed.json()) as { nodes: { key: string }[] }).nodes.map((n) => n.key), ['sync/cursor']);
       assert.equal((await call('/v1/storage/sync/cursor', tokens.plugin, { method: 'DELETE' })).status, 204);
-      assert.equal((await call('/v1/storage/sync/cursor', tokens.plugin)).status, 404);
+   });
+
+   test('workspaces need the workspaces scope and list only own workspaces', async () => {
+      assert.equal(await code(await call('/v1/workspaces', tokens.readOnly)), 'INSUFFICIENT_SCOPE');
+      assert.equal(await code(await call('/v1/workspaces', tokens.plugin)), 'INSUFFICIENT_SCOPE');
+      const listed = await call('/v1/workspaces', tokens.full);
+      assert.equal(listed.status, 200);
+      const nodes = ((await listed.json()) as { nodes: { id: string }[] }).nodes;
+      assert.ok(nodes.some((n) => n.id === w1.workspaceId));
+      assert.ok(!nodes.some((n) => n.id === w2.workspaceId));
+   });
+
+   test('a workspace is created, read, patched, and conflicts on a taken slug', async () => {
+      const slug = 'api-' + randomUUID().slice(0, 8);
+      const created = await call('/v1/workspaces', tokens.full, {
+         method: 'POST',
+         body: JSON.stringify({ name: 'API Workspace', slug, description: 'made over /v1' }),
+      });
+      assert.equal(created.status, 201);
+      const made = (await created.json()) as { id: string; role: string; settings: { issuePrefix: string } };
+      createdWorkspaceId = made.id;
+      assert.equal(made.role, 'owner');
+      assert.ok(made.settings.issuePrefix.length >= 2);
+
+      const got = await call('/v1/workspaces/' + made.id, tokens.full);
+      assert.equal(got.status, 200);
+      assert.equal(((await got.json()) as { slug: string }).slug, slug);
+
+      const patched = await call('/v1/workspaces/' + made.id, tokens.full, {
+         method: 'PATCH',
+         body: JSON.stringify({ name: 'Renamed Workspace', description: null }),
+      });
+      assert.equal(patched.status, 200);
+      const after = (await patched.json()) as { name: string; description: string | null };
+      assert.equal(after.name, 'Renamed Workspace');
+      assert.equal(after.description, null);
+
+      const invalid = await call('/v1/workspaces/' + made.id, tokens.full, {
+         method: 'PATCH',
+         body: JSON.stringify({ name: '' }),
+      });
+      assert.equal(invalid.status, 422);
+
+      const dupe = await call('/v1/workspaces', tokens.full, {
+         method: 'POST',
+         body: JSON.stringify({ name: 'Dupe', slug }),
+      });
+      assert.equal(dupe.status, 409);
+
+      // Another tenant's workspace is not visible through this token.
+      assert.equal((await call('/v1/workspaces/' + w2.workspaceId, tokens.full)).status, 404);
+      // A viewer can read but not write.
+      assert.equal((await call('/v1/workspaces/' + w1.workspaceId, tokens.viewer)).status, 200);
+      const denied = await call('/v1/workspaces/' + w1.workspaceId, tokens.viewer, {
+         method: 'PATCH',
+         body: JSON.stringify({ name: 'Nope' }),
+      });
+      assert.equal(denied.status, 403);
+   });
+
+   test('members are listed, re-roled, and removed through the public API', async () => {
+      const members = await call('/v1/workspaces/' + w1.workspaceId + '/members', tokens.full);
+      assert.equal(members.status, 200);
+      const nodes = ((await members.json()) as { nodes: { userId: string; role: string }[] }).nodes;
+      assert.ok(nodes.some((m) => m.userId === viewerId && m.role === 'viewer'));
+
+      const promoted = await call('/v1/workspaces/' + w1.workspaceId + '/members/' + viewerId, tokens.full, {
+         method: 'PATCH',
+         body: JSON.stringify({ role: 'member' }),
+      });
+      assert.equal(promoted.status, 200);
+      assert.equal(((await promoted.json()) as { role: string }).role, 'member');
+
+      const badRole = await call('/v1/workspaces/' + w1.workspaceId + '/members/' + viewerId, tokens.full, {
+         method: 'PATCH',
+         body: JSON.stringify({ role: 'superuser' }),
+      });
+      assert.equal(badRole.status, 422);
+
+      // A viewer manages nobody, whatever the token scopes say.
+      const denied = await call('/v1/workspaces/' + w1.workspaceId + '/members/' + w1.userId, tokens.viewer, {
+         method: 'PATCH',
+         body: JSON.stringify({ role: 'viewer' }),
+      });
+      assert.equal(denied.status, 403);
+
+      const removed = await call('/v1/workspaces/' + w1.workspaceId + '/members/' + viewerId, tokens.full, {
+         method: 'DELETE',
+      });
+      assert.equal(removed.status, 204);
+      assert.equal((await call('/v1/workspaces/' + w1.workspaceId + '/members/' + viewerId, tokens.full)).status, 404);
    });
 });

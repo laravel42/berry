@@ -9,6 +9,7 @@ import { personalTokenResolver } from '../auth/credentials.ts';
 import { CommentRepository } from '../core/comments.ts';
 import { BoardRepository } from '../core/boards.ts';
 import { ProjectRepository } from '../core/projects.ts';
+import { WorkspaceRepository } from '../identity/workspaces.ts';
 import { IssueRepository } from '../core/issues.ts';
 import { closeDatabase, openDatabase, type Sql } from '../db/pool.ts';
 import { createApp, type BerryApp } from '../http/app.ts';
@@ -51,6 +52,7 @@ describe('Feature: plugins, cross-tenant leakage', { skip: url ? false : 'BERRY_
             comments: new CommentRepository(sql),
             boards: new BoardRepository(sql),
             projects: new ProjectRepository(sql),
+            workspaces: new WorkspaceRepository(sql),
             plugins: runtime,
             installations: plugins,
          })

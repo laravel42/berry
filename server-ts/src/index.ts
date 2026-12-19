@@ -1178,6 +1178,7 @@ registry.registerAll(
       comments,
       boards,
       projects,
+      workspaces,
       plugins: pluginRuntime,
       installations: pluginRepository,
       broadcaster,
