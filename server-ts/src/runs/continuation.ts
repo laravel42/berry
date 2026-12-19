@@ -476,7 +476,11 @@ export async function restartTask(
                     commit: (run.head_commit as string | null) ?? null,
                     prior,
                  }),
-                 origin: { runId: run.id as string },
+                 // Fresh: the replayed conversation of the earlier run is not
+                 // rebuilt into this one — every restart paid a full context
+                 // rebuild, and the saved branch plus these instructions carry
+                 // what the next run needs.
+                 origin: { runId: run.id as string, fresh: true },
               }
             : {}),
          requestedBy: input.requestedBy,

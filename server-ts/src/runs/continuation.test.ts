@@ -169,7 +169,7 @@ describe('continuation after a step limit', { skip: url ? false : 'BERRY_TEST_DA
       assert.equal(next!.status, 'queued');
       assert.equal(next!.source, 'assignment');
       assert.equal(next!.instructions, 'Build the page');
-      assert.deepEqual(next!.origin, { runId });
+      assert.deepEqual(next!.origin, { runId, fresh: true }, 'a restart does not replay the earlier transcript');
       assert.equal(next!.requested_by, fixture!.userId);
    });
 
@@ -195,7 +195,7 @@ describe('continuation after a step limit', { skip: url ? false : 'BERRY_TEST_DA
       assert.match(next!.instructions as string, /do not start over/i);
       assert.match(next!.instructions as string, /commit bbbbbbb/);
       assert.match(next!.instructions as string, /Build the page/);
-      assert.deepEqual(next!.origin, { runId: again });
+      assert.deepEqual(next!.origin, { runId: again, fresh: true }, 'a restart does not replay the earlier transcript');
       assert.equal(next!.requested_by, fixture!.userId);
    });
 
@@ -229,7 +229,7 @@ describe('continuation after a step limit', { skip: url ? false : 'BERRY_TEST_DA
       const [next] = await sql`SELECT instructions, origin FROM runs WHERE id = ${outcome.restarted ? outcome.runId : ''}`;
       assert.match(next!.instructions as string, /commit ddddddd/);
       assert.match(next!.instructions as string, /Keep going/);
-      assert.deepEqual(next!.origin, { runId });
+      assert.deepEqual(next!.origin, { runId, fresh: true }, 'a restart does not replay the earlier transcript');
    });
 
    test('a task that has never run is queued for its agent', async () => {
