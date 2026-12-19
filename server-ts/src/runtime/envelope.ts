@@ -79,6 +79,12 @@ export const repoPlanSchema = z.object({
    merge: z.object({ conflicts: z.array(z.string()) }).optional(),
    credential: z.object({ username: z.string(), password: z.string() }),
    verifyCommands: z.array(z.string()),
+   /**
+    * The project's override for the frozen install Berry runs in the checkout
+    * before the agent starts. Null or absent: detect from the lockfiles.
+    * Empty: install nothing.
+    */
+   installCommand: z.string().nullish(),
    issueReference: z.string(),
    issueTitle: z.string(),
 });

@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { mkdtemp, mkdir, readdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { LocalSession } from './local-session.ts';
 import { candidateOverLimit, candidateTooLarge, isCoreDump, isInstalledPath, isLeftoverFile, snapshotRepository, toolchainPins, writeLimited } from './snapshot-repository.ts';
 import { CANDIDATE_MAX_BYTES, CANDIDATE_MAX_DELETED, CANDIDATE_MAX_WRITTEN, taskDeliverySchema } from '../../../runtime/lifecycle.ts';
+import type { Emit } from './emitter.ts';
 import { withHandoffFile } from '../../../runs/handoff.ts';
 import { sampleEnvelope } from '../../../runtime/envelope.test.ts';
 import { shellQuote } from '../../checkout.ts';
@@ -63,7 +64,7 @@ test('installed dependencies are left out of the candidate unless the repository
    const archivePath = join(root, 'archive.tar.gz');
    assert.equal((await session.exec(`tar -czf ${shellQuote(archivePath)} source`)).exitCode, 0);
    const archive = await readFile(archivePath);
-   const repository = snapshotRepository({ fetch: (async () => new Response(archive)) as typeof fetch });
+   const repository = snapshotRepository({ fetch: (async () => new Response(archive)) as typeof fetch, installDependencies: false });
    const envelope = sampleEnvelope({ berry: { apiUrl: 'https://berry.test', token: 'scoped-task-token' }, repo: {
       fullName: 'berry/app', branch: 'agent/task', baseBranch: 'main', snapshotCommit: 'a'.repeat(40),
       credential: { username: '', password: '' }, verifyCommands: [], issueReference: 'B-1', issueTitle: 'Test',
@@ -112,7 +113,7 @@ test('the next run on a session takes over its installed dependencies and the ol
       return readFile(path);
    };
    let archive = await archiveOf('{"lockfileVersion":3}');
-   const repository = snapshotRepository({ fetch: (async () => new Response(archive)) as typeof fetch });
+   const repository = snapshotRepository({ fetch: (async () => new Response(archive)) as typeof fetch, installDependencies: false });
    const envelope = sampleEnvelope({ berry: { apiUrl: 'https://berry.test', token: 'scoped-task-token' }, repo: {
       fullName: 'berry/app', branch: 'agent/task', baseBranch: 'main', snapshotCommit: 'a'.repeat(40),
       credential: { username: '', password: '' }, verifyCommands: [], issueReference: 'B-1', issueTitle: 'Test',
@@ -194,7 +195,7 @@ test('a checkout with no lockfile follows packageManager, and an engines range i
    const path = join(root, 'archive.tar.gz');
    assert.equal((await session.exec(`tar -czf ${shellQuote(path)} -C ${shellQuote(root)} source`)).exitCode, 0);
    const archive = await readFile(path);
-   const repository = snapshotRepository({ fetch: (async () => new Response(archive)) as typeof fetch });
+   const repository = snapshotRepository({ fetch: (async () => new Response(archive)) as typeof fetch, installDependencies: false });
    const envelope = sampleEnvelope({ repo: {
       fullName: 'berry/app', branch: 'agent/task', baseBranch: 'main', snapshotCommit: 'a'.repeat(40),
       credential: { username: '', password: '' }, verifyCommands: [], issueReference: 'B-1', issueTitle: 'Test',
@@ -219,7 +220,7 @@ test('deleting a vendored folder of thousands of files is delivered: deletions h
    const archivePath = join(root, 'archive.tar.gz');
    assert.equal((await session.exec(`tar -czf ${shellQuote(archivePath)} source`)).exitCode, 0);
    const archive = await readFile(archivePath);
-   const repository = snapshotRepository({ fetch: (async () => new Response(archive)) as typeof fetch });
+   const repository = snapshotRepository({ fetch: (async () => new Response(archive)) as typeof fetch, installDependencies: false });
    const envelope = sampleEnvelope({ repo: {
       fullName: 'berry/app', branch: 'agent/task', baseBranch: 'main', snapshotCommit: 'a'.repeat(40),
       credential: { username: '', password: '' }, verifyCommands: [], issueReference: 'B-1', issueTitle: 'Test',
@@ -290,7 +291,7 @@ test('with a dependency cache, another session of the same repository and lockfi
    const path = join(root, 'archive.tar.gz');
    assert.equal((await first.exec(`tar -czf ${shellQuote(path)} -C ${shellQuote(root)} source`)).exitCode, 0);
    const archive = await readFile(path);
-   const repository = snapshotRepository({ fetch: (async () => new Response(archive)) as typeof fetch, dependencyCacheDir: cacheDir });
+   const repository = snapshotRepository({ fetch: (async () => new Response(archive)) as typeof fetch, dependencyCacheDir: cacheDir, installDependencies: false });
    const envelope = sampleEnvelope({ berry: { apiUrl: 'https://berry.test', token: 'scoped-task-token' }, repo: {
       fullName: 'berry/app', branch: 'agent/task', baseBranch: 'main', snapshotCommit: 'a'.repeat(40),
       credential: { username: '', password: '' }, verifyCommands: [], issueReference: 'B-1', issueTitle: 'Test',
@@ -328,7 +329,7 @@ test('a workspace carries every package’s node_modules, and links into the old
    const archive = join(root, 'archive.tar.gz');
    assert.equal((await session.exec(`tar -czf ${shellQuote(archive)} -C ${shellQuote(root)} source`)).exitCode, 0);
    const bytes = await readFile(archive);
-   const repository = snapshotRepository({ fetch: (async () => new Response(bytes)) as typeof fetch });
+   const repository = snapshotRepository({ fetch: (async () => new Response(bytes)) as typeof fetch, installDependencies: false });
    const envelope = sampleEnvelope({ berry: { apiUrl: 'https://berry.test', token: 'scoped-task-token' }, repo: {
       fullName: 'berry/app', branch: 'agent/task', baseBranch: 'main', snapshotCommit: 'a'.repeat(40),
       credential: { username: '', password: '' }, verifyCommands: [], issueReference: 'B-1', issueTitle: 'Test',
@@ -356,4 +357,83 @@ test('a workspace carries every package’s node_modules, and links into the old
    await assert.rejects(readdir(join(third, 'node_modules')), 'broken dependencies are not carried');
    await assert.rejects(readdir(join(third, 'server-ts', 'node_modules')));
    assert.match(await repository.describe!({ session, directory: third }), /Dependencies: not installed/);
+});
+
+/** An archive of `files` and the envelope that fetches it, for install tests. */
+async function installFixture(t: TestContext, files: Record<string, string>) {
+   const root = await mkdtemp(join(tmpdir(), 'berry-install-test-'));
+   t.after(() => rm(root, { recursive: true, force: true }));
+   await mkdir(join(root, 'source'), { recursive: true });
+   for (const [name, content] of Object.entries(files)) {
+      await mkdir(join(root, 'source', name, '..'), { recursive: true });
+      await writeFile(join(root, 'source', name), content);
+   }
+   const session = new LocalSession({ id: 'test', root: join(root, 'workspace') });
+   const archivePath = join(root, 'archive.tar.gz');
+   assert.equal((await session.exec(`tar -czf ${shellQuote(archivePath)} -C ${shellQuote(root)} source`)).exitCode, 0);
+   const archive = await readFile(archivePath);
+   const repository = snapshotRepository({ fetch: (async () => new Response(archive)) as typeof fetch });
+   const envelope = (installCommand: string | null) => sampleEnvelope({ berry: { apiUrl: 'https://berry.test', token: 'scoped-task-token' }, repo: {
+      fullName: 'berry/app', branch: 'agent/task', baseBranch: 'main', snapshotCommit: 'a'.repeat(40),
+      credential: { username: '', password: '' }, verifyCommands: [], installCommand, issueReference: 'B-1', issueTitle: 'Test',
+   } });
+   const events: Array<Parameters<Emit>[0]> = [];
+   const emit: Emit = (event) => { events.push(event); };
+   return { root, session, repository, envelope, events, emit };
+}
+
+test('the project install command runs in prepare, before the agent starts, and the agent is told', async (t) => {
+   const { session, repository, envelope, events, emit } = await installFixture(t, { 'uv.lock': '# lock', 'pyproject.toml': '[project]\nname="x"' });
+   const directory = await repository.prepare({ envelope: envelope('mkdir -p .deps && echo ok > .deps/installed'), session, warm: false, emit });
+   assert.ok(directory);
+   assert.equal(await readFile(join(directory, '.deps', 'installed'), 'utf8'), 'ok\n');
+   const note = await repository.describe!({ session, directory });
+   assert.match(note, /installed for you before you started: mkdir -p \.deps/);
+   assert.match(note, /only install/);
+   assert.ok(events.some((event) => event.type === 'task.message' && event.message.kind === 'output' && event.message.channel === 'setup' && /Dependencies installed/.test(event.message.text)));
+});
+
+test('a lockfile-detected frozen install runs without any project override', async (t) => {
+   const { session, repository, envelope, emit } = await installFixture(t, { 'Cargo.lock': '# lock' });
+   // Point the detected command at something harmless via PATH: cargo is not
+   // guaranteed in the test environment, so override the detector's command
+   // through the project setting is covered above; here we only assert that a
+   // lockfile alone makes prepare run *some* command (a failing cargo fetch
+   // is reported, not thrown).
+   const directory = await repository.prepare({ envelope: envelope(null), session, warm: false, emit });
+   assert.ok(directory);
+   const note = await repository.describe!({ session, directory });
+   assert.match(note, /cargo fetch/);
+});
+
+test('a failed install is reported to the run log and the agent, and does not fail the run', async (t) => {
+   const { session, repository, envelope, events, emit } = await installFixture(t, { 'requirements.txt': 'pytest\n' });
+   const directory = await repository.prepare({ envelope: envelope('echo boom-output >&2; exit 3'), session, warm: false, emit });
+   assert.ok(directory, 'prepare resolves despite the failed install');
+   const note = await repository.describe!({ session, directory });
+   assert.match(note, /failed with exit code 3/);
+   assert.match(note, /boom-output/);
+   assert.ok(events.some((event) => event.type === 'task.message' && event.message.kind === 'output' && /Dependency install failed \(exit 3\)/.test(event.message.text)));
+});
+
+test('an empty install command installs nothing', async (t) => {
+   const { session, repository, envelope, emit } = await installFixture(t, { 'uv.lock': '# lock' });
+   const directory = await repository.prepare({ envelope: envelope(''), session, warm: false, emit });
+   assert.ok(directory);
+   assert.equal(await readFile(join(directory, 'uv.lock'), 'utf8'), '# lock');
+   const note = await repository.describe!({ session, directory });
+   assert.match(note, /nothing was installed/);
+});
+
+test('carried dependencies skip the install on the next run of the same session', async (t) => {
+   const { session, repository, envelope, emit } = await installFixture(t, { 'package.json': '{"scripts":{"test":"node --test"}}', 'package-lock.json': '{"lockfileVersion":3}' });
+   const env = envelope('mkdir -p node_modules && echo pad > node_modules/pad.js && echo ran > .install-ran');
+   const first = await repository.prepare({ envelope: env, session, warm: false, emit });
+   assert.ok(first);
+   assert.equal(await readFile(join(first, '.install-ran'), 'utf8'), 'ran\n');
+   const second = await repository.prepare({ envelope: env, session, warm: false, emit });
+   assert.ok(second);
+   assert.equal(await readFile(join(second, 'node_modules', 'pad.js'), 'utf8'), 'pad\n');
+   assert.equal((await readdir(second)).includes('.install-ran'), false, 'the install did not run again');
+   assert.match(await repository.describe!({ session, directory: second }), /in place from this task's previous run/);
 });

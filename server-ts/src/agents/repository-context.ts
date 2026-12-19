@@ -25,6 +25,11 @@ export interface RepositoryContext {
    projectName: string | null;
    /** Run against the tree before it is pushed. Empty means no evidence. */
    verifyCommands: string[];
+   /**
+    * Run in the checkout before the agent starts, overriding the frozen
+    * install detected from the lockfiles. Null detects; empty installs nothing.
+    */
+   installCommand: string | null;
 }
 
 export async function repositoryForIssue(
@@ -38,13 +43,17 @@ export async function repositoryForIssue(
          project_id: string | null;
          name: string | null;
          verify_commands: string[] | null;
+         install_command: string | null;
       }>
    >`
       SELECT i.github_repo_full_name, i.gitlab_project_path,
              p.id AS project_id, p.name,
              CASE WHEN i.github_repo_id IS NOT DISTINCT FROM p.github_repo_id
                    AND i.gitlab_project_id IS NOT DISTINCT FROM p.gitlab_project_id
-                  THEN p.verify_commands END AS verify_commands
+                  THEN p.verify_commands END AS verify_commands,
+             CASE WHEN i.github_repo_id IS NOT DISTINCT FROM p.github_repo_id
+                   AND i.gitlab_project_id IS NOT DISTINCT FROM p.gitlab_project_id
+                  THEN p.install_command END AS install_command
         FROM issues i
         LEFT JOIN issue_project_links l ON l.issue_id = i.id
         LEFT JOIN projects p ON p.id = l.project_id AND p.deleted_at IS NULL
@@ -56,6 +65,7 @@ export async function repositoryForIssue(
       projectId: row.project_id ?? null,
       projectName: row.name ?? null,
       verifyCommands: row.verify_commands ?? [],
+      installCommand: row.install_command ?? null,
    };
    const gitlab = row.gitlab_project_path;
    if (typeof gitlab === 'string' && gitlab !== '') {

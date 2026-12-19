@@ -1108,6 +1108,7 @@ export class EnvelopeBuilder {
             baseBranch: remote.defaultBranch,
             credential: { username: '', password: '' },
             verifyCommands: [],
+            installCommand: null,
             issueReference: 'chat',
             issueTitle: 'Chat',
          };
@@ -1221,6 +1222,7 @@ export class EnvelopeBuilder {
             // Kept empty for wire compatibility. Repository tokens never enter the runtime.
             credential: { username: '', password: '' },
             verifyCommands: repository.verifyCommands,
+            installCommand: repository.installCommand ?? null,
             issueReference: issue.reference,
             issueTitle: issue.title,
          },
@@ -1300,6 +1302,7 @@ export class EnvelopeBuilder {
             // Kept empty for wire compatibility. Repository tokens never enter the runtime.
             credential: { username: '', password: '' },
             verifyCommands: repository.verifyCommands,
+            installCommand: repository.installCommand ?? null,
             issueReference: issue.reference,
             issueTitle: issue.title,
          },

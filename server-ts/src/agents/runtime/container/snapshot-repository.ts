@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
 import { cp, mkdir, mkdtemp, open, readdir, readFile, readlink, realpath, lstat, rename, rm, utimes } from 'node:fs/promises';
-import { join, resolve, relative, isAbsolute, sep } from 'node:path';
+import { basename, dirname, join, resolve, relative, isAbsolute, sep } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { shellQuote } from '../../checkout.ts';
@@ -12,6 +12,8 @@ import type { RepositoryStep } from './handler.ts';
 import type { LocalSession } from './local-session.ts';
 import { applyMergeOverlay } from './merge-overlay.ts';
 import { checkCommands, LOCKFILES, readPackageChecks, type PackageChecks, type PackageManager } from './package-checks.ts';
+import { detectInstallCommand, INSTALL_LOCKFILE_NAMES, INSTALL_TIMEOUT_MS, installTail, type InstallOutcome } from '../dependency-install.ts';
+import type { TaskEnvelope } from '../../../runtime/envelope.ts';
 import { CANDIDATE_MAX_BYTES, CANDIDATE_MAX_DELETED, CANDIDATE_MAX_WRITTEN, type TaskDelivery } from '../../../runtime/lifecycle.ts';
 import { killProcessesIn } from './process-reaper.ts';
 
@@ -50,7 +52,15 @@ export function snapshotRepository(options: {
     * empty turns the cache off; dependencies then only move within a session.
     */
    dependencyCacheDir?: string | null;
+   /**
+    * Install the checkout's dependencies (the lockfile-detected frozen install,
+    * or the project's `installCommand` override) before the agent starts.
+    * True by default; a failure is reported to the run log and the agent,
+    * never fails the run. Skipped when dependencies were carried over.
+    */
+   installDependencies?: boolean;
 } = {}): RepositoryStep {
+   const install = options.installDependencies ?? true;
    const cacheDir = (options.dependencyCacheDir === undefined ? process.env.BERRY_DEPENDENCY_CACHE_DIR ?? '' : options.dependencyCacheDir ?? '').trim();
    const cache = cacheDir === '' ? null : dependencyCache(cacheDir);
    /** The cache key a checkout started with: what it may be stored under at delivery. */
@@ -59,6 +69,8 @@ export function snapshotRepository(options: {
    const merges = new WeakSet<LocalSession>();
    const packages = new WeakMap<LocalSession, PackageChecks>();
    const carried = new WeakSet<LocalSession>();
+   /** What the pre-run dependency install did on this session, when it ran. */
+   const installs = new WeakMap<LocalSession, InstallOutcome>();
    const git = 'git -c core.hooksPath=/dev/null -c core.fsmonitor=false';
    return {
       async prepare({ envelope, session, emit, signal }) {
@@ -106,6 +118,18 @@ export function snapshotRepository(options: {
                const key = dependencyKey(repo.fullName, digest);
                cacheKeys.set(session, key);
                if (!carried.has(session) && (await cache.restore(session, key, directory))) carried.add(session);
+            }
+         }
+         // Before the agent's first message: dependencies installed from the
+         // committed lockfiles, so no run spends its first steps installing.
+         // A failure is reported, not thrown: the agent can fix or run it itself.
+         if (install && !carried.has(session)) {
+            const outcome = await installDependencies({ envelope, session, directory });
+            if (outcome) {
+               installs.set(session, outcome);
+               const sink = emitterSink(emit);
+               if (outcome.ok) await sink.appendOutput(envelope.runId, 'setup', `Dependencies installed before the run: ${outcome.command}`);
+               else await sink.appendOutput(envelope.runId, 'setup', `Dependency install failed (exit ${outcome.exitCode}): ${outcome.command}\n${outcome.tail}`);
             }
          }
          await emitterSink(emit).appendRepositoryReady(envelope.runId, { repository: repo.fullName, branch: repo.branch, baseCommit: repo.snapshotCommit });
@@ -209,7 +233,7 @@ export function snapshotRepository(options: {
          return { ...stat, committed: false, commit: null, branch: repo.branch, candidate: files, ...(merged ? { merged: true } : {}) };
       },
       async describe({ session, directory }) {
-         return describeToolchain(session, directory, carried.has(session));
+         return describeToolchain(session, directory, carried.has(session), installs.get(session) ?? null, install);
       },
    };
 }
@@ -330,11 +354,11 @@ export function dependencyCache(root: string) {
 /** Lockfiles are compared whole; an app's package-lock.json is past the 1 MiB other reads stop at. */
 const MAX_LOCKFILE_BYTES = 32 * 1024 * 1024;
 
-/** The checkout's lockfiles as one digest, or null when it commits none. */
+/** The checkout's lockfiles as one digest, or null when it commits none. Every ecosystem Berry installs from counts, not only the Node ones. */
 async function lockDigest(directory: string): Promise<string | null> {
    const hash = createHash('sha256');
    let found = false;
-   for (const [file] of LOCKFILES) {
+   for (const file of INSTALL_LOCKFILE_NAMES) {
       try {
          const info = await lstat(join(directory, file));
          if (!info.isFile() || info.size > MAX_LOCKFILE_BYTES) continue;
@@ -368,13 +392,17 @@ async function carryDependencies(session: LocalSession, directory: string): Prom
    if (earlier.length === 0) return false;
    let moved = false;
    const digest = await lockDigest(directory);
-   const free = await lstat(join(directory, 'node_modules')).then(() => false, () => true);
+   const free = (await Promise.all(DEPENDENCY_MARKERS.map((marker) => lstat(join(directory, marker)).then(() => false, () => true)))).every(Boolean);
    if (digest !== null && free) {
       const candidates: Array<{ path: string; at: number }> = [];
       for (const checkout of earlier) {
-         const info = await lstat(join(checkout, 'node_modules')).catch(() => null);
-         if (info?.isDirectory() && (await lockDigest(checkout)) === digest) {
-            candidates.push({ path: checkout, at: info.mtimeMs });
+         let at = 0;
+         for (const marker of DEPENDENCY_MARKERS) {
+            const info = await lstat(join(checkout, marker)).catch(() => null);
+            if (info?.isDirectory()) at = Math.max(at, info.mtimeMs);
+         }
+         if (at > 0 && (await lockDigest(checkout)) === digest) {
+            candidates.push({ path: checkout, at });
          }
       }
       const newest = candidates.sort((a, b) => b.at - a.at)[0];
@@ -414,7 +442,9 @@ async function moveDependencies(session: LocalSession, from: string, to: string)
       const done = await session.exec(`mv -- ${shellQuote(join(from, place))} ${shellQuote(target)}`, { cwd: session.root });
       if (done.exitCode === 0) moved.push(target);
    }
-   if (!moved.includes(join(to, 'node_modules'))) {
+   // The root's own install folder must be among them: package checks and the
+   // agent's commands run from the root, not from a workspace package.
+   if (!moved.some((target) => dirname(target) === to && (DEPENDENCY_MARKERS as readonly string[]).includes(basename(target)))) {
       if (moved.length > 0) await session.exec(`rm -rf -- ${moved.map(shellQuote).join(' ')}`, { cwd: to });
       return false;
    }
@@ -435,17 +465,21 @@ async function moveDependencies(session: LocalSession, from: string, to: string)
    return true;
 }
 
-/** Each node_modules of a checkout, relative to it: the root's, then workspace packages' (two levels down at most). */
+/** The folders an install fills, at any level the carry looks at. */
+const DEPENDENCY_MARKERS = ['node_modules', '.venv', 'vendor'] as const;
+
+/** Each installed-dependency folder of a checkout, relative to it: the root's, then packages' (two levels down at most). */
 async function dependencyFolders(checkout: string): Promise<string[]> {
    const found: string[] = [];
-   if (await lstat(join(checkout, 'node_modules')).then((i) => i.isDirectory(), () => false)) found.push('node_modules');
+   const has = async (dir: string, marker: string) => lstat(join(dir, marker)).then((i) => i.isDirectory(), () => false);
+   for (const marker of DEPENDENCY_MARKERS) if (await has(checkout, marker)) found.push(marker);
    const walk = async (relative: string, depth: number): Promise<void> => {
       if (depth > 2) return;
       const entries = await readdir(join(checkout, relative), { withFileTypes: true }).catch(() => []);
       for (const entry of entries) {
-         if (!entry.isDirectory() || entry.name === 'node_modules' || entry.name.startsWith('.')) continue;
+         if (!entry.isDirectory() || entry.name === 'node_modules' || entry.name === 'vendor' || entry.name.startsWith('.')) continue;
          const child = relative ? `${relative}/${entry.name}` : entry.name;
-         if (await lstat(join(checkout, child, 'node_modules')).then((i) => i.isDirectory(), () => false)) found.push(`${child}/node_modules`);
+         for (const marker of DEPENDENCY_MARKERS) if (await has(join(checkout, child), marker)) found.push(`${child}/${marker}`);
          await walk(child, depth + 1);
       }
    };
@@ -476,56 +510,108 @@ const INSTALL_ONCE =
  * opened with `cat .nvmrc`, `node --version`, `ls *lock*` and
  * `test -d node_modules`, one reply each, in a third of all runs.
  */
-async function describeToolchain(session: LocalSession, directory: string, carried: boolean): Promise<string> {
+async function describeToolchain(
+   session: LocalSession,
+   directory: string,
+   carried: boolean,
+   outcome: InstallOutcome | null,
+   installEnabled: boolean
+): Promise<string> {
    const manifest = await readRegularFile(join(directory, 'package.json'));
-   if (manifest === null) return '';
-   const lockfiles = (await Promise.all(LOCKFILES.map(async (entry) => (await lstat(join(directory, entry[0])).then((i) => i.isFile(), () => false)) ? entry : null)))
-      .filter((entry) => entry !== null);
-   const lock = lockfiles[0];
-   const pins = toolchainPins({
-      packageJson: manifest,
-      nvmrc: await readRegularFile(join(directory, '.nvmrc')),
-      nodeVersion: await readRegularFile(join(directory, '.node-version')),
-      toolVersions: await readRegularFile(join(directory, '.tool-versions')),
-   });
-   const declared = pins.manager;
-   const manager: PackageManager = lock?.[1] ?? declared?.name ?? 'npm';
    const lines: string[] = [];
-   const named = declared ? `${declared.name}${declared.version ? ` ${declared.version}` : ''}` : '';
-   lines.push(
-      lock
-         ? `- Packages: ${manager}, from the committed ${lock[0]}. Install, build and test with it.` +
-              (declared && declared.name === manager && declared.version ? ` package.json's packageManager pins ${named}.` : '') +
-              (declared && declared.name !== manager ? ` package.json's packageManager names ${named}, but the committed lockfile is ${manager}'s; follow the lockfile.` : '')
-         : declared
-           ? `- Packages: ${named}, from package.json's packageManager. No lockfile is committed.`
-           : '- Packages: no lockfile is committed and package.json names no packageManager; npm is the default.'
-   );
-   const node = pins.node;
-   if (!node) {
-      lines.push(`- Node: ${process.versions.node}; the repository pins no version (no .nvmrc, .node-version, .tool-versions, volta or engines entry).`);
-   } else if (!node.exact) {
-      lines.push(`- Node: ${process.versions.node}. ${node.source} asks for ${node.version}; if that range excludes this version, run nvm install with one it allows before anything that needs it.`);
-   } else {
-      const wanted = node.version.replace(/^v/, '');
-      const installed = await readdir(join(session.root, '.nvm', 'versions', 'node')).catch(() => [] as string[]);
-      const has = /^\d+(\.\d+){0,2}$/.test(wanted) && installed.some((version) => version === `v${wanted}` || version.startsWith(`v${wanted}.`));
-      const install = node.source === '.nvmrc' ? 'nvm install' : `nvm install ${wanted}`;
+   let lock: readonly [string, PackageManager] | undefined;
+   let manager: PackageManager = 'npm';
+   if (manifest !== null) {
+      const lockfiles = (await Promise.all(LOCKFILES.map(async (entry) => (await lstat(join(directory, entry[0])).then((i) => i.isFile(), () => false)) ? entry : null)))
+         .filter((entry) => entry !== null);
+      lock = lockfiles[0];
+      const pins = toolchainPins({
+         packageJson: manifest,
+         nvmrc: await readRegularFile(join(directory, '.nvmrc')),
+         nodeVersion: await readRegularFile(join(directory, '.node-version')),
+         toolVersions: await readRegularFile(join(directory, '.tool-versions')),
+      });
+      const declared = pins.manager;
+      manager = lock?.[1] ?? declared?.name ?? 'npm';
+      const named = declared ? `${declared.name}${declared.version ? ` ${declared.version}` : ''}` : '';
       lines.push(
-         has
-            ? `- Node: ${node.source} asks for ${node.version}. It is installed in this workspace, and every command already runs on it.`
-            : `- Node: ${node.source} asks for ${node.version}. Run ${install} once before anything that needs it; every later command then runs on it.`
+         lock
+            ? `- Packages: ${manager}, from the committed ${lock[0]}. Install, build and test with it.` +
+                 (declared && declared.name === manager && declared.version ? ` package.json's packageManager pins ${named}.` : '') +
+                 (declared && declared.name !== manager ? ` package.json's packageManager names ${named}, but the committed lockfile is ${manager}'s; follow the lockfile.` : '')
+            : declared
+              ? `- Packages: ${named}, from package.json's packageManager. No lockfile is committed.`
+              : '- Packages: no lockfile is committed and package.json names no packageManager; npm is the default.'
       );
+      const node = pins.node;
+      if (!node) {
+         lines.push(`- Node: ${process.versions.node}; the repository pins no version (no .nvmrc, .node-version, .tool-versions, volta or engines entry).`);
+      } else if (!node.exact) {
+         lines.push(`- Node: ${process.versions.node}. ${node.source} asks for ${node.version}; if that range excludes this version, run nvm install with one it allows before anything that needs it.`);
+      } else {
+         const wanted = node.version.replace(/^v/, '');
+         const installed = await readdir(join(session.root, '.nvm', 'versions', 'node')).catch(() => [] as string[]);
+         const has = /^\d+(\.\d+){0,2}$/.test(wanted) && installed.some((version) => version === `v${wanted}` || version.startsWith(`v${wanted}.`));
+         const installNode = node.source === '.nvmrc' ? 'nvm install' : `nvm install ${wanted}`;
+         lines.push(
+            has
+               ? `- Node: ${node.source} asks for ${node.version}. It is installed in this workspace, and every command already runs on it.`
+               : `- Node: ${node.source} asks for ${node.version}. Run ${installNode} once before anything that needs it; every later command then runs on it.`
+         );
+      }
    }
    const present = await lstat(join(directory, 'node_modules')).then((info) => info.isDirectory(), () => false);
-   lines.push(
-      carried
-         ? '- Dependencies: node_modules is in place from this task\'s previous run, installed from the same lockfile. Do not reinstall unless a command reports something missing. An audit or deprecation notice is not something missing.'
-         : present
-           ? '- Dependencies: node_modules is committed in the repository.'
-           : `- Dependencies: not installed. Run ${lock ? INSTALL[manager] : `${manager} install`} when the task needs to build, run or test, and not before. ${INSTALL_ONCE}`
-   );
+   if (carried) {
+      lines.push('- Dependencies: installed dependencies are in place from this task\'s previous run, from the same lockfiles. Do not reinstall unless a command reports something missing. An audit or deprecation notice is not something missing.');
+   } else if (outcome) {
+      lines.push(
+         outcome.ok
+            ? `- Dependencies: installed for you before you started: ${outcome.command}${outcome.lockfile ? ` (from the committed ${outcome.lockfile})` : ''}. ${INSTALL_ONCE}`
+            : `- Dependencies: Berry ran ${outcome.command} before you started and it failed with exit code ${outcome.exitCode}. Last output: ${outcome.tail || '(none)'}. Fix the cause or install by hand before anything that needs the dependencies; they are not in place.`
+      );
+   } else if (!installEnabled) {
+      lines.push(
+         present
+            ? '- Dependencies: node_modules is committed in the repository.'
+            : `- Dependencies: not installed. Run ${lock ? INSTALL[manager] : `${manager} install`} when the task needs to build, run or test, and not before. ${INSTALL_ONCE}`
+      );
+   } else {
+      lines.push(
+         present
+            ? '- Dependencies: node_modules is committed in the repository.'
+            : '- Dependencies: nothing was installed before you started (no lockfile Berry recognizes is committed, or the project installs nothing). Install what the task needs, and only that.'
+      );
+   }
+   if (lines.length === 0) return '';
    return '\n\nYour toolchain, as Berry found it before you started\n' + lines.join('\n') + '\n';
+}
+
+/**
+ * The frozen install for this checkout, run once before the agent starts.
+ * The project's `installCommand` overrides detection; empty installs nothing.
+ * Returns null when there is nothing to run, and never throws: a failed
+ * install is reported to the run log and the agent's first message.
+ */
+async function installDependencies(options: { envelope: TaskEnvelope; session: LocalSession; directory: string }): Promise<InstallOutcome | null> {
+   const repo = options.envelope.repo;
+   if (!repo) return null;
+   const override = repo.installCommand;
+   if (override === '') return null;
+   const present = (await Promise.all(INSTALL_LOCKFILE_NAMES.map(async (file) => (await lstat(join(options.directory, file)).then((i) => i.isFile(), () => false)) ? file : null))).filter(
+      (file): file is string => file !== null
+   );
+   const detected = override ? null : detectInstallCommand(present);
+   const command = override ?? detected?.command ?? null;
+   if (command === null || command.trim() === '') return null;
+   const result = await options.session.exec(command, { cwd: options.directory, timeoutMs: INSTALL_TIMEOUT_MS });
+   return {
+      command,
+      lockfile: detected?.lockfile ?? null,
+      ecosystem: detected?.ecosystem ?? 'custom',
+      ok: result.exitCode === 0,
+      exitCode: result.exitCode,
+      tail: installTail(result.stdout, result.stderr),
+   };
 }
 
 export interface ToolchainPins {
@@ -609,7 +695,7 @@ async function readRegularFile(path: string): Promise<string | null> {
  * None of them is ever source, whatever the repository's .gitignore says.
  */
 export const INSTALLED_DIRECTORIES: readonly string[] = [
-   'node_modules', 'bower_components', '.pnpm-store',
+   'node_modules', 'bower_components', '.pnpm-store', 'vendor',
    '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.venv', '.tox',
    '.next', '.nuxt', '.svelte-kit', '.turbo', '.parcel-cache',
 ];
