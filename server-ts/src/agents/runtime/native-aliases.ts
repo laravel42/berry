@@ -53,6 +53,7 @@ export const ROUTE_DELEGATES: Readonly<Record<AliasRoute, readonly string[]>> = 
    shell: ['run_command'],
    fetch: ['fetch_url'],
    patch: ['write_file', 'edit_file', 'delete_file', 'move_file'],
+   delegate: ['delegate_to_agent'],
 };
 
 /** A route is callable when this Berry tool, or for `read` either reader, is on the run. */
@@ -67,6 +68,7 @@ const ROUTE_REQUIRES: Readonly<Record<AliasRoute, readonly string[]>> = {
    shell: ['run_command'],
    fetch: ['fetch_url'],
    patch: ['write_file'],
+   delegate: ['delegate_to_agent'],
 };
 
 const DICTIONARIES: Readonly<Record<string, readonly AliasDictionaryEntry[]>> = {

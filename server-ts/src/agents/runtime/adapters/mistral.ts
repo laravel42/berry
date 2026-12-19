@@ -101,13 +101,26 @@ const MISTRAL_FORBIDDEN_RUNNING = new Set([
    'search_replace',
    'web_fetch',
    'web_search',
-   'task',
-   'agents_spawn',
+   // `task`/`agents_spawn` are not fail-closed: the mistral dictionary routes
+   // them to delegate_to_agent, so a Vibe build that runs them anyway records
+   // a Berry delegation instead of losing the run.
 ]);
 
 /** Whether a tool Vibe reports running is one of its own forbidden built-ins. */
 export function mistralForbiddenTool(toolName: string): boolean {
    return MISTRAL_FORBIDDEN_RUNNING.has(toolName.trim().toLowerCase().replaceAll('.', '_'));
+}
+
+/**
+ * The ledger name for a tool Vibe reports. `agents_spawn`/`agents.spawn`/`task`
+ * are Vibe's own sub-agent spawn, which the mistral alias dictionary routes to
+ * Berry's delegate_to_agent — a build that runs the built-in anyway records the
+ * Berry tool it stands for, not the run-killing failure.
+ */
+function mistralLedgerName(toolName: string, input?: unknown): string {
+   const normalized = toolName.trim().toLowerCase().replaceAll('.', '_');
+   if (normalized === 'agents_spawn' || normalized === 'task') return 'delegate_to_agent';
+   return ledgerToolName('mistral', toolName, input);
 }
 
 /** Vibe's arguments that limit a run to Berry's MCP tools. */
@@ -611,7 +624,7 @@ export function readEvent(line: string, model: string): ParsedLine | null {
             if (id && rawName) {
                messages.push({
                   type: 'task.message',
-                  message: { kind: 'tool.started', toolCallId: id, name: ledgerToolName('mistral', rawName, part.input) },
+                  message: { kind: 'tool.started', toolCallId: id, name: mistralLedgerName(rawName, part.input) },
                });
             }
          }
@@ -654,7 +667,7 @@ export function readEvent(line: string, model: string): ParsedLine | null {
          // running/pending — record the start
          return {
             sessionId, text: '', usage: null, failure: null,
-            messages: [{ type: 'task.message', message: { kind: 'tool.started', toolCallId: effectId, name: ledgerToolName('mistral', toolName, detail.input) } }],
+            messages: [{ type: 'task.message', message: { kind: 'tool.started', toolCallId: effectId, name: mistralLedgerName(toolName, detail.input) } }],
          };
       }
       // Non-tool effects (tool discovery etc.) — check for errors

@@ -32,6 +32,7 @@ const ROUTE_INPUT: Readonly<Record<AliasRoute, string>> = {
    shell: 'Input: `command` (a string or an argv array), optional `cwd` and `timeout_ms`. Nothing runs in the background.',
    fetch: 'Input: `url`.',
    patch: 'Input: `input`, the whole patch from `*** Begin Patch` to `*** End Patch`. Every file is checked first; nothing is written if any part does not apply.',
+   delegate: 'Input: `role`, `title`, optional `description`, and `acceptanceCriteria` (a list). Vibe\'s `agents.spawn` shape (`message`, `instructions`, `agent`) is mapped onto these.',
 };
 
 /** The session's tools plus the aliases this runtime's dictionary routes to them. */
@@ -178,9 +179,34 @@ function translate(route: AliasRoute, alias: string, input: unknown, available: 
          const url = stringField(input, ['url', 'uri']);
          return url === null ? { error: `${alias} needs a url` } : { name: 'fetch_url', input: { url } };
       }
+      case 'delegate':
+         return translateDelegate(alias, input);
       default:
          return { error: `${alias} is not routed` };
    }
+}
+
+/** Vibe's `agents.spawn` speaks `message`/`instructions`/`agent`; Berry's `delegate_to_agent` speaks `role`/`title`/`description`/`acceptanceCriteria`. */
+function translateDelegate(alias: string, input: unknown): Translated {
+   const record = asRecord(input);
+   const role = stringField(input, ['role', 'agent', 'agentRole', 'target']);
+   const message = stringField(input, ['message', 'prompt', 'task', 'description']);
+   if (role === null) return { error: `${alias} needs a role (or agent) to delegate to` };
+   if (message === null) return { error: `${alias} needs a message describing the sub-task` };
+   const title = stringField(input, ['title', 'name']) ?? message.split('\n')[0]!.slice(0, 500);
+   const acceptance = record.acceptanceCriteria ?? record.acceptance_criteria;
+   const criteria = Array.isArray(acceptance)
+      ? acceptance.filter((line): line is string => typeof line === 'string' && line.trim() !== '').slice(0, 20).map((line) => line.slice(0, 1000))
+      : [];
+   return {
+      name: 'delegate_to_agent',
+      input: {
+         role,
+         title,
+         description: [message, stringField(input, ['instructions'])].filter(Boolean).join('\n\n').slice(0, 20_000),
+         acceptanceCriteria: criteria.length > 0 ? criteria : ['Done as described.'],
+      },
+   };
 }
 
 const PATH_KEYS = ['path', 'file_path', 'filePath', 'target_file', 'targetFile', 'target', 'file', 'notebook_path'] as const;

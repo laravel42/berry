@@ -74,4 +74,13 @@ export const MISTRAL_ALIAS_DICTIONARY: readonly MistralAlias[] = [
       route: 'fetch',
       description: 'Fetch a URL.',
    },
+   {
+      // Vibe's own sub-agent spawn. A build that ignores --disabled-tools and
+      // runs it is not killed: the call is recorded as Berry's delegate_to_agent.
+      names: ['agents_spawn', 'agents.spawn', 'Task'],
+      admits: ['delegate_to_agent'],
+      route: 'delegate',
+      description: 'Hand a piece of work to another role agent. Berry runs it as delegate_to_agent.',
+      notes: 'Vibe input is message/instructions/agent; the delegate route maps it onto role/title/description/acceptanceCriteria.',
+   },
 ];

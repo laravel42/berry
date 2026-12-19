@@ -124,7 +124,8 @@ describe('Mistral Vibe adapter', () => {
 
    test('a forbidden built-in seen running stops the run; a refused call does not', async () => {
       assert.equal(mistralForbiddenTool('bash'), true);
-      assert.equal(mistralForbiddenTool('agents.spawn'), true);
+      // agents.spawn is routed to delegate_to_agent, not fail-closed.
+      assert.equal(mistralForbiddenTool('agents.spawn'), false);
       assert.equal(mistralForbiddenTool('berry_bash'), false);
       assert.equal(mistralForbiddenTool('mcp_berry.write_file'), false);
       const running = readEvent(
@@ -143,6 +144,17 @@ describe('Mistral Vibe adapter', () => {
          'devstral'
       );
       assert.equal(berry?.failure, null);
+      const spawn = readEvent(
+         JSON.stringify({ type: 'effect', id: 'e4', detail: { toolName: 'agents.spawn', input: { agent: 'software-engineer', message: 'Do X' } }, state: { status: 'running' } }),
+         'devstral'
+      );
+      assert.equal(spawn?.failure, null);
+      const spawnMessage = spawn?.messages?.[0];
+      assert.equal(spawnMessage?.type, 'task.message');
+      if (spawnMessage?.type === 'task.message') {
+         assert.equal(spawnMessage.message.kind, 'tool.started');
+         assert.equal(spawnMessage.message.name, 'delegate_to_agent');
+      }
 
       const directory = await mkdtemp(join(tmpdir(), 'berry-vibe-run-'));
       const child = scripted(
