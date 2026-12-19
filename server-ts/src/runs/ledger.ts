@@ -8,6 +8,7 @@ export { RunTerminal };
 import type { TaskResult, ToolDetail } from '../runtime/lifecycle.ts';
 import { notifyRunTerminal } from './terminal-hooks.ts';
 import { holdsTask } from './held.ts';
+import { recordRuntimeOutcome } from './runtime-health.ts';
 
 /**
  * The run ledger.
@@ -376,12 +377,13 @@ export class RunLedger {
       runId: string,
       toolCallId: string,
       succeeded: boolean,
-      extra: { durationMs?: number; detail?: ToolDetail } = {}
+      extra: { durationMs?: number; detail?: ToolDetail; error?: string } = {}
    ): Promise<void> {
       await this.appendActiveEvent(runId, 'run.tool.completed', {
          toolCallId,
          status: succeeded ? 'succeeded' : 'failed',
-         outputSummary: null,
+         // A failed call's reason; a tool's output is never recorded.
+         outputSummary: !succeeded && extra.error ? extra.error.slice(0, 500) : null,
          ...(extra.durationMs === undefined ? {} : { durationMs: extra.durationMs }),
          ...(extra.detail ? { detail: extra.detail } : {}),
       });
@@ -564,6 +566,7 @@ export class RunLedger {
                    completed_at = ${now},
                    updated_at = ${now}
              WHERE id = ${params.runId}`;
+         await recordRuntimeOutcome(tx, params.runId, { kind: 'succeeded' }, now);
 
          // Guarded on active_run_id so a run that is no longer the issue's
          // active one cannot move a task someone else already moved. Blocked
@@ -648,6 +651,7 @@ export class RunLedger {
                    completed_at = ${now},
                    updated_at = ${now}
              WHERE id = ${params.runId}`;
+         await recordRuntimeOutcome(tx, params.runId, { kind: 'failed', code: params.failure.code, message: params.failure.message }, now);
          // A task this run had moved to in_progress goes back to todo: nobody
          // is working it now, and the board must not say otherwise. One that
          // failed before its agent started, for a reason running it again will
@@ -851,92 +855,106 @@ export class RunLedger {
     * still have to see the task move.
     */
    private async appendIssueUpdated(tx: Sql, run: Run, occurredAt: string): Promise<void> {
-      if (!run.issueId) return;
-      const [row] = await tx`
-         SELECT i.id, i.board_id, i.number, i.title, i.description,
-                i.status::text AS status, i.priority::text AS priority, i.sort_order, i.start_date, i.due_date,
-                i.assignee_type::text AS assignee_type, i.assignee_id,
-                COALESCE(assignee_user.name, assignee_agent.name) AS assignee_name,
-                COALESCE(assignee_user.avatar_url, assignee_agent.avatar_url) AS assignee_avatar,
-                i.active_run_id,
-                i.created_by, creator.name AS creator_name, creator.avatar_url AS creator_avatar,
-                i.created_at, i.updated_at,
-                berry_issue_identifier(b.workspace_id, i.number) AS identifier,
-                b.workspace_id
-           -- Deliberately not filtered on i.deleted_at: this describes an
-           -- event a run already emitted, and a run whose issue was deleted
-           -- still has a history.
-           FROM issues AS i
-           JOIN boards AS b ON b.id = i.board_id
-           LEFT JOIN users AS assignee_user
-             ON i.assignee_type = 'user' AND assignee_user.id = i.assignee_id
-           LEFT JOIN agents AS assignee_agent
-             ON i.assignee_type = 'agent' AND assignee_agent.id = i.assignee_id
-           LEFT JOIN users AS creator ON creator.id = i.created_by
-          WHERE i.id = ${run.issueId}`;
-      if (!row) throw new RunNotFound();
-
-      const id = this.newId();
-      const payload = {
-         issue: {
-            id: row.id,
-            boardId: row.board_id,
-            number: Number(row.number),
-            identifier: row.identifier,
-            title: row.title,
-            description: (row.description as string | null) ?? null,
-            status: issueStatusToApi(row.status as string),
-            priority: row.priority,
-            sortOrder: Number(row.sort_order),
-            startDate: toRFC3339(row.start_date as string | null),
-            dueDate: toRFC3339(row.due_date as string | null),
-            assignee: row.assignee_type
-               ? {
-                    type: row.assignee_type,
-                    id: row.assignee_id,
-                    // The fallback names Go uses when the row is gone: an
-                    // event that names nobody is worse than one that admits it.
-                    name:
-                       (row.assignee_name as string | null) ??
-                       (row.assignee_type === 'user' ? 'Unknown user' : 'Agent'),
-                    avatarUrl: (row.assignee_avatar as string | null) ?? null,
-                 }
-               : null,
-            activeRunId: (row.active_run_id as string | null) ?? null,
-            createdBy: row.created_by
-               ? {
-                    type: 'user',
-                    id: row.created_by,
-                    name: (row.creator_name as string | null) ?? 'Unknown user',
-                    avatarUrl: (row.creator_avatar as string | null) ?? null,
-                 }
-               : null,
-            createdAt: toRFC3339(row.created_at as string),
-            updatedAt: toRFC3339(row.updated_at as string),
-         },
-         changedFields: ['activeRunId', 'status'],
-      };
-
-      await tx`
-         INSERT INTO outbox_events (
-            id, topic, aggregate_type, aggregate_id, workspace_id, board_id,
-            payload, occurred_at, available_at
-         ) VALUES (
-            ${id}, 'issue.updated', 'issue', ${run.issueId}, ${run.workspaceId}, ${run.boardId},
-            ${tx.json({
-               id,
-               type: 'issue.updated',
-               occurredAt: toRFC3339(occurredAt),
-               workspaceId: run.workspaceId,
-               boardId: run.boardId,
-               issueId: run.issueId,
-               runId: run.id,
-               sequence: null,
-               payload,
-            } as never)},
-            ${occurredAt}, ${occurredAt}
-         )`;
+      await appendIssueUpdatedEvent(tx, run, occurredAt, this.newId());
    }
+}
+
+/**
+ * Announces a task's new status and active run (`issue.updated`), in the
+ * transaction that changed them, as every writer of either must: the board
+ * updates from this, not from a reload. The ledger's own writes use it, and
+ * so does the dispatcher's sweep, which releases a task outside the ledger.
+ */
+export async function appendIssueUpdatedEvent(
+   tx: Sql,
+   run: Pick<Run, 'id' | 'issueId' | 'workspaceId' | 'boardId'>,
+   occurredAt: string,
+   id: string = randomUUID()
+): Promise<void> {
+   if (!run.issueId) return;
+   const [row] = await tx`
+      SELECT i.id, i.board_id, i.number, i.title, i.description,
+             i.status::text AS status, i.priority::text AS priority, i.sort_order, i.start_date, i.due_date,
+             i.assignee_type::text AS assignee_type, i.assignee_id,
+             COALESCE(assignee_user.name, assignee_agent.name) AS assignee_name,
+             COALESCE(assignee_user.avatar_url, assignee_agent.avatar_url) AS assignee_avatar,
+             i.active_run_id,
+             i.created_by, creator.name AS creator_name, creator.avatar_url AS creator_avatar,
+             i.created_at, i.updated_at,
+             berry_issue_identifier(b.workspace_id, i.number) AS identifier,
+             b.workspace_id
+        -- Deliberately not filtered on i.deleted_at: this describes an
+        -- event a run already emitted, and a run whose issue was deleted
+        -- still has a history.
+        FROM issues AS i
+        JOIN boards AS b ON b.id = i.board_id
+        LEFT JOIN users AS assignee_user
+          ON i.assignee_type = 'user' AND assignee_user.id = i.assignee_id
+        LEFT JOIN agents AS assignee_agent
+          ON i.assignee_type = 'agent' AND assignee_agent.id = i.assignee_id
+        LEFT JOIN users AS creator ON creator.id = i.created_by
+       WHERE i.id = ${run.issueId}`;
+   if (!row) throw new RunNotFound();
+
+   const payload = {
+      issue: {
+         id: row.id,
+         boardId: row.board_id,
+         number: Number(row.number),
+         identifier: row.identifier,
+         title: row.title,
+         description: (row.description as string | null) ?? null,
+         status: issueStatusToApi(row.status as string),
+         priority: row.priority,
+         sortOrder: Number(row.sort_order),
+         startDate: toRFC3339(row.start_date as string | null),
+         dueDate: toRFC3339(row.due_date as string | null),
+         assignee: row.assignee_type
+            ? {
+                 type: row.assignee_type,
+                 id: row.assignee_id,
+                 // The fallback names Go uses when the row is gone: an
+                 // event that names nobody is worse than one that admits it.
+                 name:
+                    (row.assignee_name as string | null) ??
+                    (row.assignee_type === 'user' ? 'Unknown user' : 'Agent'),
+                 avatarUrl: (row.assignee_avatar as string | null) ?? null,
+              }
+            : null,
+         activeRunId: (row.active_run_id as string | null) ?? null,
+         createdBy: row.created_by
+            ? {
+                 type: 'user',
+                 id: row.created_by,
+                 name: (row.creator_name as string | null) ?? 'Unknown user',
+                 avatarUrl: (row.creator_avatar as string | null) ?? null,
+              }
+            : null,
+         createdAt: toRFC3339(row.created_at as string),
+         updatedAt: toRFC3339(row.updated_at as string),
+      },
+      changedFields: ['activeRunId', 'status'],
+   };
+
+   await tx`
+      INSERT INTO outbox_events (
+         id, topic, aggregate_type, aggregate_id, workspace_id, board_id,
+         payload, occurred_at, available_at
+      ) VALUES (
+         ${id}, 'issue.updated', 'issue', ${run.issueId}, ${run.workspaceId}, ${run.boardId},
+         ${tx.json({
+            id,
+            type: 'issue.updated',
+            occurredAt: toRFC3339(occurredAt),
+            workspaceId: run.workspaceId,
+            boardId: run.boardId,
+            issueId: run.issueId,
+            runId: run.id,
+            sequence: null,
+            payload,
+         } as never)},
+         ${occurredAt}, ${occurredAt}
+      )`;
 }
 
 /**

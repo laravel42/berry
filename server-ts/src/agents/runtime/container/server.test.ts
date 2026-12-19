@@ -50,7 +50,10 @@ test('ping answers Healthy when idle', async () => {
 });
 
 test('an invocation streams lifecycle events to a terminal event', async () => {
-   const envelope = sampleEnvelope({ runtimeSessionId: `berry-${'1'.repeat(64)}` });
+   // No issue: the scripted model answers without a tool call, and a task run
+   // that never completed one is refused as unproven (run-guard.ts).
+   const sample = sampleEnvelope();
+   const envelope = sampleEnvelope({ runtimeSessionId: `berry-${'1'.repeat(64)}`, task: { ...sample.task, issue: null } });
    const response = await fetch(`${base}/invocations`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-amzn-bedrock-agentcore-runtime-session-id': envelope.runtimeSessionId },

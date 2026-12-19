@@ -8,7 +8,7 @@ import type { LifecycleEvent } from '../../../runtime/lifecycle.ts';
 import { acpToolName, ledgerToolName } from '../runtime-aliases.ts';
 import { logRuntimePrompt } from '../prompt-log.ts';
 import { runtimeTurnNoteFor } from '../tool-note.ts';
-import { BerryMcpHost, bridgeLaunch } from './kiro-mcp.ts';
+import { startBerryTools, type BridgeLaunch } from './kiro-mcp.ts';
 import {
    RuntimeAdapterError,
    type AgentProcessAdapter,
@@ -261,11 +261,14 @@ export class GrokAgentAdapter implements AgentProcessAdapter {
       await mkdir(input.stateDirectory, { recursive: true, mode: 0o700 });
       await chmod(input.stateDirectory, 0o700);
       const socketPath = join(process.platform === 'win32' ? tmpdir() : '/tmp', `berry-grok-${randomSuffix()}.sock`);
-      const host = new BerryMcpHost(socketPath, input.tools, input.workingDirectory, input.signal);
-      await host.listen();
-      await host.verifyBridge(bridgeLaunch('line', socketPath), 'Grok CLI').catch(async (cause: unknown) => {
-         await host.close();
-         throw cause;
+      const host = await startBerryTools({
+         runtimeName: 'Grok CLI',
+         bridge: 'line',
+         socketPath,
+         tools: input.tools,
+         workingDirectory: input.workingDirectory,
+         signal: input.signal,
+         heartbeat: () => input.emit({ type: 'task.progress' }),
       });
       // Grok reads MCP servers only from a `config.toml` in the cwd, the git
       // root, or `$GROK_HOME`. Writing one into the working directory would put
@@ -275,7 +278,7 @@ export class GrokAgentAdapter implements AgentProcessAdapter {
       // files are linked in so the CLI keeps its subscription session. Berry
       // never reads those files.
       const grokHome = join(input.stateDirectory, 'grok-home');
-      await this.#prepareHome(grokHome, socketPath);
+      await this.#prepareHome(grokHome, host.launch);
       // The prompt can be large; `-p` would overflow the argv limit, and Grok
       // does not read a piped prompt from stdin, so pass it as a file.
       const promptPath = join(input.stateDirectory, 'prompt.txt');
@@ -351,6 +354,7 @@ export class GrokAgentAdapter implements AgentProcessAdapter {
          if (exit.code !== 0 && text === '') {
             throw new RuntimeAdapterError('RUNTIME_ERROR', exit.stderr || `Grok CLI exited ${exit.code ?? 'without a status'}.`, true);
          }
+         host.assertToolsReached();
       } finally {
          input.signal.removeEventListener('abort', stop);
          this.#active.delete(tracked);
@@ -365,7 +369,7 @@ export class GrokAgentAdapter implements AgentProcessAdapter {
     * at files owned by the user; Berry does not open or copy them, so the
     * credential never enters Berry's memory or the checkout.
     */
-   async #prepareHome(grokHome: string, socketPath: string): Promise<void> {
+   async #prepareHome(grokHome: string, launch: BridgeLaunch): Promise<void> {
       await rm(grokHome, { recursive: true, force: true });
       await mkdir(grokHome, { recursive: true, mode: 0o700 });
       const realHome = realGrokHome();
@@ -374,7 +378,6 @@ export class GrokAgentAdapter implements AgentProcessAdapter {
       }
       // `args` follow `command` (the interpreter); repeating the interpreter
       // here makes node run its own binary and the bridge never starts.
-      const launch = bridgeLaunch('line', socketPath);
       const argv = tomlArray(launch.args);
       // `[mcp_servers]` is read from this private home. The session login lives
       // in the symlinked `auth.json`, not in `config.toml`, so a Berry-only

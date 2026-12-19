@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { readFile, rm } from 'node:fs/promises';
+import { access, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { BerryMcpHost, bridgeLaunch } from './kiro-mcp.ts';
+import { BerryMcpHost, bridgeLaunch, startBerryTools } from './kiro-mcp.ts';
 import { bridgeLogPath } from './mcp-bridge-socket.ts';
 import { RuntimeAdapterError } from './types.ts';
 
@@ -178,6 +178,39 @@ describe('BerryMcpHost.verifyBridge', () => {
          );
       } finally {
          await host.close();
+      }
+   });
+});
+
+describe('startBerryTools', () => {
+   it('sweeps tool sockets nothing serves, and leaves live ones', async () => {
+      const stale = socketPath();
+      await writeFile(stale, '');
+      await writeFile(bridgeLogPath(stale), 'old failure\n');
+      const livePath = socketPath();
+      const live = new BerryMcpHost(livePath, [], process.cwd(), new AbortController().signal);
+      await live.listen();
+      const host = await startBerryTools({
+         runtimeName: 'Test CLI',
+         bridge: 'line',
+         socketPath: socketPath(),
+         tools: [],
+         workingDirectory: process.cwd(),
+         signal: new AbortController().signal,
+         heartbeat: () => undefined,
+      });
+      try {
+         for (let i = 0; i < 50; i += 1) {
+            if (await access(stale).then(() => false, () => true)) break;
+            await new Promise((resolve) => setTimeout(resolve, 20));
+         }
+         await assert.rejects(access(stale), 'the dead socket is gone');
+         await assert.rejects(access(bridgeLogPath(stale)), 'with its bridge log');
+         await access(livePath);
+         await live.close();
+      } finally {
+         await host.close();
+         await rm(stale, { force: true });
       }
    });
 });

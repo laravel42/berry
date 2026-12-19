@@ -71,6 +71,12 @@ export const taskMessageSchema = z.discriminatedUnion('kind', [
       durationMs: durationMs.optional(),
       /** What a file tool touched; see `toolDetail`. Never the tool's content. */
       detail: toolDetailSchema.optional(),
+      /**
+       * Why a failed call failed, as the runtime said it ("denied by approval
+       * policy", "Unknown tool x"), so the run log shows more than "failed".
+       * The tool's own output is never sent here.
+       */
+      error: z.string().max(500).optional(),
    }),
    z.object({
       kind: z.literal('command.started'),

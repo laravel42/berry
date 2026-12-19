@@ -9,7 +9,7 @@ import type { LifecycleEvent } from '../../../runtime/lifecycle.ts';
 import { ledgerToolName } from '../runtime-aliases.ts';
 import { logRuntimePrompt } from '../prompt-log.ts';
 import { runtimeTurnNoteFor } from '../tool-note.ts';
-import { BerryMcpHost, bridgeLaunch } from './kiro-mcp.ts';
+import { startBerryTools, type BridgeLaunch } from './kiro-mcp.ts';
 import {
    RuntimeAdapterError,
    type AgentProcessAdapter,
@@ -222,11 +222,14 @@ export class CursorAgentAdapter implements AgentProcessAdapter {
       // writable, but only through admitted Berry tools.
       await writePermissions(input.workingDirectory);
       const socketPath = join(process.platform === 'win32' ? tmpdir() : '/tmp', `berry-cursor-${randomBytes(8).toString('hex')}.sock`);
-      const host = new BerryMcpHost(socketPath, input.tools, input.workingDirectory, input.signal);
-      await host.listen();
-      await host.verifyBridge(bridgeLaunch('framed', socketPath), 'Cursor CLI').catch(async (cause: unknown) => {
-         await host.close();
-         throw cause;
+      const host = await startBerryTools({
+         runtimeName: 'Cursor CLI',
+         bridge: 'framed',
+         socketPath,
+         tools: input.tools,
+         workingDirectory: input.workingDirectory,
+         signal: input.signal,
+         heartbeat: () => input.emit({ type: 'task.progress' }),
       });
       const model = runtime.model;
       const args = [
@@ -234,7 +237,7 @@ export class CursorAgentAdapter implements AgentProcessAdapter {
          '--output-format',
          'stream-json',
          '--mcp-config',
-         mcpConfig(socketPath),
+         mcpConfig(host.launch),
       ];
       if (model && model !== 'default') args.push('--model', model);
       if (resume) args.push('--resume', resume);
@@ -275,6 +278,7 @@ export class CursorAgentAdapter implements AgentProcessAdapter {
          if (exit.code !== 0 && text === '') {
             throw new RuntimeAdapterError('RUNTIME_ERROR', exit.stderr || `Cursor CLI exited ${exit.code ?? 'without a status'}.`, true);
          }
+         host.assertToolsReached();
       } finally {
          input.signal.removeEventListener('abort', stop);
          this.#active.delete(tracked);
@@ -398,11 +402,11 @@ function childEnvironment(): Record<string, string> {
    return env;
 }
 
-function mcpConfig(socketPath: string): string {
+function mcpConfig(launch: BridgeLaunch): string {
    return JSON.stringify({
       mcpServers: {
          berry: {
-            ...bridgeLaunch('framed', socketPath),
+            ...launch,
          },
       },
    });

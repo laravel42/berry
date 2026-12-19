@@ -34,6 +34,7 @@ import { publishTrustedDelivery, type CandidatePublisher } from './trusted-deliv
 import { runtimeSessionIdFor } from './session-id.ts';
 import { hostFor, singleHost, type RuntimeHosts } from './runtimes.ts';
 import { isApiTokenRuntime } from './ai-runtime-catalog.ts';
+import { withoutNul } from './without-nul.ts';
 
 export type UsageRecorder = (
    sql: Sql,
@@ -751,7 +752,9 @@ export class RuntimeTaskExecutor implements Executor {
       });
       let touchedAt = 0;
       try {
-         for await (const event of events) {
+         for await (const received of events) {
+            // Postgres stores no NUL; a command's output may carry one.
+            const event = withoutNul(received);
             if (event.type === 'task.progress') {
                // Liveness, not a frame: no cursor, no log, no event. The idle
                // guard already saw it; the sweep reads `last_event_at`.

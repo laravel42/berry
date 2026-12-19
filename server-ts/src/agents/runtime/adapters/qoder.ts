@@ -9,7 +9,7 @@ import { KiroAcpClient, spawnKiroProcess, type KiroChild, type KiroSpawn } from 
 import { acpToolName, ledgerToolName } from '../runtime-aliases.ts';
 import { logRuntimePrompt } from '../prompt-log.ts';
 import { runtimeTurnNoteFor } from '../tool-note.ts';
-import { BerryMcpHost, bridgeLaunch } from './kiro-mcp.ts';
+import { startBerryTools, type BridgeLaunch } from './kiro-mcp.ts';
 import {
    RuntimeAdapterError,
    type AgentProcessAdapter,
@@ -254,11 +254,14 @@ export class QoderAgentAdapter implements AgentProcessAdapter {
          onPermission: (params: unknown) => selectQoderPermission(params, allowed),
       };
       const socketPath = qoderMcpSocketPath();
-      const host = new BerryMcpHost(socketPath, input.tools, input.workingDirectory, input.signal);
-      await host.listen();
-      await host.verifyBridge(bridgeLaunch('line', socketPath), 'Qoder CLI').catch(async (cause: unknown) => {
-         await host.close();
-         throw cause;
+      const host = await startBerryTools({
+         runtimeName: 'Qoder CLI',
+         bridge: 'line',
+         socketPath,
+         tools: input.tools,
+         workingDirectory: input.workingDirectory,
+         signal: input.signal,
+         heartbeat: () => input.emit({ type: 'task.progress' }),
       });
       const client = this.#open(input.workingDirectory, handlers);
       let sessionId = '';
@@ -271,7 +274,7 @@ export class QoderAgentAdapter implements AgentProcessAdapter {
       try {
          await client.request('initialize', initializeParams(), HANDSHAKE_MS);
          host.superviseConnection('Qoder CLI', abort);
-         const mcpServers = [berryMcpServer(socketPath)];
+         const mcpServers = [berryMcpServer(host.launch)];
          const pinModel = runtime.model !== 'default';
          const session = await client.request(
             'session/new',
@@ -327,6 +330,7 @@ export class QoderAgentAdapter implements AgentProcessAdapter {
                false
             );
          }
+         host.assertToolsReached();
          return { text: textOf(normalization), sessionId };
       } catch (cause) {
          host.throwIfToolsUnreachable();
@@ -421,10 +425,10 @@ function initializeParams(): unknown {
    };
 }
 
-function berryMcpServer(socketPath: string): unknown {
+function berryMcpServer(launch: BridgeLaunch): unknown {
    return {
       name: 'berry',
-      ...bridgeLaunch('line', socketPath),
+      ...launch,
       env: [],
    };
 }

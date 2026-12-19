@@ -2,6 +2,8 @@ import { withinTx, type Sql } from '../db/pool.ts';
 import type { Logger } from '../observability/log.ts';
 import { retryAfterFault } from './continuation.ts';
 import { pickupReadyAgentTasks } from './pickup.ts';
+import { appendIssueUpdatedEvent } from './ledger.ts';
+import { pausedRuntimeFilter } from './runtime-health.ts';
 
 /**
  * What turns a queued run into a running one.
@@ -32,6 +34,17 @@ import { pickupReadyAgentTasks } from './pickup.ts';
  * `SKIP LOCKED` select and the authoritative claim is the ledger's own, so two
  * dispatchers reaching for one run means one of them loses and moves on.
  */
+
+/** Why a run nobody will finish is recorded as failed. Always retryable. */
+interface AbandonReason {
+   code: string;
+   message: string;
+}
+
+const ABANDONED: AbandonReason = {
+   code: 'DISPATCH_ABANDONED',
+   message: 'The process running this task stopped before it finished.',
+};
 
 /** How long a claim is good for without a renewal. */
 const LEASE_MS = 60_000;
@@ -405,6 +418,7 @@ export class Dispatcher {
                      AND (r.kind = 'completion' OR r.chat_session_id IS NOT NULL) = ${lane === 'interactive'}
                      ${this.#scope('r')}
                      ${this.#aiRuntimes('r')}
+                     ${pausedRuntimeFilter(this.#sql, 'r')}
                      -- One task per chat session at a time (spec 2.2a): a
                      -- session's run waits while another of its runs is running
                      -- or is ahead of it in claim order.
@@ -490,9 +504,9 @@ export class Dispatcher {
     * process went away, not the task, as any other fault outside the task is
     * (continuation.ts). `owned` when this process holds its lease.
     */
-   async #giveUp(runId: string, owned: boolean): Promise<void> {
+   async #giveUp(runId: string, owned: boolean, failure: AbandonReason = ABANDONED): Promise<void> {
       try {
-         if (!(await this.#abandon(runId, owned))) return;
+         if (!(await this.#abandon(runId, owned, failure))) return;
          const retry = await retryAfterFault(this.#sql, { runId });
          this.#logger.info('recorded an abandoned run', {
             runId,
@@ -546,10 +560,21 @@ export class Dispatcher {
             }
             this.#logger.info(mode === 'resume' ? 'resumed run finished' : 'run finished', { runId, ...summarise(outcome) });
          })
-         .catch((error) => {
+         .catch(async (error) => {
             // The executor records the run's own failure; this is the line
             // that says which process was carrying it when it happened.
             this.#logger.error('run did not finish', { runId, error: message(error) });
+            // The executor itself broke (it could not record an event, say),
+            // so nothing recorded the run's end. Record it now, with the real
+            // reason: left to the sweep, it read "the process stopped" a
+            // minute later, which hid the cause.
+            if (!isDetached(controller.signal)) {
+               clearInterval(heartbeat);
+               await this.#giveUp(runId, true, {
+                  code: 'RUN_RECORDING_FAILED',
+                  message: `Berry could not record this run: ${message(error)}`.slice(0, 2000),
+               });
+            }
          })
          .finally(async () => {
             clearInterval(heartbeat);
@@ -606,7 +631,7 @@ export class Dispatcher {
    }
 
    /** True when this call recorded the run as abandoned. */
-   async #abandon(runId: string, owned = false): Promise<boolean> {
+   async #abandon(runId: string, owned = false, failure: AbandonReason = ABANDONED): Promise<boolean> {
       // Written directly rather than through the ledger's `fail`, because that
       // allocates a sequence and appends an event, and this must also hold for
       // a run whose ledger the dead process left mid-write. The status change
@@ -614,7 +639,7 @@ export class Dispatcher {
       return await this.#sql.begin(async (transaction) => {
          const tx = transaction as unknown as Sql;
          const [run] = await tx`
-            SELECT id, issue_id, board_id, status FROM runs
+            SELECT id, issue_id, board_id, workspace_id, status FROM runs
              WHERE id = ${runId} AND status IN ('queued', 'running')
                AND (${owned} OR dispatch_lease_until < now())
              FOR UPDATE`;
@@ -624,17 +649,38 @@ export class Dispatcher {
          await tx`
             UPDATE runs
                SET status = 'failed',
-                   failure_code = 'DISPATCH_ABANDONED',
-                   failure_message = 'The process running this task stopped before it finished.',
+                   failure_code = ${failure.code},
+                   failure_message = ${failure.message},
                    failure_retryable = true,
                    dispatch_state = 'failed',
                    dispatch_lease_until = NULL,
                    completed_at = now(),
                    updated_at = now()
              WHERE id = ${runId}`;
-         await tx`
-            UPDATE issues SET active_run_id = NULL, updated_at = now()
-             WHERE id = ${run.issue_id} AND active_run_id = ${runId}`;
+         // As the ledger's `fail` does: nobody is working the task now, so a
+         // task this run had moved to In progress goes back to To do, and the
+         // board is told. Without it the task read "In progress" while its
+         // retry sat queued for a slot.
+         const released = await tx`
+            UPDATE issues
+               SET active_run_id = NULL,
+                   status = CASE WHEN status = 'in_progress' THEN 'todo'::issue_status ELSE status END,
+                   updated_at = now()
+             WHERE id = ${run.issue_id} AND active_run_id = ${runId}
+             RETURNING id`;
+         if (released.length > 0) {
+            const [{ now }] = (await tx`SELECT now()::text AS now`) as unknown as [{ now: string }];
+            await appendIssueUpdatedEvent(
+               tx,
+               {
+                  id: runId,
+                  issueId: run.issue_id as string,
+                  workspaceId: run.workspace_id as string,
+                  boardId: run.board_id as string,
+               },
+               now
+            );
+         }
 
          const [sequence] = await tx`SELECT berry_allocate_run_event_sequence(${runId}) AS n`;
          await tx`
@@ -642,11 +688,7 @@ export class Dispatcher {
             VALUES (gen_random_uuid(), ${runId}, ${run.board_id}, ${run.issue_id},
                     ${Number(sequence!.n)}, 'run.failed',
                     ${tx.json({
-                       failure: {
-                          code: 'DISPATCH_ABANDONED',
-                          message: 'The process running this task stopped before it finished.',
-                          retryable: true,
-                       },
+                       failure: { code: failure.code, message: failure.message, retryable: true },
                     } as never)},
                     true)`;
          return true;

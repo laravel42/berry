@@ -179,9 +179,10 @@ export function directRecorder(
 /** A finished tool's duration and file facts, as the ledger takes them. */
 function completionOf(
    message: Extract<TaskMessage, { kind: 'tool.completed' }>
-): { durationMs?: number; detail?: NonNullable<typeof message.detail> } {
+): { durationMs?: number; detail?: NonNullable<typeof message.detail>; error?: string } {
    return {
       ...(message.durationMs === undefined ? {} : { durationMs: message.durationMs }),
       ...(message.detail ? { detail: message.detail } : {}),
+      ...(message.error && !message.succeeded ? { error: message.error } : {}),
    };
 }

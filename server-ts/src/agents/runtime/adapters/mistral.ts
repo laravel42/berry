@@ -8,7 +8,7 @@ import type { LifecycleEvent } from '../../../runtime/lifecycle.ts';
 import { ledgerToolName } from '../runtime-aliases.ts';
 import { logRuntimePrompt } from '../prompt-log.ts';
 import { runtimeTurnNoteFor } from '../tool-note.ts';
-import { BerryMcpHost, bridgeLaunch } from './kiro-mcp.ts';
+import { BERRY_TOOL_TIMEOUT_SECONDS, startBerryTools, type BridgeLaunch } from './kiro-mcp.ts';
 import {
    RuntimeAdapterError,
    type AgentProcessAdapter,
@@ -36,31 +36,20 @@ export const MISTRAL_ENABLED_TOOLS = ['berry_*', 'mcp_berry*'] as const;
 /**
  * Vibe's own built-ins, disabled by name as well, after the allowlist. Belt
  * and braces: a Vibe build that ignored the allowlist still loses these.
+ * Only names Vibe 3 knows: the run's config is strict (`strict_config`), and
+ * Vibe refuses a strict config that names a tool it does not have.
  * Berry's MCP server serves the useful ones (read_file, grep, bash…) under
  * `berry_`-prefixed names, which none of these match.
  */
 export const MISTRAL_DISABLED_TOOLS = [
    'bash',
-   'bash_output',
-   'bash_stdin',
-   'bash_sessions',
-   'bash_log_file',
    'experimental_bash',
    'git_bash',
-   'git_bash_output',
-   'git_bash_stdin',
-   'git_bash_sessions',
-   'git_bash_log_file',
    'powershell',
-   'powershell_output',
-   'powershell_stdin',
-   'powershell_sessions',
-   'powershell_log_file',
    'windows_shell',
    'process_start',
    'run_typescript',
    'read_file',
-   'grep',
    'write_file',
    'edit',
    'search_replace',
@@ -68,7 +57,6 @@ export const MISTRAL_DISABLED_TOOLS = [
    'web_fetch',
    'web_search',
    'connector_*',
-   'task',
    'agents_spawn',
    'skill',
    'ask_user_question',
@@ -366,11 +354,14 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
       await mkdir(input.stateDirectory, { recursive: true, mode: 0o700 });
       await chmod(input.stateDirectory, 0o700);
       const socketPath = join(process.platform === 'win32' ? tmpdir() : '/tmp', `berry-vibe-${randomSuffix()}.sock`);
-      const host = new BerryMcpHost(socketPath, input.tools, input.workingDirectory, input.signal);
-      await host.listen();
-      await host.verifyBridge(bridgeLaunch('line', socketPath), 'Mistral Vibe').catch(async (cause: unknown) => {
-         await host.close();
-         throw cause;
+      const host = await startBerryTools({
+         runtimeName: 'Mistral Vibe',
+         bridge: 'line',
+         socketPath,
+         tools: input.tools,
+         workingDirectory: input.workingDirectory,
+         signal: input.signal,
+         heartbeat: () => input.emit({ type: 'task.progress' }),
       });
       // Vibe reads MCP server config from the project's `.vibe/config.toml`
       // (with --trust) or the user's `~/.vibe/config.toml`. Berry must not
@@ -383,12 +374,13 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
       // config.toml for the run only, and the run puts back what was there.
       const hadVibeDir = await stat(projectVibeDir).then((entry) => entry.isDirectory(), () => false);
       const priorConfig = await readFile(projectConfigPath).catch(() => null);
-      await this.#writeProjectConfig(projectVibeDir, projectConfigPath, socketPath);
+      await this.#writeProjectConfig(projectVibeDir, projectConfigPath, host.launch);
       const promptPath = join(input.stateDirectory, 'prompt.txt');
       const prompt = promptFor(input);
       logRuntimePrompt(input.emit, 'user', prompt);
       await writeFile(promptPath, prompt);
       const model = runtime.model;
+      const exportDirectory = join(input.stateDirectory, `vibe-export-${randomSuffix()}`);
       const args = [
          '-p',
          '',
@@ -403,6 +395,9 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
          // The allowlist above leaves only Berry's MCP tools to approve, and
          // Berry admits each call itself.
          '--approval-policy', 'auto-approve',
+         // Vibe's stream carries no token counts; on exit it writes them,
+         // with its version and why it stopped, to export.json here.
+         '--output-dir', exportDirectory,
       ];
       if (model && model !== 'default') args.push('--model', model);
       if (resume) args.push('--resume', resume);
@@ -417,6 +412,11 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
       this.#active.set(tracked, child);
       host.superviseConnection('Mistral Vibe', () => child.kill());
       let text = '';
+      // The run's result is Vibe's last message, its conclusion; every
+      // message joined made each summary read "I'll start by checking…".
+      let lastMessage = '';
+      let reasoned = 0;
+      let reasonedAt = 0;
       let sessionId = resume ?? '';
       const started = new Set<string>();
       const stop = () => child.kill();
@@ -428,7 +428,17 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
             if (parsed.sessionId) sessionId = parsed.sessionId;
             if (parsed.text) {
                text += parsed.text;
+               lastMessage = parsed.text;
                input.emit({ type: 'task.message', message: { kind: 'output', channel: 'assistant', text: parsed.text } });
+            }
+            if (parsed.reasoning) {
+               // Thinking is activity: without it a long think read as a dead
+               // stream. Sent at most once a second, as the lifecycle asks.
+               reasoned += parsed.reasoning;
+               if (Date.now() - reasonedAt >= 1000) {
+                  reasonedAt = Date.now();
+                  input.emit({ type: 'task.message', message: { kind: 'thinking', chars: reasoned } });
+               }
             }
             for (const message of parsed.messages) {
                const event = message.type === 'task.message' ? message.message : null;
@@ -455,6 +465,8 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
             }
          }
          const exit = await child.exited;
+         const exported = await readVibeExport(exportDirectory, model ?? 'vibe');
+         if (exported) input.emit(exported);
          host.throwIfToolsUnreachable();
          if (input.signal.aborted) {
             throw new RuntimeAdapterError('RUNTIME_CANCELLED', 'The Vibe CLI was stopped.', false);
@@ -462,36 +474,49 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
          if (exit.code !== 0 && text === '') {
             throw new RuntimeAdapterError('RUNTIME_ERROR', exit.stderr || `Vibe CLI exited ${exit.code ?? 'without a status'}.`, true);
          }
+         host.assertToolsReached();
       } finally {
          input.signal.removeEventListener('abort', stop);
          this.#active.delete(tracked);
          await restoreProjectConfig(projectVibeDir, projectConfigPath, hadVibeDir, priorConfig);
+         await rm(exportDirectory, { recursive: true, force: true }).catch(() => undefined);
          await host.close();
       }
-      return { text, sessionId: sessionId || input.envelope.runId };
+      return { text: lastMessage.trim() !== '' ? lastMessage : text, sessionId: sessionId || input.envelope.runId };
    }
 
    /**
     * Writes `.vibe/config.toml` into the run's checkout so Vibe (with --trust)
     * loads Berry's MCP server. The file is removed when the run ends.
     */
-   async #writeProjectConfig(dir: string, path: string, socketPath: string): Promise<void> {
+   async #writeProjectConfig(dir: string, path: string, launch: BridgeLaunch): Promise<void> {
       await mkdir(dir, { recursive: true, mode: 0o700 });
       // `command` is the interpreter and `args` follow it, as in argv[1..]:
       // repeating the interpreter here makes node run its own binary as a
       // script, the bridge never starts, and Vibe reports mcp_transport_failed.
-      const launch = bridgeLaunch('line', socketPath);
       const argv = tomlArray(launch.args);
       // Vibe expects [[mcp_servers]] with a `transport` discriminator field.
       // The allowlist is written here as well as passed as flags, so a Vibe
       // build that reads one and not the other still runs only Berry's tools.
       const toml = [
+         // A setting this Vibe does not understand fails the run at startup
+         // instead of being ignored: a release that renamed one of these would
+         // otherwise run with Berry's limits silently gone. The doctor and the
+         // breaker catch the refusal (runtime-doctor.ts, runtime-health.ts).
+         'strict_config = true',
          `enabled_tools = ${tomlArray([...MISTRAL_ENABLED_TOOLS])}`,
          `disabled_tools = ${tomlArray([...MISTRAL_DISABLED_TOOLS])}`,
+         // The repository's own Vibe skills: the skill tool is off, so they can
+         // only fail to load (a SKILL.md Vibe rejects) and fill the context.
+         // Berry's skills reach the agent through Berry's tools.
+         'disabled_skills = ["*"]',
          '',
          '[[mcp_servers]]',
          'name = "berry"',
          'transport = "stdio"',
+         // Vibe cancels a tool call after 60s by default; a build or test
+         // through run_command may take Berry's full limit.
+         `tool_timeout_sec = ${BERRY_TOOL_TIMEOUT_SECONDS}`,
          `command = ${tomlString(launch.command)}`,
          `args = ${argv}`,
          '',
@@ -655,6 +680,8 @@ interface ParsedLine {
     * it never saw; without it the run log lists nameless tool results.
     */
    toolName?: string;
+   /** Characters of reasoning in this event, reported as activity. */
+   reasoning?: number;
 }
 
 /**
@@ -730,9 +757,13 @@ export function readEvent(line: string, model: string): ParsedLine | null {
             };
          }
          if (status === 'failed' || status === 'error' || status === 'rejected' || status === 'denied') {
+            const reason = effectFailureReason(state, detail);
             return {
                sessionId, text: '', usage: null, failure: null, toolName: ledgerName,
-               messages: [{ type: 'task.message', message: { kind: 'tool.completed', toolCallId: effectId, succeeded: false } }],
+               messages: [{
+                  type: 'task.message',
+                  message: { kind: 'tool.completed', toolCallId: effectId, succeeded: false, ...(reason ? { error: reason } : {}) },
+               }],
             };
          }
          // running/pending — record the start
@@ -755,7 +786,9 @@ export function readEvent(line: string, model: string): ParsedLine | null {
    }
 
    if (type === 'reasoning') {
-      return null; // thinking — not forwarded as text
+      // Thinking is not forwarded as text; its size is, as activity.
+      const size = typeof record.text === 'string' ? record.text.length : 0;
+      return size > 0 ? { sessionId, text: '', messages: [], usage: null, failure: null, reasoning: size } : null;
    }
 
    // Usage may appear as a top-level event or embedded in the session
@@ -773,6 +806,39 @@ export function readEvent(line: string, model: string): ParsedLine | null {
    }
 
    return null;
+}
+
+/** Why Vibe says an effect failed, wherever this release puts it; never the tool's output. */
+function effectFailureReason(state: Record<string, unknown>, detail: Record<string, unknown>): string | null {
+   const error = state.error;
+   const display = (detail.display ?? {}) as Record<string, unknown>;
+   const candidates = [
+      error && typeof error === 'object' ? (error as Record<string, unknown>).message : error,
+      state.reason,
+      state.statusText,
+      display.statusText,
+   ];
+   for (const candidate of candidates) {
+      if (typeof candidate === 'string' && candidate.trim() !== '') return redact(candidate.trim()).slice(0, 300);
+   }
+   return null;
+}
+
+/**
+ * The run's token usage from the export.json Vibe writes on exit
+ * (`--output-dir`): `usage.input_tokens`, `output_tokens`,
+ * `cached_input_tokens`. Null when Vibe wrote none or this release names
+ * them otherwise; Berry then records no usage rather than a wrong one.
+ */
+export async function readVibeExport(directory: string, model: string): Promise<LifecycleEvent | null> {
+   try {
+      const parsed = JSON.parse(await readFile(join(directory, 'export.json'), 'utf8')) as Record<string, unknown>;
+      const event = usageEvent(parsed.usage, model);
+      if (!event || event.type !== 'task.usage') return event;
+      return { ...event, usage: { ...event.usage, eventId: 'vibe-export' } };
+   } catch {
+      return null;
+   }
 }
 
 function usageEvent(value: unknown, model: string): LifecycleEvent | null {

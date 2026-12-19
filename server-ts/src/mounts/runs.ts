@@ -13,6 +13,7 @@ import { Forbidden, NotFound } from '../identity/errors.ts';
 import type { IssueRepository } from '../core/issues.ts';
 import type { BoardRepository } from '../core/boards.ts';
 import { restartTask } from '../runs/continuation.ts';
+import { queuePosition } from '../runs/queue-position.ts';
 import { RunTerminal, type Run, type RunLedger } from '../runs/ledger.ts';
 import type { Sql } from '../db/pool.ts';
 import {
@@ -71,6 +72,13 @@ export function runMounts(options: RunOptions): Mount[] {
       const run = await load(context.req.param('runId'));
       await authorize(context, run, 'product.read');
       return json(serializeRun(run));
+   });
+
+   /** Where a queued run stands in line (runs/queue-position.ts). */
+   route.get('/:runId/queue', async (context) => {
+      const run = await load(context.req.param('runId'));
+      await authorize(context, run, 'product.read');
+      return json(await queuePosition(options.sql, run.id));
    });
 
    /**

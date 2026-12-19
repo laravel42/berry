@@ -3,6 +3,17 @@ import type { IssueMutationEvent, IssueRepository } from '../core/issues.ts';
 import { canUseAgent } from './access.ts';
 import { parseMentions } from './mentions.ts';
 import type { EnqueueTask } from './seams.ts';
+import { scheduleMention } from '../runs/followups.ts';
+import { ActiveRunExists } from '../runs/repository.ts';
+
+/** Queues the comment's request behind the task's active run. False when no run holds the task. */
+async function deferToActiveRun(sql: Sql, issueId: string, agentId: string, prompt: string): Promise<boolean> {
+   const [row] = await sql`SELECT active_run_id FROM issues WHERE id = ${issueId}`;
+   const activeRunId = row?.active_run_id as string | null | undefined;
+   if (!activeRunId) return false;
+   await scheduleMention(sql, activeRunId, agentId, prompt);
+   return true;
+}
 
 /**
  * Which agents a person's comment starts, and starting them exactly once.
@@ -97,7 +108,8 @@ export async function fireCommentTriggers(
              WHERE comment_id = ${input.commentId} AND agent_id = ${target.agentId}`;
          throw error;
       };
-      const { runId } = await enqueue(sql, {
+      const prompt = triggerPrompt({ reason: target.reason, author: authorName, commentId: input.commentId, body: input.body });
+      const queued = await enqueue(sql, {
          workspaceId: input.workspaceId,
          agentId: target.agentId,
          issueId: input.issueId,
@@ -107,8 +119,17 @@ export async function fireCommentTriggers(
          // The commenter is knowable here, so a task the agent files while
          // answering is attributed to them rather than to nobody.
          requestedBy: input.authorId,
-         prompt: triggerPrompt({ reason: target.reason, author: authorName, commentId: input.commentId, body: input.body }),
-      }).catch(release);
+         prompt,
+      }).catch(async (error: unknown) => {
+         // The task is being worked right now. The comment used to be
+         // dropped here (logged as an error, never acted on); it now waits
+         // as a follow-up of the run in progress, which queues it the moment
+         // that run ends (runs/followups.ts).
+         if (error instanceof ActiveRunExists && (await deferToActiveRun(sql, input.issueId, target.agentId, prompt))) return null;
+         return release(error);
+      });
+      if (!queued) continue;
+      const { runId } = queued;
       await sql`
          UPDATE comment_run_triggers SET run_id = ${runId}
           WHERE comment_id = ${input.commentId} AND agent_id = ${target.agentId}`;

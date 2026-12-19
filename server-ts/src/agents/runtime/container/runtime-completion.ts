@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import type { TaskEnvelope } from '../../../runtime/envelope.ts';
 import type { RuntimeAdapterRegistry } from '../adapters/registry.ts';
 import { RuntimeAdapterError } from '../adapters/types.ts';
+import { recordedRuntimeFailure } from '../failure-class.ts';
 import { schemaHasRead } from '../tool-note.ts';
 import { MAX_SUMMARY_BYTES } from '../result-text.ts';
 import { truncateUtf8 } from '../utf8.ts';
@@ -84,7 +85,7 @@ export async function runRuntimeCompletion(
    } catch (error) {
       const failure =
          error instanceof RuntimeAdapterError
-            ? { code: error.code, message: error.message, retryable: error.retryable }
+            ? await recordedRuntimeFailure({ code: error.code, message: error.message, retryable: error.retryable }, adapter)
             : {
                  code: 'RUNTIME_FAULT',
                  message: error instanceof Error ? error.message : 'The runtime failed.',

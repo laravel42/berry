@@ -6,6 +6,7 @@ import { describe, test } from 'node:test';
 import { CODEX_CLI_LOGIN, taskEnvelopeSchema, type TaskEnvelope } from '../../../runtime/envelope.ts';
 import { CodexAgentAdapter, catalogWithoutApplyPatch, type CodexChild, type CodexLauncher, type CodexSpawn } from './codex.ts';
 import type { RuntimeCredential } from './types.ts';
+import { listBerryToolsIfOpen } from '../../../test-support/berry-tools-client.ts';
 
 const credential: RuntimeCredential = {
    type: 'oauth',
@@ -45,6 +46,7 @@ class ScriptedChild implements CodexChild {
    }
 
    async *lines(): AsyncIterable<string> {
+      await listBerryToolsIfOpen();
       for (;;) {
          const line = this.#queue.shift();
          if (line !== undefined) {

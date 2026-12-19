@@ -21,6 +21,7 @@ import {
    type GrokSpawn,
 } from './grok.ts';
 import type { RuntimeCredential } from './types.ts';
+import { listBerryToolsIfOpen } from '../../../test-support/berry-tools-client.ts';
 
 const credential: RuntimeCredential = {
    type: 'oauth',
@@ -60,6 +61,7 @@ class ScriptedChild implements GrokChild {
    }
 
    async *lines(): AsyncIterable<string> {
+      await listBerryToolsIfOpen();
       for (;;) {
          const line = this.#queue.shift();
          if (line !== undefined) {

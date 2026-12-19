@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
@@ -14,6 +14,7 @@ import {
    type MistralSpawn,
 } from './mistral.ts';
 import { RuntimeAdapterError, type RuntimeCredential } from './types.ts';
+import { listBerryToolsIfOpen } from '../../../test-support/berry-tools-client.ts';
 
 const credential: RuntimeCredential = { type: 'oauth', token: MISTRAL_CLI_LOGIN, accountId: null, accountName: null };
 
@@ -52,12 +53,13 @@ function envelope(): TaskEnvelope {
 }
 
 /** A Vibe process that prints `lines` and exits; `onSpawn` sees the spawn before it runs. */
-function scripted(lines: string[], onSpawn: (spec: MistralSpawn) => Promise<void> | void) {
+function scripted(lines: string[], onSpawn: (spec: MistralSpawn) => Promise<void> | void, listsTools = true) {
    let killed = false;
    const launch = (spec: MistralSpawn): MistralChild => {
       const ready = Promise.resolve(onSpawn(spec));
       return {
          async *lines() {
+            if (listsTools) await listBerryToolsIfOpen();
             await ready;
             for (const line of lines) {
                if (killed) return;
@@ -74,6 +76,38 @@ function scripted(lines: string[], onSpawn: (spec: MistralSpawn) => Promise<void
 }
 
 describe('Mistral Vibe adapter', () => {
+   test('a run whose CLI never loaded Berry’s tools fails, even when it reports success', async () => {
+      // 2026-12-18: Vibe could not start Berry's MCP server, worked without
+      // it, printed an answer and exited 0. The run must not succeed.
+      const directory = await mkdtemp(join(tmpdir(), 'berry-vibe-run-'));
+      const child = scripted(
+         [JSON.stringify({ type: 'message', role: 'assistant', content: [{ type: 'text', text: 'Done.' }] })],
+         () => undefined,
+         false
+      );
+      const adapter = new MistralAgentAdapter({ launcher: child.launch });
+      try {
+         await assert.rejects(
+            adapter.start({
+               envelope: envelope(),
+               credential,
+               workingDirectory: directory,
+               stateDirectory: join(directory, 'state'),
+               tools: [],
+               emit: () => undefined,
+               signal: new AbortController().signal,
+            }),
+            (error: unknown) =>
+               error instanceof RuntimeAdapterError &&
+               error.code === 'RUNTIME_ERROR' &&
+               error.retryable &&
+               /Mistral Vibe finished without loading Berry's tools/.test(error.message)
+         );
+      } finally {
+         await rm(directory, { recursive: true, force: true });
+      }
+   });
+
    test('enables only Berry’s MCP tools, by flag and in the project config', async () => {
       const directory = await mkdtemp(join(tmpdir(), 'berry-vibe-run-'));
       let args: string[] = [];
@@ -220,5 +254,39 @@ describe('Mistral Vibe tool names in the run log', () => {
          'devstral'
       );
       assert.equal(flat?.toolName, 'run_command');
+   });
+});
+
+describe('Mistral Vibe run results', () => {
+   test('the result is the last message; usage comes from export.json; reasoning counts as activity', async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'berry-vibe-run-'));
+      const say = (text: string) => JSON.stringify({ type: 'message', role: 'assistant', content: [{ type: 'text', text }] });
+      const child = scripted(
+         [say('I’ll start by checking the repository.'), JSON.stringify({ type: 'reasoning', text: 'thinking hard' }), say('All done: tests pass.')],
+         async (spec) => {
+            const out = spec.args[spec.args.indexOf('--output-dir') + 1]!;
+            await mkdir(out, { recursive: true });
+            await writeFile(join(out, 'export.json'), JSON.stringify({ usage: { input_tokens: 7712, output_tokens: 23, cached_input_tokens: 1536 } }));
+         }
+      );
+      const events: unknown[] = [];
+      const adapter = new MistralAgentAdapter({ launcher: child.launch });
+      try {
+         const result = await adapter.start({
+            envelope: envelope(),
+            credential,
+            workingDirectory: directory,
+            stateDirectory: join(directory, 'state'),
+            tools: [],
+            emit: (event) => events.push(event),
+            signal: new AbortController().signal,
+         });
+         assert.equal(result.text, 'All done: tests pass.');
+         const usage = events.find((event) => (event as { type: string }).type === 'task.usage') as { usage: { inputTokens: number; outputTokens: number; cacheReadTokens: number } } | undefined;
+         assert.deepEqual(usage && [usage.usage.inputTokens, usage.usage.outputTokens, usage.usage.cacheReadTokens], [7712, 23, 1536]);
+         assert.ok(events.some((event) => (event as { message?: { kind?: string } }).message?.kind === 'thinking'));
+      } finally {
+         await rm(directory, { recursive: true, force: true });
+      }
    });
 });

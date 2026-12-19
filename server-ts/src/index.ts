@@ -170,6 +170,7 @@ import { GitHubClient } from './integrations/github.ts';
 import { AgentRepository } from './agents/repository.ts';
 import type { ModelSource } from './agents/catalog.ts';
 import { createLogger } from './observability/log.ts';
+import { startRuntimeDoctorMonitor } from './runtime/runtime-doctor.ts';
 import { AgentCoreRunMemory, nullRunMemory } from './agentcore/memory.ts';
 import { registerMilestoneTool } from './runtime/agent-tools/milestone-tool.ts';
 import { agentToolMounts } from './runtime/agent-tools/mount.ts';
@@ -177,7 +178,7 @@ import { agentCoreTransport } from './runtime/agentcore-transport.ts';
 import { EnvelopeBuilder } from './runtime/envelope-builder.ts';
 import { AI_RUNTIME_IDS, awsRegion, isApiTokenRuntime, takesBaseUrl, takesRegion } from './runtime/ai-runtime-catalog.ts';
 import { lmStudioBaseUrl } from './runtime/lmstudio-endpoint.ts';
-import { CLAUDE_CLI_LOGIN, CODEX_CLI_LOGIN, CURSOR_CLI_LOGIN, GROK_CLI_LOGIN, KIMI_CLI_LOGIN, KIRO_CLI_LOGIN, LMSTUDIO_NO_TOKEN, MISTRAL_CLI_LOGIN, QODER_CLI_LOGIN, type RuntimeControlRequest } from './runtime/envelope.ts';
+import { CLAUDE_CLI_LOGIN, CODEX_CLI_LOGIN, CURSOR_CLI_LOGIN, GROK_CLI_LOGIN, KIMI_CLI_LOGIN, KIRO_CLI_LOGIN, LMSTUDIO_NO_TOKEN, MISTRAL_CLI_LOGIN, QODER_CLI_LOGIN, type RuntimeControlRequest, type RuntimeControlResponse } from './runtime/envelope.ts';
 import { httpTransport } from './runtime/http-transport.ts';
 import { awsMicrovmApi, microvmHealth, microvmTransport, postgresMicrovmSessions } from './runtime/microvm-transport.ts';
 import { RuntimeTaskExecutor, type UsageRecorder, resolveTarget } from './runtime/task-executor.ts';
@@ -1329,6 +1330,31 @@ registry.registerAll(agentToolMounts({ sql, storage, issues, projects,
         }
       : null,
 }));
+/**
+ * Adapter control operations (availability, login, models, doctor): the
+ * workstation CLIs on this machine, anything else in the runtime image.
+ */
+const runtimeControl = (request: RuntimeControlRequest, signal?: AbortSignal): Promise<RuntimeControlResponse> => {
+   if (
+      request.runtimeId === 'kiro' ||
+      request.runtimeId === 'claude' ||
+      request.runtimeId === 'codex' ||
+      request.runtimeId === 'cursor' ||
+      request.runtimeId === 'kimi' ||
+      request.runtimeId === 'grok' ||
+      request.runtimeId === 'qoder' ||
+      request.runtimeId === 'mistral'
+   ) {
+      return kiroOnWorkstation.control(request, signal ?? AbortSignal.timeout(120_000));
+   }
+   const control = transport.control;
+   if (!defaultTarget || !control) throw new Error('runtime control is unavailable');
+   return control({
+      target: defaultTarget,
+      request,
+      signal: signal ?? AbortSignal.timeout(30_000),
+   });
+};
 const agentCore = config.agentCore;
 registry.registerAll(
    runtimeMounts({
@@ -1336,27 +1362,7 @@ registry.registerAll(
       sql,
       sealer: config.integrationKey ? sealerFromKey(config.integrationKey) : null,
       cancelRun: cancelPersonalRuntimeRun,
-      runtimeControl: (request: RuntimeControlRequest, signal) => {
-         if (
-            request.runtimeId === 'kiro' ||
-            request.runtimeId === 'claude' ||
-            request.runtimeId === 'codex' ||
-            request.runtimeId === 'cursor' ||
-            request.runtimeId === 'kimi' ||
-            request.runtimeId === 'grok' ||
-            request.runtimeId === 'qoder' ||
-            request.runtimeId === 'mistral'
-         ) {
-            return kiroOnWorkstation.control(request, signal ?? AbortSignal.timeout(120_000));
-         }
-         const control = transport.control;
-         if (!defaultTarget || !control) throw new Error('runtime control is unavailable');
-         return control({
-            target: defaultTarget,
-            request,
-            signal: signal ?? AbortSignal.timeout(30_000),
-         });
-      },
+      runtimeControl,
       defaultTarget,
       hosts: runtimeHosts,
       health: async (target) => {
@@ -1688,6 +1694,16 @@ const dispatcher = new Dispatcher({
 });
 dispatcher.start();
 
+// The canary: doctors each connected AI runtime daily and when its CLI version
+// changes, so a CLI release that breaks Berry pauses the runtime before tasks
+// reach it (runtime/runtime-doctor.ts).
+const stopRuntimeDoctor = startRuntimeDoctorMonitor({
+   sql,
+   runtimeControl,
+   sealer: config.integrationKey ? sealerFromKey(config.integrationKey) : null,
+   log: logger,
+});
+
 // Run streams read the moment their run's events commit, through one shared
 // LISTEN, instead of each polling the database eight times a second.
 const stopRunEventListener = listenForRunEvents(sql, {
@@ -1848,6 +1864,7 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
          // mid-flight is reclaimed from its lease rather than recorded from a
          // process that is on its way out.
          void Promise.all([
+            Promise.resolve(stopRuntimeDoctor()),
             dispatcher ? dispatcher.stop() : Promise.resolve(),
             stopRunEventListener.then((stop) => stop()).catch(() => undefined),
             followupWorker ? followupWorker.stop() : Promise.resolve(),

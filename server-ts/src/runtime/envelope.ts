@@ -333,9 +333,11 @@ export const runtimeControlRequestSchema = z
       control: z
          .object({
             runtimeSessionId: z.string().min(33).max(100).regex(/^[A-Za-z0-9_-]+$/),
-            operation: z.enum(['availability', 'connection', 'models']),
+            operation: z.enum(['availability', 'connection', 'models', 'doctor']),
             runtimeId: z.string().min(1).max(64),
             credential: runtimeCredentialSchema.nullable(),
+            /** `doctor` only: the model to check with; absent uses the CLI's default. */
+            model: z.string().min(1).max(300).nullable().optional(),
          })
          .strict(),
    })
@@ -374,6 +376,10 @@ export const runtimeControlResponseSchema = z.discriminatedUnion('ok', [
          })
          .optional(),
       models: z.array(runtimeControlModelSchema).optional(),
+      /** `doctor`: whether one real run of the CLI reached and called a Berry tool. */
+      doctor: z
+         .object({ passed: z.boolean(), message: z.string().nullable(), version: z.string().nullable() })
+         .optional(),
    }),
    z.object({
       ok: z.literal(false),

@@ -10,7 +10,7 @@ import { KiroAcpClient, classifyKiroText, redactSecret, spawnKiroProcess, type K
 import { acpToolName, ledgerToolName } from '../runtime-aliases.ts';
 import { logRuntimePrompt } from '../prompt-log.ts';
 import { runtimeToolNote, runtimeTurnNoteFor } from '../tool-note.ts';
-import { BerryMcpHost, bridgeLaunch } from './kiro-mcp.ts';
+import { startBerryTools, type BridgeLaunch } from './kiro-mcp.ts';
 import type {
    AgentProcessAdapter,
    AgentProcessResult,
@@ -239,11 +239,14 @@ export class KiroAgentAdapter implements AgentProcessAdapter {
          onPermission: (params: unknown) => selectKiroPermission(params, allowed),
       };
       const socketPath = kiroMcpSocketPath();
-      const host = new BerryMcpHost(socketPath, sessionTools, input.workingDirectory, input.signal);
-      await host.listen();
-      await host.verifyBridge(bridgeLaunch('line', socketPath), 'Kiro CLI').catch(async (cause: unknown) => {
-         await host.close();
-         throw cause;
+      const host = await startBerryTools({
+         runtimeName: 'Kiro CLI',
+         bridge: 'line',
+         socketPath,
+         tools: sessionTools,
+         workingDirectory: input.workingDirectory,
+         signal: input.signal,
+         heartbeat: () => input.emit({ type: 'task.progress' }),
       });
       const client = await this.#open(input.stateDirectory, handlers);
       let sessionId = '';
@@ -256,7 +259,7 @@ export class KiroAgentAdapter implements AgentProcessAdapter {
       try {
          await client.request('initialize', initializeParams(), HANDSHAKE_MS);
          host.superviseConnection('Kiro CLI', abort);
-         const mcpServers = [berryMcpServer(socketPath)];
+         const mcpServers = [berryMcpServer(host.launch)];
          const saved = await readSessionId(input.stateDirectory);
          const loaded = saved
             ? await client
@@ -338,6 +341,7 @@ export class KiroAgentAdapter implements AgentProcessAdapter {
                false
             );
          }
+         host.assertToolsReached();
          return { text: textOf(normalization), sessionId };
       } catch (cause) {
          host.throwIfToolsUnreachable();
@@ -511,10 +515,10 @@ export function kiroCallAllowed(params: unknown, allowed: ReadonlySet<string>): 
    return allowed.has(identity.toolName);
 }
 
-function berryMcpServer(socketPath: string): unknown {
+function berryMcpServer(launch: BridgeLaunch): unknown {
    return {
       name: 'berry',
-      ...bridgeLaunch('line', socketPath),
+      ...launch,
       env: [],
    };
 }

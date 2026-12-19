@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { after, afterEach, before, describe, test } from 'node:test';
 import { closeDatabase, openDatabase, type Sql } from '../db/pool.ts';
 import { cleanupFixture, createIssue, seedFixture, type Fixture } from '../runtime/test-fixture.ts';
-import { LIMIT_CODE, continuationInstructions, continuationNote, continuedMessage, continueAfterLimit, recoveryInstructions, restartTask, retryAfterFault, retryNote, runIsStalled, taskCanBeRestarted, taskStillHeld } from './continuation.ts';
+import { LIMIT_CODE, continuationInstructions, continuationNote, continuedMessage, continueAfterLimit, recoveryInstructions, restartTask, retryAfterFault, retryBudgetLeft, retryNote, runIsStalled, taskCanBeRestarted, taskStillHeld } from './continuation.ts';
 
 const url = process.env.BERRY_TEST_DATABASE_URL;
 
@@ -339,4 +339,28 @@ test('a stall is a retryable failure, or a run that has gone quiet', () => {
    assert.equal(runIsStalled({ status: 'running', retryable: false, lastActivityAt: recent, now }), false);
    assert.equal(runIsStalled({ status: 'queued', retryable: false, lastActivityAt: quiet, now }), false);
    assert.equal(runIsStalled({ status: 'succeeded', retryable: false, lastActivityAt: quiet, now }), false);
+});
+
+describe('retryBudgetLeft', () => {
+   const fault = (code: string) => ({ status: 'failed', failure_code: code, failure_retryable: true });
+   const abandoned = fault('DISPATCH_ABANDONED');
+
+   test('a first real fault is retried, a second in a row is not', () => {
+      assert.equal(retryBudgetLeft([], 'RUNTIME_ERROR'), true);
+      assert.equal(retryBudgetLeft([fault('RUNTIME_ERROR')], 'RUNTIME_ERROR'), false);
+   });
+
+   test('Berry restarting under a run does not spend the task’s retry', () => {
+      assert.equal(retryBudgetLeft([abandoned, abandoned], 'RUNTIME_ERROR'), true);
+      assert.equal(retryBudgetLeft([fault('RUNTIME_ERROR')], 'DISPATCH_ABANDONED'), true);
+   });
+
+   test('restarts have their own limit', () => {
+      assert.equal(retryBudgetLeft([abandoned, abandoned], 'DISPATCH_ABANDONED'), true);
+      assert.equal(retryBudgetLeft([abandoned, abandoned, abandoned], 'DISPATCH_ABANDONED'), false);
+   });
+
+   test('a success in between starts the count again', () => {
+      assert.equal(retryBudgetLeft([{ status: 'succeeded' }, fault('RUNTIME_ERROR')], 'RUNTIME_ERROR'), true);
+   });
 });

@@ -184,6 +184,8 @@ export const EMPTIED_TABLES: readonly string[] = [
    'integration_webhook_deliveries',
    'integration_connections',
    'ai_runtime_preferences',
+   // A runtime's breaker and doctor results go with its connections.
+   'ai_runtime_health',
    'ai_runtime_connections',
    'github_pull_request_links',
    'github_pull_requests',

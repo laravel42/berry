@@ -9,7 +9,7 @@ import type { LifecycleEvent } from '../../../runtime/lifecycle.ts';
 import { ledgerToolName } from '../runtime-aliases.ts';
 import { logRuntimePrompt } from '../prompt-log.ts';
 import { runtimeTurnNoteFor } from '../tool-note.ts';
-import { BerryMcpHost, bridgeLaunch } from './kiro-mcp.ts';
+import { BERRY_TOOL_TIMEOUT_SECONDS, startBerryTools } from './kiro-mcp.ts';
 import {
    RuntimeAdapterError,
    type AgentProcessAdapter,
@@ -221,11 +221,14 @@ export class CodexAgentAdapter implements AgentProcessAdapter {
       await chmod(input.stateDirectory, 0o700);
       const socketPath = join(process.platform === 'win32' ? tmpdir() : '/tmp', `berry-codex-${randomBytes(8).toString('hex')}.sock`);
       const catalog = await this.#catalogWithoutApplyPatch(input.stateDirectory);
-      const host = new BerryMcpHost(socketPath, input.tools, input.workingDirectory, input.signal);
-      await host.listen();
-      await host.verifyBridge(bridgeLaunch('framed', socketPath), 'Codex CLI').catch(async (cause: unknown) => {
-         await host.close();
-         throw cause;
+      const host = await startBerryTools({
+         runtimeName: 'Codex CLI',
+         bridge: 'framed',
+         socketPath,
+         tools: input.tools,
+         workingDirectory: input.workingDirectory,
+         signal: input.signal,
+         heartbeat: () => input.emit({ type: 'task.progress' }),
       });
       const model = runtime.model;
       const args = [
@@ -252,9 +255,13 @@ export class CodexAgentAdapter implements AgentProcessAdapter {
          '--config',
          `model_catalog_json=${tomlString(catalog)}`,
          '--config',
-         `mcp_servers.berry.command=${tomlString(bridgeLaunch('framed', socketPath).command)}`,
+         `mcp_servers.berry.command=${tomlString(host.launch.command)}`,
          '--config',
-         `mcp_servers.berry.args=${tomlArray(bridgeLaunch('framed', socketPath).args)}`,
+         `mcp_servers.berry.args=${tomlArray(host.launch.args)}`,
+         // Codex cancels an MCP call after 60s by default; a build or test
+         // through run_command may take Berry's full limit.
+         '--config',
+         `mcp_servers.berry.tool_timeout_sec=${BERRY_TOOL_TIMEOUT_SECONDS}`,
          // `codex exec` asks for nothing, so an MCP call is refused unless
          // the server is pre-approved.
          '--config',
@@ -300,6 +307,7 @@ export class CodexAgentAdapter implements AgentProcessAdapter {
          if (exit.code !== 0 && text === '') {
             throw new RuntimeAdapterError('RUNTIME_ERROR', exit.stderr || `Codex CLI exited ${exit.code ?? 'without a status'}.`, true);
          }
+         host.assertToolsReached();
       } finally {
          input.signal.removeEventListener('abort', stop);
          this.#active.delete(tracked);

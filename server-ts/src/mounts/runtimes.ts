@@ -23,7 +23,9 @@ import {
 } from '../runtime/ai-runtime-catalog.ts';
 import { computerHost } from '../runtime/computer-host.ts';
 import { LMSTUDIO_DEFAULT_BASE_URL, lmStudioBaseUrl, lmStudioEndpointLabel } from '../runtime/lmstudio-endpoint.ts';
-import { CLAUDE_CLI_LOGIN, CODEX_CLI_LOGIN, CURSOR_CLI_LOGIN, GROK_CLI_LOGIN, KIMI_CLI_LOGIN, KIRO_CLI_LOGIN, MISTRAL_CLI_LOGIN, QODER_CLI_LOGIN } from '../runtime/envelope.ts';
+import { WORKSTATION_CLI_LOGINS } from '../runtime/workstation-cli-logins.ts';
+import { doctorConnection } from '../runtime/runtime-doctor.ts';
+import { listRuntimeHealth } from '../runs/runtime-health.ts';
 import { listKiroAgents } from '../runtime/kiro-agents.ts';
 import {
    AiRuntimeConnectionNotFound,
@@ -31,6 +33,7 @@ import {
    AiRuntimeSelectionError,
    emptyAgentTiers,
    RUNTIME_AGENT_TIERS,
+   type AiRuntimeConnection,
 } from '../runtime/ai-runtimes.ts';
 import {
    RuntimeNotFound,
@@ -55,16 +58,6 @@ import { currentWorkspace, owned, pathId, refuseLockedAgent, resolveScoped, reso
  * reads or forwards its credential store. The token is a non-secret sentinel
  * that marks the run as using that CLI's own login.
  */
-const WORKSTATION_CLI_LOGINS = {
-   claude: { label: 'Claude', token: CLAUDE_CLI_LOGIN, authMethod: 'claude_cli', defaultAccountName: 'Claude' },
-   codex: { label: 'Codex', token: CODEX_CLI_LOGIN, authMethod: 'codex_cli', defaultAccountName: 'ChatGPT' },
-   cursor: { label: 'Cursor', token: CURSOR_CLI_LOGIN, authMethod: 'cursor_cli', defaultAccountName: 'Cursor' },
-   kimi: { label: 'Kimi', token: KIMI_CLI_LOGIN, authMethod: 'kimi_cli', defaultAccountName: 'Kimi Code' },
-   kiro: { label: 'Kiro', token: KIRO_CLI_LOGIN, authMethod: 'kiro_cli', defaultAccountName: 'Kiro' },
-   grok: { label: 'Grok', token: GROK_CLI_LOGIN, authMethod: 'grok_cli', defaultAccountName: 'Grok' },
-   qoder: { label: 'Qoder', token: QODER_CLI_LOGIN, authMethod: 'qoder_cli', defaultAccountName: 'Qoder' },
-   mistral: { label: 'Mistral', token: MISTRAL_CLI_LOGIN, authMethod: 'mistral_cli', defaultAccountName: 'Mistral' },
-} as const;
 
 /** `--version` is quick; the workstation host spawn is the cost. Don't stall Settings. */
 const CLI_PRESENCE_MS = 8_000;
@@ -194,6 +187,29 @@ export function runtimeMounts(options: {
 }): Mount[] {
    const repository = new RuntimeRepository(options.sql, options.sealer);
    const aiRuntimes = new AiRuntimeRepository(options.sql);
+   const doctorDeps = { sql: options.sql, runtimeControl: options.runtimeControl, sealer: options.sealer };
+   /** The doctor's view of a connection: the sealed key is read only for providers that have one. */
+   const doctorTarget = async (workspaceId: string, userId: string, connection: AiRuntimeConnection) => ({
+      id: connection.id,
+      workspaceId,
+      runtimeId: connection.runtimeId,
+      accountId: connection.accountId,
+      accountName: connection.accountName,
+      metadata: connection.metadata,
+      sealed: isApiTokenRuntime(connection.runtimeId)
+         ? await aiRuntimes.sealedCredential(workspaceId, userId, connection.runtimeId, connection.id)
+         : null,
+   });
+   /**
+    * A runtime just connected is checked once for real, in the background:
+    * the connect answers at once, and a runtime that cannot do Berry's work
+    * is paused before its first task instead of failing it.
+    */
+   const doctorInBackground = (workspaceId: string, userId: string, connection: AiRuntimeConnection) => {
+      void doctorTarget(workspaceId, userId, connection)
+         .then((target) => doctorConnection(doctorDeps, target))
+         .catch(() => undefined);
+   };
    const route = new Hono<{ Variables: AuthVariables }>();
    route.use('*', requireSession(options.sessions));
 
@@ -335,11 +351,17 @@ export function runtimeMounts(options: {
          }
       }
       const byRuntime = new Map(connections.map((connection) => [connection.runtimeId, connection]));
-      const presence = await probeWorkstationCliPresence(options.runtimeControl);
+      const [presence, health] = await Promise.all([
+         probeWorkstationCliPresence(options.runtimeControl),
+         listRuntimeHealth(options.sql, workspaceId),
+      ]);
+      const healthByRuntime = new Map(health.map((entry) => [entry.runtimeKey, entry]));
       return json({
          nodes: aiRuntimes.catalog().map((definition) => ({
             ...withWorkstationCliPresence(definition, presence.get(definition.id)),
             connection: byRuntime.get(definition.id) ?? null,
+            // Whether Berry has paused this runtime, and its last doctor check.
+            health: healthByRuntime.get(definition.id) ?? null,
          })),
          preference,
       });
@@ -348,7 +370,11 @@ export function runtimeMounts(options: {
    route.get('/connections', async (context) => {
       const user = context.get('user');
       const workspaceId = await scope(user.id, user.currentWorkspaceId, false);
-      return json({ nodes: await aiRuntimes.listConnections(workspaceId, user.id) });
+      const [nodes, health] = await Promise.all([
+         aiRuntimes.listConnections(workspaceId, user.id),
+         listRuntimeHealth(options.sql, workspaceId),
+      ]);
+      return json({ nodes, health });
    });
 
    route.post('/connections/:runtimeId', async (context) => {
@@ -398,6 +424,7 @@ export function runtimeMounts(options: {
             })
             .catch(aiError);
          await cancelRuns(connected.replacedActiveRunIds);
+         doctorInBackground(workspaceId, user.id, connected.connection);
          return json(connected.connection, 201);
       }
       if (takesBaseUrl(runtimeId)) {
@@ -439,6 +466,7 @@ export function runtimeMounts(options: {
             })
             .catch(aiError);
          await cancelRuns(connected.replacedActiveRunIds);
+         doctorInBackground(workspaceId, user.id, connected.connection);
          return json(connected.connection, 201);
       }
       if (isApiTokenRuntime(runtimeId)) {
@@ -470,6 +498,7 @@ export function runtimeMounts(options: {
             })
             .catch(aiError);
          await cancelRuns(connected.replacedActiveRunIds);
+         doctorInBackground(workspaceId, user.id, connected.connection);
          return json(connected.connection, 201);
       }
       const host = body.host === undefined ? 'localhost' : computerHost(body.host);
@@ -545,6 +574,7 @@ export function runtimeMounts(options: {
             })
             .catch(aiError);
          await cancelRuns(connected.replacedActiveRunIds);
+         doctorInBackground(workspaceId, user.id, connected.connection);
          return json(connected.connection, 201);
       }
       throw new ApiError(
@@ -684,6 +714,25 @@ export function runtimeMounts(options: {
             .savePreference(workspaceId, user.id, { runtimeId, modelId: body.modelId })
             .catch(aiError)
       );
+   });
+
+   /**
+    * Checks the runtime for real now (runtime-doctor.ts) and answers with the
+    * result. A pass resumes a paused runtime's queued runs.
+    */
+   route.post('/connections/:runtimeId/doctor', async (context) => {
+      const user = context.get('user');
+      const workspaceId = await scope(user.id, user.currentWorkspaceId, false);
+      const runtimeId = aiRuntimeId(context.req.param('runtimeId'));
+      const connection = await aiRuntimes.connection(workspaceId, user.id, runtimeId);
+      if (!connection || connection.status !== 'connected') {
+         throw new ApiError(409, 'AI_RUNTIME_NOT_CONNECTED', `Connect ${runtimeId} before checking it.`);
+      }
+      const preference = await aiRuntimes.preference(workspaceId, user.id);
+      const model = preference.runtimeId === runtimeId ? preference.modelId : null;
+      const outcome = await doctorConnection(doctorDeps, await doctorTarget(workspaceId, user.id, connection), model);
+      const health = (await listRuntimeHealth(options.sql, workspaceId)).find((entry) => entry.runtimeKey === runtimeId) ?? null;
+      return json({ ...outcome, health });
    });
 
    route.get('/connections/:runtimeId/models', async (context) => {

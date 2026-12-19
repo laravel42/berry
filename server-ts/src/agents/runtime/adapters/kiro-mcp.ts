@@ -1,10 +1,11 @@
 import { spawn } from 'node:child_process';
-import { chmod, readFile, rm } from 'node:fs/promises';
-import { createServer, type Server, type Socket } from 'node:net';
+import { chmod, readdir, readFile, rm } from 'node:fs/promises';
+import { connect as netConnect, createServer, type Server, type Socket } from 'node:net';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import type { Tool, ToolContext } from '@strands-agents/sdk';
-import { WORKDIR_KEY } from '../command-tool.ts';
+import { MAX_COMMAND_TIMEOUT_MINUTES, WORKDIR_KEY } from '../command-tool.ts';
 import { LIST_RUN_TOOLS, RunToolDeclaration } from '../run-tools.ts';
 import { bridgeLogPath } from './mcp-bridge-socket.ts';
 import { RuntimeAdapterError } from './types.ts';
@@ -46,6 +47,95 @@ export function bridgeLaunch(kind: BridgeKind, socketPath: string): BridgeLaunch
 
 const VERIFY_TIMEOUT_MS = 10_000;
 
+/**
+ * How long a CLI must let one Berry tool call run. Berry's own limit is
+ * run_command's longest (30 minutes); the CLI's must sit past it, or the CLI
+ * cancels a legitimate build or test first. Vibe and Codex default to 60
+ * seconds: on 2026-12-19 test runs were cut off at exactly one minute.
+ */
+export const BERRY_TOOL_TIMEOUT_SECONDS = (MAX_COMMAND_TIMEOUT_MINUTES + 1) * 60;
+
+let sweptStaleSockets: Promise<void> | null = null;
+
+/**
+ * Removes tool sockets (and their bridge logs) that no process serves any
+ * more: a run killed with its process never closed its host, and the files
+ * piled up in /tmp. A socket is stale when connecting to it is refused; a
+ * live one, from another run, is left alone. Once per process.
+ */
+async function sweepStaleSockets(directory: string): Promise<void> {
+   const names = await readdir(directory).catch(() => [] as string[]);
+   const sockets = names.filter((name) => /^berry-[\w-]+\.sock$/.test(name)).map((name) => join(directory, name));
+   await Promise.all(
+      sockets.map(async (path) => {
+         if (LIVE_SOCKETS.has(path)) return;
+         const refused = await new Promise<boolean>((resolve) => {
+            const probe = netConnect(path);
+            probe.once('connect', () => {
+               probe.destroy();
+               resolve(false);
+            });
+            probe.once('error', (error: NodeJS.ErrnoException) => resolve(error.code === 'ECONNREFUSED' || error.code === 'ENOENT'));
+         });
+         if (!refused) return;
+         await rm(path, { force: true });
+         await rm(bridgeLogPath(path), { force: true });
+      })
+   );
+}
+
+/** Sockets of the hosts open in this process. Read by test fakes that stand in for a CLI. */
+const LIVE_SOCKETS = new Set<string>();
+
+/** The sockets of the tool hosts open now, for a test fake that acts as the CLI. */
+export function liveToolSockets(): string[] {
+   return [...LIVE_SOCKETS];
+}
+
+export interface BerryToolsOptions {
+   /** The CLI's name in messages: "Mistral Vibe", "Claude Code". */
+   runtimeName: string;
+   /** Which bridge this CLI speaks to. */
+   bridge: BridgeKind;
+   socketPath: string;
+   tools: Tool[];
+   workingDirectory: string;
+   signal: AbortSignal;
+   /**
+    * Called every 30 seconds while one of Berry's tools runs, so a long
+    * build or test is not mistaken for a dead run (the server fails a run
+    * whose stream is silent for five minutes). Adapters emit `task.progress`.
+    */
+   heartbeat: () => void;
+}
+
+/** How often a running tool call says the run is alive. */
+const TOOL_HEARTBEAT_MS = 30_000;
+
+/**
+ * How every agent CLI adapter starts Berry's tools; a test refuses an
+ * adapter that builds its own host or bridge command. The host is listening
+ * and the bridge command line has answered once (`verifyBridge`) before it
+ * returns, so a CLI is never started with a server it cannot run. Write
+ * `host.launch` into the CLI's MCP config, then once the CLI is running
+ * call `superviseConnection`, and when it ends `assertToolsReached`.
+ */
+export async function startBerryTools(options: BerryToolsOptions): Promise<BerryMcpHost> {
+   sweptStaleSockets ??= sweepStaleSockets(dirname(options.socketPath)).catch(() => undefined);
+   const host = new BerryMcpHost(options.socketPath, options.tools, options.workingDirectory, options.signal);
+   await host.listen();
+   try {
+      await host.verifyBridge(host.launchFor(options.bridge), options.runtimeName);
+   } catch (cause) {
+      await host.close();
+      throw cause;
+   }
+   host.runtimeName = options.runtimeName;
+   host.launch = host.launchFor(options.bridge);
+   host.heartbeat = options.heartbeat;
+   return host;
+}
+
 function connectTimeout(): number {
    const configured = Number(process.env.BERRY_MCP_CONNECT_TIMEOUT_MS);
    return Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_CONNECT_TIMEOUT_MS;
@@ -66,6 +156,12 @@ export class BerryMcpHost {
    #listed = false;
    #unreachable: string | null = null;
    #watch: { timer: NodeJS.Timeout; poll: NodeJS.Timeout } | null = null;
+   /** Set by `startBerryTools`: the CLI's name, for messages. */
+   runtimeName = 'The CLI';
+   /** Set by `startBerryTools`: called while a tool call runs. */
+   heartbeat: () => void = () => undefined;
+   /** Set by `startBerryTools`: the bridge command to write into the CLI's MCP config. */
+   launch: BridgeLaunch = { command: process.execPath, args: [] };
 
    constructor(socketPath: string, tools: Tool[], workingDirectory: string, signal: AbortSignal) {
       this.#socketPath = socketPath;
@@ -78,7 +174,13 @@ export class BerryMcpHost {
       });
    }
 
+   /** The bridge command line for this host's socket. */
+   launchFor(kind: BridgeKind): BridgeLaunch {
+      return bridgeLaunch(kind, this.#socketPath);
+   }
+
    listen(): Promise<void> {
+      LIVE_SOCKETS.add(this.#socketPath);
       return new Promise((resolve, reject) => {
          let retried = false;
          const onError = (error: NodeJS.ErrnoException) => {
@@ -103,6 +205,7 @@ export class BerryMcpHost {
 
    async close(): Promise<void> {
       this.#stopWatching();
+      LIVE_SOCKETS.delete(this.#socketPath);
       await new Promise<void>((resolve) => this.#server.close(() => resolve()));
       await rm(this.#socketPath, { force: true });
       await rm(bridgeLogPath(this.#socketPath), { force: true });
@@ -201,6 +304,25 @@ export class BerryMcpHost {
       if (this.#unreachable !== null) throw new RuntimeAdapterError('RUNTIME_ERROR', this.#unreachable, true);
    }
 
+   /**
+    * Call when the CLI finished its work without an error of its own. A CLI
+    * that never listed Berry's tools ran without them, whatever it says: it
+    * did not read Berry's MCP config (a new config format, a flag it
+    * dropped), or the server failed in a way it did not report. The work it
+    * reports is not trusted, and the run fails instead of succeeding.
+    */
+   assertToolsReached(): void {
+      this.throwIfToolsUnreachable();
+      if (this.#listed) return;
+      this.#stopWatching();
+      throw new RuntimeAdapterError(
+         'RUNTIME_ERROR',
+         `${this.runtimeName} finished without loading Berry's tools, so its work cannot be trusted. ` +
+            `It may not have read Berry's MCP config; update ${this.runtimeName} or report this to Berry, then retry.`,
+         true
+      );
+   }
+
    #stopWatching(): void {
       if (!this.#watch) return;
       clearTimeout(this.#watch.timer);
@@ -284,7 +406,11 @@ export class BerryMcpHost {
             };
          }
          try {
-            const value = await invokeStrandsTool(tool, message.params?.arguments ?? {}, this.#workingDirectory, this.#signal);
+            const beat = setInterval(() => this.heartbeat(), TOOL_HEARTBEAT_MS);
+            beat.unref();
+            const value = await invokeStrandsTool(tool, message.params?.arguments ?? {}, this.#workingDirectory, this.#signal).finally(() =>
+               clearInterval(beat)
+            );
             this.#declaration.note(name);
             return {
                jsonrpc: '2.0',

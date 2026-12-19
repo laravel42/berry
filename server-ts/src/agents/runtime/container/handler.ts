@@ -65,6 +65,8 @@ import {
 import { writeSkills } from '../skill-files.ts';
 import type { RuntimeAdapterRegistry } from '../adapters/registry.ts';
 import { RuntimeAdapterError } from '../adapters/types.ts';
+import { recordedRuntimeFailure } from '../failure-class.ts';
+import { RunGuard } from './run-guard.ts';
 
 /**
  * One task envelope, worked to a terminal lifecycle event.
@@ -188,11 +190,27 @@ export async function handleInvocation(
    caller?: AbortSignal
 ): Promise<void> {
    let ended = false;
+   // Stops a run that keeps failing its tool calls, and refuses a task run's
+   // success when it never completed one (run-guard.ts). Its signal joins the
+   // caller's, so a stopped run's work is aborted like a cancelled one, and
+   // the end the run then reports is replaced with the guard's reason.
+   const guard = new RunGuard(envelope);
    const say: Emit = (event) => {
       if (ended) return;
-      if (event.type === 'task.completed' || event.type === 'task.failed') ended = true;
-      emit(event);
+      const sent = guard.observe(event);
+      if (sent.type === 'task.completed' || sent.type === 'task.failed') ended = true;
+      emit(sent);
    };
+   const stop = caller ? AbortSignal.any([caller, guard.signal]) : guard.signal;
+   try {
+      await route(envelope, say, deps, stop);
+   } finally {
+      const verdict = guard.verdict;
+      if (verdict && !ended) say({ type: 'task.failed', failure: verdict });
+   }
+}
+
+async function route(envelope: TaskEnvelope, say: Emit, deps: HandlerDeps, caller: AbortSignal): Promise<void> {
    if (envelope.kind === 'completion' && envelope.runtime?.executionMode === 'agent_process') {
       await deps.registry
          .exclusive(
@@ -612,7 +630,10 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
       deps.registry.drop(key);
       const failure =
          error instanceof RuntimeAdapterError
-            ? { code: error.code, message: error.message, retryable: error.retryable }
+            ? await recordedRuntimeFailure(
+                 { code: error.code, message: error.message, retryable: error.retryable },
+                 envelope.runtime?.executionMode === 'agent_process' ? (deps.adapters?.agentProcess(envelope.runtime.id) ?? null) : null
+              )
             : error instanceof Error && error.name === 'RemoteToolsUnavailable'
               ? { code: 'BERRY_UNREACHABLE', message: error.message, retryable: true }
               : classify(error);
