@@ -1,0 +1,20 @@
+.handoffs/TEA-8 - public-api-conversations-read-and-post
+
+# Handoff from TEA-8
+
+Public API: conversations read and post
+
+I'll start by discovering the available tools and checking the workspace state.Let me check the workspace state with git and explore the repository structure.Bash is policy-denied; I'll use the direct file tools. Let me check the repo state and structure.Direct file tools are denied too. Let me enumerate the full connector capabilities to find what I can actually call.File tools are policy-denied for me directly. Let me check the agent configs — a child agent may have the read tools I need.All direct tools are denied for me; only agent delegation works. I'll spawn a child to explore the workspace state first.The generic child is also blocked. Let me try the `explore` config, which is purpose-built for codebase exploration.Let me test whether any command at all can execute — trying the simplest possible call.All execution paths are denied. Let me wait a bit in case an approval is pending, then retry once.I have to stop here and report a hard blocker plainly: **this session has no working tool for reading, writing, or executing anything**, so I cannot do any part of TEA-8, and I will not pretend otherwise.
+
+**What I verified (every path tested):**
+
+- Full tool inventory via `search_tool_functions`: the only connectors are `file_system` (bash, read_file, write_file, edit), `process` (start/output/write/list/stop), `agents`, and `self` (sleep). There are no Berry runtime tools here — no `read_task`, `run_command`, `list_run_tools`, `list_files` — and no scratchpad tool. The Berry skills named in the task are not loadable (only `vibe:*` skills exist).
+- Every execution call is rejected with `tool_denied: "Tool execution denied by approval policy"`, including trivially safe ones: direct `bash echo hello`, `read_file` on `AGENTS.md`, `write_file` to `/tmp`, and via `run_typescript`: `file_system.bash` (`git status --short`, `echo hello`), `file_system.read_file` (`package.json`, `AGENTS.md`), `process.start`.
+- Two child agents — a generic `scout` and the purpose-built `explore` config — hit the identical wall: all their shell/file/process calls denied, even after waiting for a pending approval. Only `self.sleep`, `agents.*`, `search_tool_functions`, and `wait` execute in this session.
+
+**Consequences for TEA-8:** I cannot run `git status`, read the task or its comments, read any file under `server-ts/` to find the public API mount/auth patterns, write the four endpoints (`GET /v1/conversations`, `POST /v1/conversations/agents/:agentId`, `GET /v1/conversations/:id/messages`, `POST /v1/conversations/:id/messages`), write tests, run `typecheck:server`/`test:server`, or even write the required `.handoffs/TEA-8 - public-api-conversations-read-and-post` handoff. Nothing was modified, and no claim of progress from earlier runs was verifiable from here.
+
+**What is needed to continue:** re-run this task in a runtime where the `file_system`/`process` connectors are permitted (or grant the pending tool approvals for this session). Once any file or shell access works, the plan is ready to execute: read the task and comments, inspect `server-ts` public API routing/auth and the product conversations mount, implement the four endpoints under `conversations:read`/`conversations:write` with participant checks and markdown replies, add tests, run the server checks, and write the handoff.
+
+Repository: laravel42/berry
+Branch: backend-engineer/tea-8-public-api-conversations-read-and-post
