@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
+import type { Agent, AgentRepository } from '../agents/repository.ts';
 import type { BearerResolver } from '../auth/credentials.ts';
 import type { BoardRepository } from '../core/boards.ts';
 import { InvalidParent, type Comment, type CommentRepository } from '../core/comments.ts';
@@ -54,6 +55,7 @@ export interface PublicApiOptions {
    comments: CommentRepository;
    boards: BoardRepository;
    projects: ProjectRepository;
+   agents: AgentRepository;
    plugins: PluginRuntimeStore | null;
    /** Null without INTEGRATION_ENCRYPTION_KEY: a plugin cannot read its sealed secrets. */
    installations: PluginRepository | null;
@@ -428,6 +430,37 @@ function publicApiRoutes(options: PublicApiOptions): Hono<{ Variables: PublicApi
       return json(serializeProject(updated));
    });
 
+   route.get('/agents', async (context) => {
+      const principal = context.get('principal');
+      requireScope(principal, 'agents:read');
+      const requested = context.req.query('workspaceId') ?? null;
+      if (requested !== null && !z.uuid().safeParse(requested).success) {
+         throw new ApiError(422, 'VALIDATION_FAILED', 'workspaceId must be a UUID.');
+      }
+      const workspaceId = await resolveWorkspace(options, principal, requested, 'product.read');
+      const first = Math.min(100, Math.max(1, Number(context.req.query('first') ?? '50') || 50));
+      const found = await options.agents.listAll(workspaceId, first);
+      return json({ nodes: found.map(serializeAgent) });
+   });
+
+   route.get('/agents/:id', async (context) => {
+      const principal = context.get('principal');
+      requireScope(principal, 'agents:read');
+      const agentId = context.req.param('id');
+      // An id that is not a UUID names no agent, so it reads as missing
+      // rather than failing at the SQL layer.
+      if (!z.uuid().safeParse(agentId).success) throw ApiError.notFound('Agent');
+      const scope = await options.agents
+         .authorizeAgent(actorId(principal), agentId, 'product.read')
+         .catch(mapAgentError);
+      // A plugin is bound to one workspace; outside it, an agent does not exist.
+      if (principal.kind === 'plugin' && scope.workspaceId !== principal.plugin.workspaceId) {
+         throw ApiError.notFound('Agent');
+      }
+      const agent = await options.agents.get(agentId, scope.workspaceId, true).catch(mapAgentError);
+      return json(serializeAgent(agent));
+   });
+
    route.get('/storage', async (context) => {
       const principal = context.get('principal');
       const plugin = requirePlugin(principal);
@@ -557,6 +590,14 @@ function mapProjectError(error: unknown): never {
    throw error;
 }
 
+function mapAgentError(error: unknown): never {
+   if (error instanceof NotFound) throw ApiError.notFound('Agent');
+   if (error instanceof Forbidden) {
+      throw new ApiError(403, 'FORBIDDEN', 'You do not have permission to perform this action.');
+   }
+   throw error;
+}
+
 async function loadIssue(
    options: PublicApiOptions,
    principal: ApiPrincipal,
@@ -660,5 +701,22 @@ function serializeComment(comment: Comment): Record<string, unknown> {
       author: { type: comment.author.type, id: comment.author.id, name: comment.author.name },
       createdAt: comment.createdAt,
       updatedAt: comment.updatedAt,
+   };
+}
+
+/**
+ * An agent on the public wire: the fields the product API exposes, under the
+ * names this API keeps. Read-only — agent mutation stays in /api/v1.
+ */
+function serializeAgent(agent: Agent): Record<string, unknown> {
+   return {
+      id: agent.id,
+      name: agent.name,
+      roleKey: agent.roleKey,
+      modelTier: agent.modelTier,
+      autonomyLevel: agent.autonomyLevel,
+      // The protected Orchestrator, as the product API names it.
+      isOrchestrator: agent.protected,
+      archived: agent.archivedAt !== null,
    };
 }

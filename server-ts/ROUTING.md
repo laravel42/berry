@@ -68,7 +68,7 @@ Realtime:
 
 Public API:
 
-- `/v1` — personal and plugin tokens only: `GET /context`, `GET|PATCH /issues/:ref`, `GET|POST /issues/:ref/comments`, `GET /storage`, `GET|PUT|DELETE /storage/:key`
+- `/v1` — personal and plugin tokens only: `GET /context`, `GET|PATCH /issues/:ref`, `GET|POST /issues/:ref/comments`, `GET /agents`, `GET /agents/:id`, `GET /storage`, `GET|PUT|DELETE /storage/:key`
 
 If a prefix here stops answering, that is a bug, not a scope decision — see
 [`SCOPE.md`](./SCOPE.md) for what is deliberately absent.

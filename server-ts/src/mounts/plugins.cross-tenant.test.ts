@@ -5,6 +5,7 @@
 
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
+import { AgentRepository } from '../agents/repository.ts';
 import { personalTokenResolver } from '../auth/credentials.ts';
 import { CommentRepository } from '../core/comments.ts';
 import { BoardRepository } from '../core/boards.ts';
@@ -51,6 +52,7 @@ describe('Feature: plugins, cross-tenant leakage', { skip: url ? false : 'BERRY_
             comments: new CommentRepository(sql),
             boards: new BoardRepository(sql),
             projects: new ProjectRepository(sql),
+            agents: new AgentRepository(sql),
             plugins: runtime,
             installations: plugins,
          })

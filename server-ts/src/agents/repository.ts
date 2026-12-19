@@ -249,6 +249,21 @@ export class AgentRepository {
    }
 
    /**
+    * Every agent in the workspace, live and archived alike, ordered by name
+    * then id. The public API lists both and flags which is which, so this
+    * reads without the archived filter `list` applies.
+    */
+   async listAll(workspaceId: string, limit: number): Promise<Agent[]> {
+      const rows = await this.sql`
+         SELECT ${this.sql.unsafe(AGENT_COLUMNS)}
+           FROM agents AS agent
+          WHERE agent.workspace_id = ${workspaceId}
+          ORDER BY agent.name ASC, agent.id ASC
+          LIMIT ${limit}`;
+      return rows.map(toAgent);
+   }
+
+   /**
     * The workspace's live role contracts: what "receives work from" is
     * derived from (organization/derived.ts). One that no longer validates
     * hands work to nobody.
@@ -263,12 +278,12 @@ export class AgentRepository {
       });
    }
 
-   async get(agentId: string, workspaceId: string): Promise<Agent> {
+   async get(agentId: string, workspaceId: string, includeArchived = false): Promise<Agent> {
       const [row] = await this.sql`
          SELECT ${this.sql.unsafe(AGENT_COLUMNS)}
            FROM agents AS agent
           WHERE agent.id = ${agentId} AND agent.workspace_id = ${workspaceId}
-            AND agent.archived_at IS NULL`;
+            AND (${includeArchived} OR agent.archived_at IS NULL)`;
       if (!row) throw new NotFound();
       return toAgent(row);
    }

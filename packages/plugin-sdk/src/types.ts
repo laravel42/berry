@@ -5,6 +5,7 @@ export type ApiScope =
    | 'issues:write'
    | 'comments:read'
    | 'comments:write'
+   | 'agents:read'
    | 'storage:read'
    | 'storage:write';
 
