@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CURSOR_CLI_LOGIN } from '../../../runtime/envelope.ts';
@@ -9,7 +9,7 @@ import type { LifecycleEvent } from '../../../runtime/lifecycle.ts';
 import { ledgerToolName } from '../runtime-aliases.ts';
 import { logRuntimePrompt } from '../prompt-log.ts';
 import { runtimeTurnNoteFor } from '../tool-note.ts';
-import { BerryMcpHost } from './kiro-mcp.ts';
+import { startBerryTools, type BridgeLaunch } from './kiro-mcp.ts';
 import {
    RuntimeAdapterError,
    type AgentProcessAdapter,
@@ -22,7 +22,6 @@ import {
    type RuntimePrincipalIsolation,
 } from './types.ts';
 
-const BRIDGE = fileURLToPath(new URL('./claude-mcp-bridge.ts', import.meta.url));
 
 const INHERITED = [
    'PATH',
@@ -175,7 +174,7 @@ export class CursorAgentAdapter implements AgentProcessAdapter {
       const home = await mkdtemp(join(tmpdir(), 'berry-cursor-models-'));
       const child = this.#launch({
          command: this.#command,
-         args: ['models'],
+         args: ['models', '--format', 'json'],
          cwd: home,
          env: childEnvironment(),
          stdin: '',
@@ -223,15 +222,22 @@ export class CursorAgentAdapter implements AgentProcessAdapter {
       // writable, but only through admitted Berry tools.
       await writePermissions(input.workingDirectory);
       const socketPath = join(process.platform === 'win32' ? tmpdir() : '/tmp', `berry-cursor-${randomBytes(8).toString('hex')}.sock`);
-      const host = new BerryMcpHost(socketPath, input.tools, input.workingDirectory, input.signal);
-      await host.listen();
+      const host = await startBerryTools({
+         runtimeName: 'Cursor CLI',
+         bridge: 'framed',
+         socketPath,
+         tools: input.tools,
+         workingDirectory: input.workingDirectory,
+         signal: input.signal,
+         heartbeat: () => input.emit({ type: 'task.progress' }),
+      });
       const model = runtime.model;
       const args = [
          '--print',
          '--output-format',
          'stream-json',
          '--mcp-config',
-         mcpConfig(socketPath),
+         mcpConfig(host.launch),
       ];
       if (model && model !== 'default') args.push('--model', model);
       if (resume) args.push('--resume', resume);
@@ -246,6 +252,7 @@ export class CursorAgentAdapter implements AgentProcessAdapter {
       });
       const tracked = resume ?? input.envelope.runId;
       this.#active.set(tracked, child);
+      host.superviseConnection('Cursor CLI', () => child.kill());
       let text = '';
       let sessionId = resume ?? '';
       const stop = () => child.kill();
@@ -264,12 +271,14 @@ export class CursorAgentAdapter implements AgentProcessAdapter {
             if (parsed.failure) throw new RuntimeAdapterError(parsed.failure.code, parsed.failure.message, parsed.failure.retryable);
          }
          const exit = await child.exited;
+         host.throwIfToolsUnreachable();
          if (input.signal.aborted) {
             throw new RuntimeAdapterError('RUNTIME_CANCELLED', 'The Cursor CLI was stopped.', false);
          }
          if (exit.code !== 0 && text === '') {
             throw new RuntimeAdapterError('RUNTIME_ERROR', exit.stderr || `Cursor CLI exited ${exit.code ?? 'without a status'}.`, true);
          }
+         host.assertToolsReached();
       } finally {
          input.signal.removeEventListener('abort', stop);
          this.#active.delete(tracked);
@@ -280,11 +289,14 @@ export class CursorAgentAdapter implements AgentProcessAdapter {
 
    async #loginStatus(): Promise<'account' | 'missing'> {
       this.#assertIsolated();
-      const home = await mkdtemp(join(tmpdir(), 'berry-cursor-auth-'));
+      // Run in the user's home so the CLI finds any project-local config
+      // (e.g. .cursor/) it may consult alongside $HOME/.cursor/.
+      const cwd = homedir();
+      // Prefer JSON output (stable across versions); fall back to text.
       const child = this.#launch({
          command: this.#command,
-         args: ['status'],
-         cwd: home,
+         args: ['status', '--format', 'json'],
+         cwd,
          env: childEnvironment(),
          stdin: '',
       });
@@ -297,10 +309,12 @@ export class CursorAgentAdapter implements AgentProcessAdapter {
          throw cause;
       }
       const exit = await child.exited;
-      await rm(home, { recursive: true, force: true });
       if (exit.error && (exit.error as NodeJS.ErrnoException).code === 'ENOENT') {
          throw new RuntimeAdapterError('RUNTIME_NOT_INSTALLED', 'cursor-agent is not installed on this workstation.', false);
       }
+      // If --format json is unsupported by an older CLI, fall back to text status.
+      const jsonResult = readLoginJson(stdout);
+      if (jsonResult !== null) return jsonResult;
       return readLogin(`${stdout}\n${exit.stderr}`);
    }
 
@@ -388,12 +402,11 @@ function childEnvironment(): Record<string, string> {
    return env;
 }
 
-function mcpConfig(socketPath: string): string {
+function mcpConfig(launch: BridgeLaunch): string {
    return JSON.stringify({
       mcpServers: {
          berry: {
-            command: process.execPath,
-            args: ['--experimental-strip-types', BRIDGE, socketPath],
+            ...launch,
          },
       },
    });
@@ -446,6 +459,31 @@ function readLogin(report: string): 'account' | 'missing' {
    }
    if (/logged in|signed in|authenticated/i.test(report)) return 'account';
    return 'missing';
+}
+
+/**
+ * Parses `cursor-agent status --format json` output. Returns null when the
+ * output is not JSON (e.g. an older CLI that ignores --format), so the caller
+ * falls back to the text parser.
+ */
+function readLoginJson(body: string): 'account' | 'missing' | null {
+   const trimmed = body.trim();
+   if (!trimmed.startsWith('{')) return null;
+   let parsed: unknown;
+   try {
+      parsed = JSON.parse(trimmed);
+   } catch {
+      return null;
+   }
+   if (!parsed || typeof parsed !== 'object') return null;
+   const record = parsed as Record<string, unknown>;
+   const loggedIn = record.loggedIn ?? record.logged_in ?? record.authenticated;
+   if (loggedIn === true) return 'account';
+   if (loggedIn === false) return 'missing';
+   const status = typeof record.status === 'string' ? record.status : '';
+   if (/authenticated|logged.?in|active/i.test(status)) return 'account';
+   if (/not.?logged|unauthenticated|missing|none/i.test(status)) return 'missing';
+   return null;
 }
 
 function listedModels(body: string): RuntimeModel[] {

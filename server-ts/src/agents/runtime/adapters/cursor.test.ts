@@ -6,6 +6,7 @@ import { describe, test } from 'node:test';
 import { CURSOR_CLI_LOGIN, taskEnvelopeSchema, type TaskEnvelope } from '../../../runtime/envelope.ts';
 import { CursorAgentAdapter, type CursorChild, type CursorLauncher, type CursorSpawn } from './cursor.ts';
 import type { RuntimeCredential } from './types.ts';
+import { listBerryToolsIfOpen } from '../../../test-support/berry-tools-client.ts';
 
 const credential: RuntimeCredential = {
    type: 'oauth',
@@ -45,6 +46,7 @@ class ScriptedChild implements CursorChild {
    }
 
    async *lines(): AsyncIterable<string> {
+      await listBerryToolsIfOpen();
       for (;;) {
          const line = this.#queue.shift();
          if (line !== undefined) {

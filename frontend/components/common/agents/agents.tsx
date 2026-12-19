@@ -127,13 +127,11 @@ export default function Agents() {
    const clearSelection = useAgentsListStore((state) => state.clearSelection);
    const setFilters = useAgentsListStore((state) => state.setFilters);
    const filterColumns = useAgentFilterColumns();
-   // The Orchestrator works behind the scenes: it routes work and is never
-   // assigned or edited from here, so the list leaves it out.
+   // The Orchestrator is listed like any other agent: it is protected (cannot
+   // be deleted, renamed, or edited), but it is visible so a person can see
+   // the workspace's router and its tier, skills, and instructions.
    const source = useMemo(
-      () =>
-         (scope === 'archived' ? (archived ?? []) : agents).filter(
-            (agent) => !isOrchestrator(agent)
-         ),
+      () => (scope === 'archived' ? (archived ?? []) : agents),
       [scope, archived, agents]
    );
    const filter = useListFilters({
@@ -454,6 +452,7 @@ export default function Agents() {
                            <span aria-hidden>{sortDescending ? ' ↓' : ' ↑'}</span>
                         ) : null}
                      </button>
+                     {header('tier', t('colTier'))}
                      {header('activity', t('colActivity'))}
                      {header('lastActive', t('colLastActive'))}
                      {header('access', t('colAccess'), 'justify-end')}

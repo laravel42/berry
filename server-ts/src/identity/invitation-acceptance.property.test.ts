@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 // Feature: auth-and-tenant-isolation, Property 11: Invitation acceptance is
 // single-use and idempotent for the invitee.
 import assert from 'node:assert/strict';
@@ -11,6 +12,7 @@ import { InvitationInvalid } from './errors.ts';
 import { INVITATION_TOKEN_PREFIX, SecretsRepository } from './secrets.ts';
 import { deleteWorkspaceBoards } from '../test-support/boards.ts';
 import { deleteWorkspaceAgents } from '../test-support/protected-agents.ts';
+import { propertyRuns } from '../test-support/property-runs.ts';
 
 /**
  * Database-backed property test, gated the way the rest of the server suite
@@ -51,7 +53,7 @@ const url = process.env.BERRY_TEST_DATABASE_URL;
 // Each iteration inserts an invitation, runs one-to-many real accepts under a
 // row lock, then counts memberships — hold the run at the ≥100 floor the
 // property suite requires.
-const RUNS = 100;
+const RUNS = propertyRuns();
 
 /** The invitation states the property ranges over. */
 const STATES = ['valid', 'expired', 'revoked', 'alreadyAccepted', 'wrongIdentity'] as const;

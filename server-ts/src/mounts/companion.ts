@@ -43,11 +43,17 @@ export function companionMount(options: { sql: Sql; sessions: SessionService; co
    route.post('/claim', async c => {
       const input = await readJson(c, z.strictObject({ id: z.uuid(), folders: z.array(folderSchema).max(32) }));
       const until = Date.now() + 7000;
+      const signal = c.req.raw.signal;
       do {
+         // A bridge that hung up claims nothing: a run handed to it would wait out its lease.
+         if (signal.aborted) break;
          const run = await options.companion.claim(c.get('user').id, input.id, input.folders);
          if (run) return json({ run });
-         if (c.req.raw.signal.aborted) break;
-         await new Promise(resolve => setTimeout(resolve, 1000));
+         await new Promise<void>(resolve => {
+            const timer = setTimeout(done, 1000);
+            function done() { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); }
+            signal.addEventListener('abort', done, { once: true });
+         });
       } while (Date.now() < until);
       return json({ run: null });
    });

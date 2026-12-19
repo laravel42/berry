@@ -1,8 +1,11 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
 import { personalTokenResolver } from '../auth/credentials.ts';
 import { CommentRepository } from '../core/comments.ts';
+import { BoardRepository } from '../core/boards.ts';
+import { ProjectRepository } from '../core/projects.ts';
 import { IssueRepository } from '../core/issues.ts';
 import { closeDatabase, openDatabase, type Sql } from '../db/pool.ts';
 import { createApp, type BerryApp } from '../http/app.ts';
@@ -37,6 +40,8 @@ describe('/v1 public API', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
             sql,
             issues: new IssueRepository(sql),
             comments: new CommentRepository(sql),
+            boards: new BoardRepository(sql),
+            projects: new ProjectRepository(sql),
             plugins: runtime,
             installations,
          })
@@ -186,6 +191,95 @@ describe('/v1 public API', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
       assert.deepEqual(opened.secrets, { API_KEY: 'sk-1' });
       assert.equal(installationId.length > 0, true);
       assert.equal(await code(await call('/v1/self', tokens.full)), 'PLUGIN_TOKEN_REQUIRED');
+   });
+
+   test('issues are created through the API and listed per board', async () => {
+      const created = await call('/v1/issues', tokens.full, {
+         method: 'POST',
+         body: JSON.stringify({ boardId: w1.boardId, title: 'Filed by API', priority: 'high', dueDate: '2030-01-01' }),
+      });
+      assert.equal(created.status, 201);
+      const issue = (await created.json()) as { id: string; identifier: string; status: string; priority: string; dueDate: string };
+      assert.equal(issue.status, 'backlog');
+      assert.equal(issue.priority, 'high');
+      assert.ok(issue.identifier.length > 0);
+
+      const listed = await call(`/v1/issues?boardId=${w1.boardId}`, tokens.readOnly);
+      assert.equal(listed.status, 200);
+      const nodes = ((await listed.json()) as { nodes: { title: string }[] }).nodes;
+      assert.ok(nodes.some((n) => n.title === 'Filed by API'));
+
+      const initial = await call('/v1/issues', tokens.full, {
+         method: 'POST',
+         body: JSON.stringify({ boardId: w1.boardId, title: 'Nope', status: 'done' }),
+      });
+      assert.equal(initial.status, 409);
+      const badBoard = await call('/v1/issues', tokens.full, {
+         method: 'POST',
+         body: JSON.stringify({ boardId: w2.boardId, title: 'Cross-tenant' }),
+      });
+      assert.equal(badBoard.status, 404);
+      const denied = await call('/v1/issues', tokens.readOnly, {
+         method: 'POST',
+         body: JSON.stringify({ boardId: w1.boardId, title: 'Nope' }),
+      });
+      assert.equal(await code(denied), 'INSUFFICIENT_SCOPE');
+   });
+
+   test('projects are created, listed, read and patched through the API', async () => {
+      const denied = await call('/v1/projects', tokens.readOnly, {
+         method: 'POST',
+         body: JSON.stringify({ workspaceId: w1.workspaceId, name: 'API project' }),
+      });
+      assert.equal(await code(denied), 'INSUFFICIENT_SCOPE');
+
+      const created = await call('/v1/projects', tokens.full, {
+         method: 'POST',
+         body: JSON.stringify({ workspaceId: w1.workspaceId, name: 'API project', status: 'active', priority: 'medium', description: 'Made over /v1' }),
+      });
+      assert.equal(created.status, 201);
+      const project = (await created.json()) as { id: string; name: string; status: string; health: string };
+      assert.equal(project.name, 'API project');
+      assert.equal(project.status, 'active');
+      assert.equal(project.health, 'noUpdate');
+
+      const listed = await call(`/v1/projects?workspaceId=${w1.workspaceId}`, tokens.full);
+      const nodes = ((await listed.json()) as { nodes: { id: string }[] }).nodes;
+      assert.ok(nodes.some((n) => n.id === project.id));
+
+      const fetched = await call(`/v1/projects/${project.id}`, tokens.full);
+      assert.equal(fetched.status, 200);
+
+      const patched = await call(`/v1/projects/${project.id}`, tokens.full, {
+         method: 'PATCH',
+         body: JSON.stringify({ status: 'paused', health: 'atRisk' }),
+      });
+      assert.equal(patched.status, 200);
+      const updated = (await patched.json()) as { status: string; health: string };
+      assert.equal(updated.status, 'paused');
+      assert.equal(updated.health, 'atRisk');
+
+      // Another tenant's project reads as missing; a project write needs the workspace.
+      assert.equal((await call(`/v1/projects/${randomUUID()}`, tokens.full)).status, 404);
+      const noWorkspace = await call('/v1/projects', tokens.full, {
+         method: 'POST', body: JSON.stringify({ name: 'No workspace' }),
+      });
+      assert.equal(noWorkspace.status, 422);
+      const foreign = await call('/v1/projects', tokens.full, {
+         method: 'POST', body: JSON.stringify({ workspaceId: w2.workspaceId, name: 'Cross-tenant' }),
+      });
+      assert.equal(foreign.status, 404);
+   });
+
+   test('a plugin token manages its own workspace only', async () => {
+      // The plugin grant holds no project scopes.
+      const denied = await call(`/v1/projects?workspaceId=${w1.workspaceId}`, tokens.plugin);
+      assert.equal(await code(denied), 'INSUFFICIENT_SCOPE');
+      const created = await call('/v1/issues', tokens.plugin, {
+         method: 'POST',
+         body: JSON.stringify({ boardId: w1.boardId, title: 'Plugin-filed' }),
+      });
+      assert.equal(await code(created), 'INSUFFICIENT_SCOPE');
    });
 
    test('storage is plugin-only and round-trips values', async () => {

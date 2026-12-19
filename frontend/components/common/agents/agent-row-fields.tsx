@@ -28,6 +28,7 @@ import {
    type AgentRoster,
 } from '@/lib/agents';
 import { bindAgentRuntime, listRuntimes, unbindAgentRuntime, type Runtime } from '@/lib/runtimes';
+import { useAiAvailable } from '@/hooks/use-ai-available';
 import { useTierNames } from '@/lib/tier-names';
 import { useSessionStore } from '@/store/session-store';
 import { useAgentsStore } from '@/store/agents-store';
@@ -50,6 +51,8 @@ export function AgentRowFields({
    const detail = useTranslations('agentsChat.detail');
    const tierNames = useTierNames();
    const list = useTranslations('agentsChat.list');
+   // Tier, runtime and concurrency only matter when a run can happen.
+   const aiAvailable = useAiAvailable() === true;
    const sessionUserId = useSessionStore((state) => state.user?.id);
    const upsertAgent = useAgentsStore((state) => state.upsertAgent);
    const hydrateRoster = useAgentsStore((state) => state.hydrateRoster);
@@ -131,51 +134,55 @@ export function AgentRowFields({
 
    return (
       <>
-         <Field
-            icon={Gauge}
-            label={detail('tiers.title')}
-            disabled={archived}
-            value={agentTier(agent)}
-            onChange={chooseTier}
-         >
-            {MAIN_TIERS.map((id) => (
-               <ContextMenuRadioItem key={id} value={id}>
-                  <Gauge className="size-4" /> {tierNames[id]}
-               </ContextMenuRadioItem>
-            ))}
-         </Field>
-         <Field
-            icon={Server}
-            label={detail('setRuntime')}
-            disabled={archived || roster === undefined}
-            value={roster?.runtimeId ?? NO_RUNTIME}
-            onChange={chooseRuntime}
-         >
-            <ContextMenuRadioItem value={NO_RUNTIME}>
-               <ServerOff className="size-4" /> {detail('setRuntimeNone')}
-            </ContextMenuRadioItem>
-            {(runtimes ?? []).map((runtime) => (
-               <ContextMenuRadioItem key={runtime.id} value={runtime.id}>
-                  <Server className="size-4" />{' '}
-                  {runtime.status === 'active'
-                     ? runtime.name
-                     : `${runtime.name} · ${list('runtimeUnreachable')}`}
-               </ContextMenuRadioItem>
-            ))}
-         </Field>
-         <Field
-            icon={Layers}
-            label={detail('setConcurrency')}
-            disabled={archived}
-            value={String(agent.maxConcurrency ?? 1)}
-            onChange={chooseConcurrency}
-         >
-            {CONCURRENCY.map((level) => (
-               <ContextMenuRadioItem key={level} value={String(level)}>
-                  {level}
-               </ContextMenuRadioItem>
-            ))}
-         </Field>
+         {aiAvailable ? (
+            <>
+               <Field
+                  icon={Gauge}
+                  label={detail('tiers.title')}
+                  disabled={archived}
+                  value={agentTier(agent)}
+                  onChange={chooseTier}
+               >
+                  {MAIN_TIERS.map((id) => (
+                     <ContextMenuRadioItem key={id} value={id}>
+                        <Gauge className="size-4" /> {tierNames[id]}
+                     </ContextMenuRadioItem>
+                  ))}
+               </Field>
+               <Field
+                  icon={Server}
+                  label={detail('setRuntime')}
+                  disabled={archived || roster === undefined}
+                  value={roster?.runtimeId ?? NO_RUNTIME}
+                  onChange={chooseRuntime}
+               >
+                  <ContextMenuRadioItem value={NO_RUNTIME}>
+                     <ServerOff className="size-4" /> {detail('setRuntimeNone')}
+                  </ContextMenuRadioItem>
+                  {(runtimes ?? []).map((runtime) => (
+                     <ContextMenuRadioItem key={runtime.id} value={runtime.id}>
+                        <Server className="size-4" />{' '}
+                        {runtime.status === 'active'
+                           ? runtime.name
+                           : `${runtime.name} · ${list('runtimeUnreachable')}`}
+                     </ContextMenuRadioItem>
+                  ))}
+               </Field>
+               <Field
+                  icon={Layers}
+                  label={detail('setConcurrency')}
+                  disabled={archived}
+                  value={String(agent.maxConcurrency ?? 1)}
+                  onChange={chooseConcurrency}
+               >
+                  {CONCURRENCY.map((level) => (
+                     <ContextMenuRadioItem key={level} value={String(level)}>
+                        {level}
+                     </ContextMenuRadioItem>
+                  ))}
+               </Field>
+            </>
+         ) : null}
          <Field
             icon={KeyRound}
             label={detail('setAccess')}

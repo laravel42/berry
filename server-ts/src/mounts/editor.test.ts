@@ -33,6 +33,7 @@ const draft: ProjectDraftFields = {
    priority: 'no-priority',
    startDate: null,
    targetDate: null,
+   repository: null,
 };
 
 function fakeCompletion(answer: unknown, calls: StructuredCall[] = []) {

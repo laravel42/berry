@@ -7,6 +7,7 @@ import { KIRO_CLI_LOGIN, taskEnvelopeSchema, type TaskEnvelope } from '../../../
 import { redactSecret } from './kiro-acp.ts';
 import { KiroAgentAdapter, kiroMcpSocketPath, kiroToolNote, kiroUsageEvent, normalizeKiroUpdate, selectKiroPermission, type KiroLauncher } from './kiro.ts';
 import { RuntimeAdapterError, type RuntimeCredential } from './types.ts';
+import { listBerryToolsIfOpen } from '../../../test-support/berry-tools-client.ts';
 
 const credential: RuntimeCredential = {
    type: 'oauth',
@@ -91,6 +92,7 @@ class ScriptedChild {
    }
 
    async *lines(): AsyncIterable<string> {
+      await listBerryToolsIfOpen();
       for (;;) {
          if (this.#queue.length > 0) {
             yield this.#queue.shift() ?? '';

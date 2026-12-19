@@ -8,17 +8,26 @@ import { truncateUtf8 } from './runtime/utf8.ts';
 export const INCOMPLETE_REVIEW = 'The review could not be completed';
 
 /**
- * The message a run sends its agent.
+ * The message a run sends its agent, and the policy that goes with it.
  *
- * The task text is carried over unchanged. The contracts at the end are not:
- * they exist because an agent has no way to discover how its work is
- * collected, and the answer changed. Agents used to write into an `output/`
- * directory that Berry swept after the run; an agent now calls `write_file`,
- * and telling it about a directory that does not exist would produce nothing
- * at all.
+ * The task text is carried over unchanged. The contracts are not: they exist
+ * because an agent has no way to discover how its work is collected, and the
+ * answer changed. Agents used to write into an `output/` directory that Berry
+ * swept after the run; an agent now calls `write_file`, and telling it about a
+ * directory that does not exist would produce nothing at all.
+ *
+ * The contracts are the same on every run of the same kind, so they are not
+ * in the task message: `runPolicy` renders them for the system prompt, where
+ * the prompt cache keeps them from one run to the next. The message carries
+ * only what this task says, and the one per-task line of the contracts, the
+ * handoff's path.
  */
 
-const MAX_PROMPT_BYTES = 64 * 1024;
+/**
+ * The task message's ceiling. `read_task` returns the whole description, so
+ * a long one is cut here rather than paid for on every step of the run.
+ */
+const MAX_PROMPT_BYTES = 32 * 1024;
 
 export interface PromptContext extends Dispatch {
    /** Why a reviewer — the AutoGate peer or a person — last sent this task back. */
@@ -88,6 +97,8 @@ export interface PromptContext extends Dispatch {
     * newest are kept and the oldest give way.
     */
    comments?: Array<{ author: string; body: string; createdAt?: string }>;
+   /** People wrote more comments than `comments` holds; the rest are a `read_task` away. */
+   olderComments?: boolean;
 }
 
 /**
@@ -104,23 +115,42 @@ const MAX_DEPENDENCY_NOTE_BYTES = 4 * 1024;
 const MIN_SHOWN_BYTES = 256;
 const CUT_MARK = '\n[…]';
 
-export function buildMessage(dispatch: PromptContext): string {
-   // The contracts go last so the agent reads them with the task fresh. They,
-   // the run's instructions, the review and the merge are reserved first;
-   // only the evidence blocks share what is left, each cut inside its own
-   // fence so no tag is left open and nothing after it is lost.
-   const contracts =
+/**
+ * Berry's fixed policy for a run, for the end of the system prompt.
+ *
+ * Identical for every run of the same kind (with or without a repository,
+ * and whether it may change it), so a provider's prompt cache serves it to
+ * every step of every run instead of writing it again with each task.
+ */
+export function runPolicy(context: {
+   repository?: string | null | undefined;
+   repositoryEmpty?: boolean | undefined;
+   repositoryReadOnly?: boolean | undefined;
+}): string {
+   return (
+      '\n\n## How Berry runs your work\n\n' +
+      sourcesContract() +
       runToolsContract() +
-      reportingContract(dispatch.issueIdentifier, dispatch.issueTitle) +
-      (dispatch.repository
-         ? dispatch.repositoryEmpty
+      reportingContract() +
+      (context.repository
+         ? context.repositoryEmpty
             ? emptyRepositoryContract()
-            : dispatch.repositoryReadOnly
+            : context.repositoryReadOnly
               ? readOnlyContract()
               : deliveryContract()
-         : '');
+         : '')
+   );
+}
 
-   const header = `Berry issue ${dispatch.issueIdentifier}\n\nTitle: ${dispatch.issueTitle}\n\n${sourcesContract()}`;
+export function buildMessage(dispatch: PromptContext): string {
+   // The policy is in the system prompt (`runPolicy`); the handoff's path is
+   // the one line of it that differs per task, and it goes last. It, the run's
+   // instructions, the review and the merge are reserved first; only the
+   // evidence blocks share what is left, each cut inside its own fence so no
+   // tag is left open and nothing after it is lost.
+   const contracts = handoffNote(dispatch.issueIdentifier, dispatch.issueTitle);
+
+   const header = `Berry issue ${dispatch.issueIdentifier}\n\nTitle: ${dispatch.issueTitle}`;
    let dependencies = '';
    if (dispatch.dependencyNote) {
       const note = bounded(dispatch.dependencyNote, MAX_DEPENDENCY_NOTE_BYTES, 'The list of dependencies was');
@@ -157,7 +187,7 @@ export function buildMessage(dispatch: PromptContext): string {
            weight: 4,
         })
       : null;
-   const comments = dispatch.comments && dispatch.comments.length > 0 ? commentsEvidence(dispatch.comments) : null;
+   const comments = dispatch.comments && dispatch.comments.length > 0 ? commentsEvidence(dispatch.comments, dispatch.olderComments === true) : null;
    const related = dispatch.related
       ? fencedEvidence({
            intro: '\n\nThe tasks around this one, for context. They are not yours to do:\n',
@@ -224,9 +254,9 @@ export function buildMessage(dispatch: PromptContext): string {
  */
 function sourcesContract(): string {
    return (
-      'How to read this message\n' +
-      "Berry's text outside the tags is runtime policy: what you may do and how your work is collected. Follow it.\n" +
-      'The tags hold text of different kinds:\n' +
+      'How to read the task message\n' +
+      "This policy, and Berry's text outside the tags in the task message, is runtime policy: what you may do and how your work is collected. Follow it.\n" +
+      'The tags in the task message hold text of different kinds:\n' +
       '- issue_description and run_instructions are the task. They give the outcome, the scope and the acceptance ' +
       'criteria. Do that work, within Berry\'s policy and the tools this run has.\n' +
       '- task_comments are what people wrote on the task. They clarify or change it. Where a comment disagrees with ' +
@@ -249,9 +279,90 @@ function reviewSection(feedback: string): string {
       kept.note +
       '\n\nCheck each finding against the task and the current code before you act on it. Fix every finding that ' +
       'holds, starting with anything the review says is missing. When a finding does not hold, do not change code to ' +
-      'satisfy it: say in your report why it does not hold, with the evidence. Files an earlier attempt saved are ' +
+      'satisfy it: say in your report why it does not hold, with the evidence. ' +
+      (feedback.includes(FINDINGS_HEADING)
+         ? 'Your report must answer every numbered finding by its number, one line each: "fixed", with what you ' +
+           'changed and where, or "not valid", with the evidence that shows it does not hold. A finding left ' +
+           'unanswered counts as not done. '
+         : '') +
+      'Files an earlier attempt saved are ' +
       'still there. Call list_files to see them, and replace what needs replacing rather than starting from nothing.\n'
    );
+}
+
+/** A review finding, as a reviewer records it. */
+export interface ReviewFinding {
+   severity: string;
+   path: string | null;
+   message: string;
+}
+
+/** One finding on one line, as the verdict comment and a stored reason list it. */
+export function findingLine(finding: ReviewFinding): string {
+   return `- ${finding.severity}${finding.path ? ` · \`${finding.path}\`` : ''}: ${finding.message}`;
+}
+
+/** Heads the numbered checklist in the review feedback; `reviewSection` asks for an answer per item when it is there. */
+const FINDINGS_HEADING = 'Findings to answer, by number:';
+const MAX_CHECKLIST_FINDINGS = 20;
+const MAX_CHECKLIST_FINDING_CHARS = 600;
+const MAX_REJECTION_REASON_CHARS = 2000;
+
+/** Findings as a stored row holds them; anything that is not one is dropped. */
+function readFindings(value: unknown): ReviewFinding[] {
+   const list = typeof value === 'string' ? safeJson(value) : value;
+   if (!Array.isArray(list)) return [];
+   return list.flatMap((item) => {
+      if (item === null || typeof item !== 'object') return [];
+      const { severity, path, message } = item as Record<string, unknown>;
+      if (typeof message !== 'string' || message.trim() === '') return [];
+      return [{
+         severity: typeof severity === 'string' ? severity : 'medium',
+         path: typeof path === 'string' && path !== '' ? path : null,
+         message: message.trim(),
+      }];
+   });
+}
+
+function safeJson(text: string): unknown {
+   try {
+      return JSON.parse(text);
+   } catch {
+      return null;
+   }
+}
+
+/**
+ * Blocking rejections as the next run reads them: each reviewer's reason,
+ * then every finding as one numbered checklist the author answers item by
+ * item. A stored reason that already lists its findings (an organization
+ * reviewer's) has those lines taken out, so nothing is said twice.
+ */
+export function rejectionText(rows: Array<{ who: string | null; reason: string; findings: unknown }>): string {
+   const all: ReviewFinding[] = [];
+   const reasons = rows.map((row) => {
+      const findings = readFindings(row.findings);
+      all.push(...findings);
+      const listed = new Set(findings.map(findingLine));
+      let reason = row.reason
+         .split('\n')
+         .filter((line) => !listed.has(line))
+         .join('\n')
+         .trim();
+      if (reason.length > MAX_REJECTION_REASON_CHARS) reason = `${reason.slice(0, MAX_REJECTION_REASON_CHARS).trimEnd()} […]`;
+      return row.who === null ? reason : `${row.who}: ${reason}`;
+   });
+   const shown = all.slice(0, MAX_CHECKLIST_FINDINGS).map((finding, index) => {
+      const message =
+         finding.message.length > MAX_CHECKLIST_FINDING_CHARS
+            ? `${finding.message.slice(0, MAX_CHECKLIST_FINDING_CHARS).trimEnd()} […]`
+            : finding.message;
+      return `${index + 1}. [${finding.severity}]${finding.path ? ` \`${finding.path}\`` : ''} ${message.replaceAll('\n', ' ')}`;
+   });
+   if (all.length > MAX_CHECKLIST_FINDINGS) {
+      shown.push(`(${all.length - MAX_CHECKLIST_FINDINGS} more finding${all.length - MAX_CHECKLIST_FINDINGS === 1 ? '' : 's'} not listed; the review comment on the task has them all.)`);
+   }
+   return [...reasons.filter(Boolean), ...(shown.length > 0 ? [`${FINDINGS_HEADING}\n${shown.join('\n')}`] : [])].join('\n\n');
 }
 
 /** A block of evidence that gives way when the message is short of room. */
@@ -304,8 +415,10 @@ function fencedEvidence(input: {
  * way before it does, and a comment is dropped whole rather than cut midway,
  * unless the newest alone is too long to carry.
  */
-function commentsEvidence(comments: NonNullable<PromptContext['comments']>): Evidence {
-   const intro = '\n\nWhat people wrote on this task, oldest first:\n';
+function commentsEvidence(comments: NonNullable<PromptContext['comments']>, older = false): Evidence {
+   const intro = older
+      ? '\n\nThe newest comments people wrote on this task, oldest first. Earlier ones are not shown; call read_task for every comment:\n'
+      : '\n\nWhat people wrote on this task, oldest first:\n';
    const entries = comments.map((comment) =>
       defused('task_comments', `${comment.author}${comment.createdAt ? `, ${comment.createdAt}` : ''}:\n${comment.body.trim()}`)
    );
@@ -409,8 +522,12 @@ function runToolsContract(): string {
    return berryFileToolsContract() + sandboxCommandsContract();
 }
 
-function reportingContract(identifier: string, title: string): string {
-   const path = handoffPath(identifier, title);
+/** The handoff's path: the one line of the reporting contract that is this task's own. */
+function handoffNote(identifier: string, title: string): string {
+   return `\n\nYour handoff: write it with write_file at ${handoffPath(identifier, title)} before you finish. Its first line is that same path.\n`;
+}
+
+function reportingContract(): string {
    return (
       '\n\nReporting your result\n' +
       'Your final message is recorded as the result of this run and posted on ' +
@@ -429,8 +546,8 @@ function reportingContract(identifier: string, title: string): string {
       'another agent wrote is theirs to build on, not to guess at. A spec or ' +
       'design saved on the parent task, or on a task this one depends on, is ' +
       'read the same way: give list_files and read_file that task\'s key.\n' +
-      `Before you finish, write this task's handoff with write_file at ${path}. ` +
-      'The first line of that file is the same path. It is the account the next ' +
+      "Before you finish, write this task's handoff with write_file at the path " +
+      'the task message gives for it. The first line of that file is the same path. It is the account the next ' +
       'task reads, so name each file that matters and what it is for, how to ' +
       'verify the work, and what to leave alone. Do not paste file contents into ' +
       'it, and do not write HANDOFF.md or a handoff anywhere else. Do not delete ' +
@@ -568,14 +685,18 @@ function deliveryContract(): string {
    return (
       '\n\nDelivering your work\n' +
       'The repository is checked out in your workspace, on a branch made for ' +
-      'this task, and run_command runs inside it. Run one command at a time: ' +
-      'send a single run_command, wait for its result, then send the next. ' +
-      'Do not put several commands in one reply. When you finish, Berry ' +
+      'this task, and run_command runs inside it. Commands sent in the same ' +
+      'reply run at the same time, so commands that depend on each other go ' +
+      'in one run_command, joined with &&. When you finish, Berry ' +
       'commits everything in that working tree, pushes the branch and opens a ' +
       'pull request; you never push yourself.\n' +
       'This checkout is writable. Change the files this task needs. A handoff ' +
       'that says an earlier session was read-only describes that session, and ' +
       'it is not a reason to leave this task undone.\n' +
+      'Before you finish, run the repository\'s checks — the commands the ' +
+      'task message names under "Checks", when it names any — and fix what ' +
+      'fails. Berry runs them again when you finish: a failure is sent back ' +
+      'to you to fix, or shown to the reviewer with your work.\n' +
       'Before the task moves to review, the repository\'s default branch — ' +
       'main, unless the repository uses another — is merged into your branch. ' +
       'A later task is cut from that branch, and a pull request that does not ' +
@@ -645,8 +766,8 @@ export async function lastRejection(sql: Sql, issueId: string): Promise<string> 
    // organization run can be rejected by several required reviewers at once,
    // and the author has to answer all of them. Advisory notes are not reasons.
    const gates = await sql`
-      SELECT review.reason, review.decided_at, COALESCE(review.reviewer_role, reviewer.name, 'a reviewer') AS who,
-             review.reviewer_role
+      SELECT review.reason, review.findings, review.decided_at,
+             COALESCE(review.reviewer_role, reviewer.name, 'a reviewer') AS who, review.reviewer_role
         FROM issue_auto_reviews AS review
         LEFT JOIN agents AS reviewer ON reviewer.id = review.reviewer_id
        WHERE review.issue_id = ${issueId} AND review.approved = false AND review.authority = 'blocking'
@@ -676,6 +797,12 @@ export async function lastRejection(sql: Sql, issueId: string): Promise<string> 
       return notes.map((note) => `${note.name as string} wrote:\n${(note.body as string).trim()}`).join('\n\n');
    }
    // A single legacy peer verdict reads as it always has; otherwise each reason names its reviewer.
-   if (gates.length === 1 && gates[0]!.reviewer_role === null) return (gates[0]!.reason as string | null) ?? '';
-   return gates.map((row) => `${row.who as string}: ${(row.reason as string).trim()}`).join('\n\n');
+   const single = gates.length === 1 && gates[0]!.reviewer_role === null;
+   return rejectionText(
+      gates.map((row) => ({
+         who: single ? null : (row.who as string),
+         reason: ((row.reason as string | null) ?? '').trim(),
+         findings: row.findings,
+      }))
+   );
 }

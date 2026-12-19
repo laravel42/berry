@@ -1,8 +1,10 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 // Cross-tenant leakage for /api/v1/autopilots — the four guarantees of
 // cross-tenant-leakage.test.ts, asserted for the new mount: U1 (member of W1
 // only) never sees, reads, changes or fires W2's autopilot, and an
 // unauthenticated caller is refused before any handler runs.
 
+import { propertyRuns } from '../test-support/property-runs.ts';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
@@ -161,7 +163,7 @@ describe('autopilots: cross-tenant leakage', { skip: url ? false : 'BERRY_TEST_D
                a.error.message === b.error.message
             );
          }),
-         { numRuns: 100 }
+         { numRuns: propertyRuns() }
       );
    });
 });

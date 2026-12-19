@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { runCommandTool } from './command-tool.ts';
+import { runCommandTool, waitForCommandTool } from './command-tool.ts';
+import { CommandJobs } from './command-jobs.ts';
 import { ExecutionUnavailable, type ExecEvent, type ExecutionSession } from '../../execution/driver.ts';
 import type { RunLedger } from '../../runs/ledger.ts';
 import { StateStore, type ToolContext } from '@strands-agents/sdk';
@@ -566,4 +567,101 @@ test('accented multibyte output survives to the model tail intact', async () => 
    const result = await call(tool(session, ledger), { command: 'echo' });
    assert.equal(result.stdout, 'café — naïve — résumé\n');
    assert.ok(!(result.stdout as string).includes('\uFFFD'));
+});
+
+test('a quiet command beats progress while it runs, and stops when it ends', async () => {
+   const { runInWorkspace } = await import('./command-tool.ts');
+   let beats = 0;
+   const ledger = {
+      appendCommandStarted: async () => undefined,
+      appendCommandOutput: async () => undefined,
+      appendCommandCompleted: async () => undefined,
+      appendProgress: async () => {
+         beats += 1;
+      },
+   };
+   const session = {
+      ...fakeSession([]),
+      stream: () => ({
+         async *[Symbol.asyncIterator]() {
+            await new Promise((resolve) => setTimeout(resolve, 80));
+            yield { type: 'exit', exitCode: 0 } as ExecEvent;
+         },
+      }),
+   } satisfies ExecutionSession;
+   const result = await runInWorkspace(
+      { ledger, runId: 'run-1', session: async () => session, newId: () => 'cmd-1', progressIntervalMs: 15 },
+      { command: 'sleep 1', limitMs: 60_000 }
+   );
+   assert.equal('exitCode' in result && result.exitCode, 0);
+   assert.ok(beats >= 2, `beat ${beats} times`);
+   const after = beats;
+   await new Promise((resolve) => setTimeout(resolve, 50));
+   assert.equal(beats, after, 'no beat after the command ended');
+});
+
+/** A session whose command prints, then takes `ms` to exit. */
+function slowSession(ms: number): ExecutionSession {
+   return {
+      ...fakeSession([]),
+      stream: () => ({
+         async *[Symbol.asyncIterator]() {
+            yield { type: 'stdout', data: 'building…\n' } as ExecEvent;
+            await new Promise((resolve) => setTimeout(resolve, ms));
+            yield { type: 'stdout', data: 'tests pass\n' } as ExecEvent;
+            yield { type: 'exit', exitCode: 0 } as ExecEvent;
+         },
+      }),
+   };
+}
+
+test('on a runtime that caps each call, a long command answers with a job and runs on until wait_for_command collects it', async () => {
+   const { ledger } = fakeLedger();
+   const jobs = new CommandJobs(100);
+   const runCommand = runCommandTool({ ledger, runId: 'run-1', session: async () => slowSession(400), newId: () => 'c1', clock: tickingClock(), jobs });
+   const wait = waitForCommandTool(jobs);
+
+   const first = await call(runCommand as ReturnType<typeof tool>, { command: 'bun run test' });
+   assert.equal(first.status, 'running');
+   assert.equal(first.jobId, 'cmd-1');
+   assert.match(String(first.stdoutSoFar), /building/);
+
+   let result = await call(wait as unknown as ReturnType<typeof tool>, { jobId: 'cmd-1' });
+   for (let i = 0; i < 10 && result.status === 'running'; i += 1) {
+      result = await call(wait as unknown as ReturnType<typeof tool>, { jobId: 'cmd-1' });
+   }
+   assert.equal(result.exitCode, 0);
+   assert.match(String(result.stdout), /tests pass/);
+
+   const gone = await call(wait as unknown as ReturnType<typeof tool>, { jobId: 'cmd-1' });
+   assert.match(String(gone.error), /No running command/);
+});
+
+test('a command that ends inside the window answers at once, as without jobs', async () => {
+   const { ledger } = fakeLedger();
+   const jobs = new CommandJobs(1_000);
+   const runCommand = runCommandTool({ ledger, runId: 'run-1', session: async () => slowSession(10), newId: () => 'c1', clock: tickingClock(), jobs });
+   const result = await call(runCommand as ReturnType<typeof tool>, { command: 'echo hi' });
+   assert.equal(result.exitCode, 0);
+   assert.equal(result.status, undefined);
+});
+
+test('a command gets the run\'s base commit in its environment', async () => {
+   const { ledger } = fakeLedger();
+   let seen: unknown;
+   const session = fakeSession([{ type: 'exit', seq: 0, exitCode: 0 }], (_command, options) => {
+      seen = (options as { env?: unknown }).env;
+   });
+   let counter = 0;
+   const base = 'b'.repeat(40);
+   const withBase = runCommandTool({
+      ledger,
+      runId: 'run-1',
+      session: async () => session,
+      newId: () => `cmd-${++counter}`,
+      clock: tickingClock(),
+      env: { BERRY_BASE_COMMIT: base },
+   });
+   await call(withBase, { command: 'pnpm test' });
+   assert.deepEqual(seen, { BERRY_BASE_COMMIT: base });
 });

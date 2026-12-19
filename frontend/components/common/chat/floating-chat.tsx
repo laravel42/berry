@@ -1,5 +1,6 @@
 'use client';
 
+import { useAiAvailable } from '@/hooks/use-ai-available';
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { usePathname } from 'next/navigation';
 import { Maximize2, MessageCirclePlus, X } from 'lucide-react';
@@ -98,7 +99,9 @@ export function FloatingChat() {
    // Preferences → General turns the window off entirely; the chat page is
    // this window's full-size counterpart, so it never floats over itself.
    const floatingEnabled = useUiPrefsStore((store) => store.floatingChat);
-   const hidden = pathname.includes('/chat') || !floatingEnabled;
+   // With no AI provider connected there is nothing to chat with.
+   const aiAvailable = useAiAvailable();
+   const hidden = pathname.includes('/chat') || !floatingEnabled || aiAvailable !== true;
 
    // The shell's registry owns the combination, so it is rebindable in
    // settings and appears there with everything else. This claims the action.

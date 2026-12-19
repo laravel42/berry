@@ -127,6 +127,8 @@
       "removeFailed": "The parent could not be removed."
    },
    "log": {
+      "queueWaiting": "Queued: {position, plural, =1 {next in line} other {# in line}}. It starts when one of the {running} running tasks finishes.",
+      "queuePaused": "Queued, but its AI runtime is paused after repeated failures. {reason}",
       "trigger": {
          "assignment": "assigned",
          "mention": "mentioned in a comment",

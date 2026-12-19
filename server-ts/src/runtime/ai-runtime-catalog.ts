@@ -1,15 +1,19 @@
+import { AWS_REGION_PATTERN } from './envelope.ts';
+
 export const AI_RUNTIME_IDS = [
    'claude',
    'codex',
    'cursor',
    'grok',
    'kiro',
+   'mistral',
    'qoder',
    'kimi',
    'openai',
    'xai',
    'anthropic',
    'gemini',
+   'bedrock',
    'lmstudio',
 ] as const;
 
@@ -225,6 +229,34 @@ export const AI_RUNTIME_CATALOG: readonly AiRuntimeDefinition[] = [
       ],
    },
    {
+      id: 'mistral',
+      name: 'Mistral CLI',
+      publisher: 'Mistral AI',
+      product: 'Mistral Vibe CLI',
+      description: 'Mistral’s coding agent. Berry starts the Vibe CLI (`vibe -p`) already signed in on this workstation.',
+      executionMode: 'agent_process',
+      provider: 'Mistral Vibe model service',
+      billing: 'subscription',
+      billingDetail: 'A Mistral account login signs in the Vibe CLI (OIDC device flow on first interactive run, or `vibe --setup`). Berry does not store a key and does not switch the run to API billing.',
+      subscriptionAccess: 'supported',
+      connectionMethods: ['Vibe OIDC login on this workstation (first `vibe` run)'],
+      platforms: ['macOS', 'Linux', 'Windows'],
+      localProcess: true,
+      installation: 'Install the official Mistral Vibe CLI on the workstation PATH and sign in by running `vibe` interactively once (OIDC device flow). Berry does not bundle the CLI and does not read its credential store.',
+      defaultModel: null,
+      capabilities: {
+         modelDiscovery: 'supported', streaming: 'supported', tools: 'supported', sessions: 'supported',
+         cancellation: 'supported', usage: 'supported',
+      },
+      availability: 'available',
+      unavailableReason: null,
+      officialSources: [
+         'https://docs.mistral.ai/vibe/code/cli/configuration-reference',
+         'https://docs.mistral.ai/vibe/code/cli/mcp-servers',
+         'https://github.com/mistralai/mistral-vibe/blob/main/docs/programmatic-mode.md',
+      ],
+   },
+   {
       id: 'kimi',
       name: 'Kimi CLI',
       publisher: 'Moonshot AI',
@@ -298,6 +330,23 @@ export const AI_RUNTIME_CATALOG: readonly AiRuntimeDefinition[] = [
       connectionMethods: ['API token'],
       installation: 'Create an API token in Google AI Studio and paste it here. Berry stores it sealed.',
       officialSources: ['https://ai.google.dev/api/models'],
+   }),
+   apiTokenRuntime({
+      id: 'bedrock',
+      name: 'Amazon Bedrock',
+      publisher: 'AWS',
+      product: 'Amazon Bedrock API',
+      description: 'Models from Anthropic, Amazon, Meta, Mistral and others on AWS. Paste a Bedrock API key and its Region. Berry seals the key, lists models, and runs work on the compute host.',
+      provider: 'Amazon Bedrock',
+      billingDetail: 'The key is billed to the AWS account that issued it, at Bedrock’s on-demand rates for the Region.',
+      connectionMethods: ['Bedrock API key', 'AWS Region'],
+      installation: 'Generate an API key in the Amazon Bedrock console (API keys), in the Region you will use, for an identity allowed to call bedrock:CallWithBearerToken, invoke models and list them. Paste it here with that Region. Berry stores it sealed.',
+      officialSources: [
+         'https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html',
+         'https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html',
+         'https://docs.aws.amazon.com/bedrock/latest/APIReference/API_ListFoundationModels.html',
+         'https://docs.aws.amazon.com/bedrock/latest/APIReference/API_ListInferenceProfiles.html',
+      ],
    }),
    {
       ...apiTokenRuntime({
@@ -386,6 +435,20 @@ export function isApiTokenRuntime(id: string): boolean {
 /** A runtime reached at an address the person chose, with an optional token. */
 export function takesBaseUrl(id: string): boolean {
    return id === 'lmstudio';
+}
+
+/** A runtime whose endpoint is in the AWS Region the person named. */
+export function takesRegion(id: string): boolean {
+   return id === 'bedrock';
+}
+
+/**
+ * An AWS Region code such as `us-east-1` or `ap-southeast-2`. The Region
+ * becomes part of a hostname, so nothing else passes.
+ */
+export function awsRegion(value: string): string | null {
+   const region = value.trim().toLowerCase();
+   return AWS_REGION_PATTERN.test(region) ? region : null;
 }
 
 /** Adapter `checkAvailability` for a workstation CLI, or nothing when it was not probed. */

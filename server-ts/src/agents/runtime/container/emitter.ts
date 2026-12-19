@@ -39,11 +39,17 @@ export function emitterSink(emit: Emit): LedgerSink & CommandLedger & Repository
             succeeded,
             ...(extra?.durationMs === undefined ? {} : { durationMs: extra.durationMs }),
             ...(extra?.detail ? { detail: extra.detail } : {}),
+            ...(extra?.error && !succeeded ? { error: extra.error.slice(0, 500) } : {}),
          }),
       appendCommandStarted: (_runId, params) => message({ kind: 'command.started', ...params }),
       appendCommandOutput: (_runId, params) => message({ kind: 'command.output', ...params }),
       appendCommandCompleted: (_runId, params) => message({ kind: 'command.completed', ...params }),
       appendRepositoryReady: (_runId, params) => message({ kind: 'repository.ready', ...params }),
       appendVerified: (_runId, params) => message({ kind: 'verified', ...params }),
+      // Liveness while a command or the verification step is quiet; see `task.progress`.
+      appendProgress: () => {
+         emit({ type: 'task.progress' });
+         return Promise.resolve();
+      },
    };
 }

@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 // Feature: auth-and-tenant-isolation, Property 5: Workspace context is
 // server-derived and request claims are ignored.
 import assert from 'node:assert/strict';

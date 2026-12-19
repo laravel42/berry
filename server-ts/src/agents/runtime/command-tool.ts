@@ -4,12 +4,44 @@ import type { ExecutionSession } from '../../execution/driver.ts';
 import { ExecutionUnavailable } from '../../execution/driver.ts';
 import type { RunLedger } from '../../runs/ledger.ts';
 import { splitUtf8 } from './output-buffer.ts';
+import type { CommandJobs } from './command-jobs.ts';
 
-/** The three ledger writes a command makes. The runtime passes an emitter instead. */
+/**
+ * The three ledger writes a command makes, and an optional liveness beat. The
+ * runtime passes an emitter instead.
+ */
 export type CommandLedger = Pick<
    RunLedger,
    'appendCommandStarted' | 'appendCommandOutput' | 'appendCommandCompleted'
->;
+> & {
+   /**
+    * Says the run is still working while a command writes nothing: a quiet
+    * build or test run. Liveness only, never a recorded event.
+    */
+   appendProgress?(runId: string): Promise<void>;
+};
+
+/** How often a command or verification that is still running says so. */
+export const PROGRESS_INTERVAL_MS = 30_000;
+
+/**
+ * Calls `beat` every `intervalMs` until the returned stop is called.
+ *
+ * The control plane fails a run whose stream is silent for five minutes, and
+ * a command may run for thirty and print nothing until it ends. A failed beat
+ * is ignored: the next one is 30 seconds away, and the command is unaffected.
+ */
+export function progressHeartbeat(beat: () => Promise<void> | void, intervalMs = PROGRESS_INTERVAL_MS): () => void {
+   const timer = setInterval(() => {
+      try {
+         void Promise.resolve(beat()).catch(() => undefined);
+      } catch {
+         // As above.
+      }
+   }, intervalMs);
+   timer.unref?.();
+   return () => clearInterval(timer);
+}
 
 /**
  * The tool that makes a run something you can watch.
@@ -114,8 +146,21 @@ export interface CommandToolScope {
    session: () => Promise<ExecutionSession>;
    newId: () => string;
    clock?: () => Date;
+   /**
+    * Set in every command's environment (verification.ts `baseCommitEnv`):
+    * `BERRY_BASE_COMMIT`, the commit the run started from, so a test runner
+    * that takes a base runs only the tests the change reaches.
+    */
+   env?: Record<string, string>;
    /** A command's time limit when the agent asks for none; ten minutes by default. */
    timeoutMs?: number;
+   /** Test seam: how often a running command beats; `PROGRESS_INTERVAL_MS` by default. */
+   progressIntervalMs?: number;
+   /**
+    * Set on a runtime that caps each tool call (command-jobs.ts): a command
+    * still running at the reply window is answered with a job id and runs on.
+    */
+   jobs?: CommandJobs;
 }
 
 /** How long a command may run unless the agent asks for longer, and the most it may ask for. */
@@ -152,7 +197,15 @@ export function runCommandTool(scope: CommandToolScope): Tool {
          'Never install a browser or the playwright package, and never search the filesystem for either. ' +
          'Install a repository\'s dependencies once (`npm ci` when a lockfile is already committed, otherwise `npm install`, or that repository\'s package manager). ' +
          'Never `--package-lock-only` as that install, and never delete node_modules or install again because npm printed an audit, funding or deprecation notice. ' +
-         `A command is stopped after ${DEFAULT_COMMAND_TIMEOUT_MS / 60_000} minutes unless you set timeoutMinutes (up to ${MAX_COMMAND_TIMEOUT_MINUTES}) for one you know is long.`,
+         `A command is stopped after ${DEFAULT_COMMAND_TIMEOUT_MS / 60_000} minutes unless you set timeoutMinutes (up to ${MAX_COMMAND_TIMEOUT_MINUTES}) for one you know is long. ` +
+         // 2026-12-19: a run spent six of its minutes on a whole database-backed
+         // suite piped through `tail`, silent until it ended, after its own
+         // tests had passed.
+         'Test only what you changed: run the test files for the code you touched (or the runner\'s related-tests mode: ' +
+         '`vitest related <files>`, `jest --findRelatedTests <files>`, `pytest <test files>`, `go test ./<package>/...`), never the whole suite. ' +
+         '$BERRY_BASE_COMMIT is the commit this run started from: `git diff --name-only "$BERRY_BASE_COMMIT"` lists what you changed, ' +
+         'and a project test script that reads it runs only the tests your change reaches; the checks at the end get it too. ' +
+         'Do not pipe a long command through tail or head: you already get the start and the end of its output, and a pipe hides it until the command ends.',
       inputSchema: z.object({
          command: z.string().describe('A shell command, e.g. "pnpm install" or "pnpm test"'),
          cwd: z
@@ -176,31 +229,61 @@ export function runCommandTool(scope: CommandToolScope): Tool {
          if (searched !== null) return { error: searched, exitCode: null };
          const refusal = await refuseRepeatInstall(scope, trimmed, cwd, context);
          if (refusal !== null) return { error: refusal, exitCode: null };
-         const run = await runInWorkspace(
-            scope,
-            {
-               command: trimmed,
-               cwd,
-               limitMs: timeoutMinutes ? timeoutMinutes * 60_000 : (scope.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS),
-               timeoutAdvice:
-                  'If it is a long build or test, run it again with a larger timeoutMinutes; if it was waiting on ' +
-                  'input or downloading something large, find a lighter way.',
-            },
-            context
-         );
-         if ('unavailable' in run) return { error: run.unavailable, exitCode: null };
-         if (run.timedOut) {
-            return { error: run.failure, exitCode: null, stdout: run.stdout, stderr: run.stderr };
-         }
-         if (run.failure !== null && run.exitCode === null) {
-            return { error: run.failure, exitCode: null };
-         }
-         return {
-            exitCode: run.exitCode,
-            stdout: run.stdout,
-            stderr: run.stderr,
-            ...(run.truncated ? { note: 'output was truncated in the run log' } : {}),
+         const input = {
+            command: trimmed,
+            cwd,
+            limitMs: timeoutMinutes ? timeoutMinutes * 60_000 : (scope.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS),
+            timeoutAdvice:
+               'If it is a long build or test, run it again with a larger timeoutMinutes; if it was waiting on ' +
+               'input or downloading something large, find a lighter way.',
          };
+         const jobs = scope.jobs;
+         if (!jobs?.enabled) return commandResult(await runInWorkspace(scope, input, context));
+         const job = jobs.start(trimmed, (observe) => runInWorkspace(scope, { ...input, observe }, context));
+         const settled = await jobs.within(job);
+         return settled ? commandResult(settled) : jobs.running(job);
+      },
+   });
+}
+
+/** What run_command, or wait_for_command, answers for a command that has ended. */
+export function commandResult(run: Executed | Unavailable): Record<string, unknown> {
+   if ('unavailable' in run) return { error: run.unavailable, exitCode: null };
+   if (run.timedOut) {
+      return { error: run.failure, exitCode: null, stdout: run.stdout, stderr: run.stderr };
+   }
+   if (run.failure !== null && run.exitCode === null) {
+      return { error: run.failure, exitCode: null };
+   }
+   return {
+      exitCode: run.exitCode,
+      stdout: run.stdout,
+      stderr: run.stderr,
+      ...(run.truncated ? { note: 'output was truncated in the run log' } : {}),
+   };
+}
+
+/**
+ * Waits for a command run_command answered while it was still running
+ * (command-jobs.ts). Offered only on a runtime that caps each tool call.
+ */
+export function waitForCommandTool(jobs: CommandJobs): Tool {
+   const seconds = Math.round(jobs.replyWithinMs / 1000);
+   return tool({
+      name: 'wait_for_command',
+      description:
+         `Wait up to ${seconds} seconds for a command that run_command reported as still running, and return its result ` +
+         'when it ends, or its output so far. Call it again while it is still running; do not run the command again.',
+      inputSchema: z.object({
+         jobId: z.string().describe('The jobId run_command returned, e.g. "cmd-1".'),
+      }),
+      callback: async ({ jobId }) => {
+         const job = jobs.get(jobId);
+         if (!job) {
+            return { error: `No running command has jobId ${jobId}. It may have ended and been reported already; run_command starts a new one.` };
+         }
+         const settled = await jobs.within(job);
+         return settled ? commandResult(settled) : jobs.running(job);
       },
    });
 }
@@ -232,7 +315,14 @@ export interface Unavailable {
  */
 export async function runInWorkspace(
    scope: CommandToolScope,
-   input: { command: string; cwd?: string | undefined; limitMs: number; timeoutAdvice?: string },
+   input: {
+      command: string;
+      cwd?: string | undefined;
+      limitMs: number;
+      timeoutAdvice?: string;
+      /** Sees the output as it arrives: a background command reports it before it ends. */
+      observe?: (stream: 'stdout' | 'stderr', text: string) => void;
+   },
    context?: ToolContext
 ): Promise<Executed | Unavailable> {
    const clock = scope.clock ?? (() => new Date());
@@ -275,10 +365,15 @@ export async function runInWorkspace(
    const tail = new HeadAndTail(MODEL_HEAD_BYTES, MODEL_TAIL_BYTES);
    let exitCode: number | null = null;
    let failure: string | null = null;
+   const progress = scope.ledger.appendProgress;
+   const stopBeating = progress
+      ? progressHeartbeat(() => progress.call(scope.ledger, scope.runId), scope.progressIntervalMs)
+      : () => undefined;
 
    try {
       const options = {
          ...(directory === null ? {} : { cwd: directory }),
+         ...(scope.env && Object.keys(scope.env).length > 0 ? { env: scope.env } : {}),
          signal: stop,
          timeoutMs: input.limitMs + SUBSTRATE_GRACE_MS,
       };
@@ -288,6 +383,7 @@ export async function runInWorkspace(
             case 'stderr':
                await recorder.write(event.type, event.data);
                tail.write(event.type, event.data);
+               input.observe?.(event.type, event.data);
                break;
             case 'exit':
                exitCode = event.exitCode;
@@ -308,6 +404,8 @@ export async function runInWorkspace(
          : error instanceof Error
            ? error.message
            : String(error);
+   } finally {
+      stopBeating();
    }
    // A command stopped at its limit ends however the workspace ends a
    // killed process; what the agent needs to know is that it ran out of time.
@@ -420,7 +518,7 @@ class OutputRecorder {
  * rewrote the same probe test thirteen times while React's warning sat in
  * the part it never saw.
  */
-class HeadAndTail {
+export class HeadAndTail {
    readonly #headLimit: number;
    readonly #tailLimit: number;
    readonly #head: Record<'stdout' | 'stderr', string> = { stdout: '', stderr: '' };

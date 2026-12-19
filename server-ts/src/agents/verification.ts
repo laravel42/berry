@@ -48,12 +48,25 @@ export interface VerifyOptions {
    /** The checkout, so commands run where the code is. */
    directory: string;
    commands: string[];
+   /**
+    * Set for every command. `BERRY_BASE_COMMIT` (see `baseCommitEnv`) is the
+    * commit the run started from, so a project's test runner can run only the
+    * tests the change reaches instead of the whole suite.
+    */
+   env?: Record<string, string>;
    /** Per command. A hung step must not hold the run open. */
    commandTimeoutMs?: number;
    /** Across the whole set, so ten slow steps cannot add up to an hour. */
    totalBudgetMs?: number;
    clock?: () => Date;
+   /** Called about every 30 seconds while the checks run: liveness for the stream. */
+   onProgress?: () => void;
+   /** Test seam for the interval above. */
+   progressIntervalMs?: number;
 }
+
+/** How often a running verification says it is still going. */
+const PROGRESS_INTERVAL_MS = 30_000;
 
 const DEFAULT_COMMAND_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_TOTAL_BUDGET_MS = 20 * 60_000;
@@ -61,27 +74,37 @@ const DEFAULT_TOTAL_BUDGET_MS = 20 * 60_000;
 /** Per command. A reviewer reads the end of a failure, not the middle of a build. */
 const MAX_OUTPUT_BYTES = 4 * 1024;
 
+/**
+ * The variable every command of a run gets: the commit its branch started
+ * from. `git diff --name-only "$BERRY_BASE_COMMIT"` lists what the run
+ * changed, and a runner that accepts a base (Berry's own `test:server` reads
+ * it) tests only that. Empty when the run has no base.
+ */
+export function baseCommitEnv(baseCommit: string | null | undefined): Record<string, string> {
+   return baseCommit && /^[0-9a-f]{7,64}$/.test(baseCommit) ? { BERRY_BASE_COMMIT: baseCommit } : {};
+}
+
 export async function verify(options: VerifyOptions): Promise<VerificationReport> {
    const clock = options.clock ?? (() => new Date());
    const startedAt = clock().getTime();
    const budget = options.totalBudgetMs ?? DEFAULT_TOTAL_BUDGET_MS;
    const perCommand = options.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
+   // A suite can take twenty minutes and print nothing the stream carries;
+   // the beat keeps the run from being failed as idle meanwhile.
+   const beat = options.onProgress;
+   const timer = beat ? setInterval(() => {
+      try {
+         beat();
+      } catch {
+         // Liveness only; the checks go on.
+      }
+   }, options.progressIntervalMs ?? PROGRESS_INTERVAL_MS) : null;
+   timer?.unref?.();
 
    const results: VerificationResult[] = [];
    let complete = true;
 
-   for (const raw of options.commands) {
-      const command = raw.trim();
-      if (command === '') continue;
-
-      const spent = clock().getTime() - startedAt;
-      if (spent >= budget) {
-         // Said rather than silently dropped: a report missing its last two
-         // commands reads as though they passed.
-         complete = false;
-         break;
-      }
-
+   const runOne = async (command: string, spent: number): Promise<VerificationResult> => {
       const began = clock().getTime();
       let exitCode: number | null = null;
       let error: string | null = null;
@@ -90,6 +113,7 @@ export async function verify(options: VerifyOptions): Promise<VerificationReport
       try {
          const result = await options.session.exec(command, {
             cwd: options.directory,
+            ...(options.env ? { env: options.env } : {}),
             // Whichever is smaller: a command may not exceed what is left.
             timeoutMs: Math.min(perCommand, budget - spent),
          });
@@ -103,14 +127,31 @@ export async function verify(options: VerifyOptions): Promise<VerificationReport
          error = cause instanceof Error ? cause.message : String(cause);
       }
 
-      results.push({
+      return {
          command,
          exitCode,
          passed: exitCode === 0,
          durationMs: Math.max(0, clock().getTime() - began),
          output,
          error,
-      });
+      };
+   };
+
+   try {
+      // Consecutive read-only checks (a type check beside a lint) run side by
+      // side; anything else — a test suite, a build — runs alone, in order.
+      for (const group of groups(options.commands)) {
+         const spent = clock().getTime() - startedAt;
+         if (spent >= budget) {
+            // Said rather than silently dropped: a report missing its last two
+            // commands reads as though they passed.
+            complete = false;
+            break;
+         }
+         results.push(...(await Promise.all(group.map((command) => runOne(command, spent)))));
+      }
+   } finally {
+      if (timer) clearInterval(timer);
    }
 
    return {
@@ -121,6 +162,43 @@ export async function verify(options: VerifyOptions): Promise<VerificationReport
       complete,
       durationMs: Math.max(0, clock().getTime() - startedAt),
    };
+}
+
+/**
+ * A check that only reads the tree: a type check with no output, or a lint
+ * that fixes nothing. Deliberately narrow — a package script is trusted only
+ * under one of these names, and anything chained, redirected or fixing is not
+ * read-only, whatever it is called.
+ */
+export function isReadOnlyCheck(command: string): boolean {
+   const text = command.trim();
+   if (/[;&|<>`$()]|\n/.test(text)) return false;
+   if (/--fix\b|--write\b|\bformat\b/.test(text)) return false;
+   if (/^(?:npm|pnpm|yarn|bun)(?:\s+run)?\s+(?:lint|typecheck|type-check|check-types)$/.test(text)) return true;
+   if (/^(?:npx\s+|pnpm\s+exec\s+|yarn\s+|bunx\s+)?tsc\b(?=.*\s--noEmit\b)(?!.*\s--build\b)(?!.*\s-b\b)/.test(text)) return true;
+   if (/^(?:npx\s+|pnpm\s+exec\s+|yarn\s+|bunx\s+)?eslint\b/.test(text)) return true;
+   return false;
+}
+
+/** The commands, in order, with each run of consecutive read-only checks grouped. */
+function groups(commands: string[]): string[][] {
+   const out: string[][] = [];
+   let parallel: string[] | null = null;
+   for (const raw of commands) {
+      const command = raw.trim();
+      if (command === '') continue;
+      if (isReadOnlyCheck(command)) {
+         if (!parallel) {
+            parallel = [];
+            out.push(parallel);
+         }
+         parallel.push(command);
+      } else {
+         parallel = null;
+         out.push([command]);
+      }
+   }
+   return out;
 }
 
 /**

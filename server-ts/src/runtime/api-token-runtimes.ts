@@ -1,3 +1,4 @@
+import { awsRegion } from './ai-runtime-catalog.ts';
 import { LMSTUDIO_DEFAULT_BASE_URL } from './lmstudio-endpoint.ts';
 
 /**
@@ -135,8 +136,10 @@ export async function listApiTokenModels(
    runtimeId: string,
    token: string | null,
    fetchImpl: FetchLike = fetch,
-   baseUrl?: string
+   baseUrl?: string,
+   region?: string
 ): Promise<ApiTokenModel[]> {
+   if (runtimeId === 'bedrock') return listBedrockModels(token, region, fetchImpl);
    const probe = PROBES[runtimeId];
    if (!probe) {
       throw new ApiTokenError('AI_RUNTIME_AUTH_UNAVAILABLE', 'That runtime does not take an API token.');
@@ -183,6 +186,148 @@ export async function listApiTokenModels(
       );
    }
    return models;
+}
+
+/** Bedrock's lists can be long; inference profiles and on-demand models together. */
+const BEDROCK_LIMIT = 200;
+
+/**
+ * Lists what a Bedrock API key may call in one Region: the cross-Region
+ * inference profiles (how most current models are called) and the text
+ * models offered on demand. The key is a bearer token on the control plane,
+ * as on the runtime (`bedrock:CallWithBearerToken`).
+ */
+async function listBedrockModels(
+   token: string | null,
+   region: string | undefined,
+   fetchImpl: FetchLike
+): Promise<ApiTokenModel[]> {
+   if (!token) throw new ApiTokenError('AI_RUNTIME_AUTH_FAILED', 'Paste a Bedrock API key.');
+   const place = region === undefined ? null : awsRegion(region);
+   if (place === null) {
+      throw new ApiTokenError('AI_RUNTIME_AUTH_FAILED', 'Name the AWS Region the key is for, such as us-east-1.');
+   }
+   const origin = `https://bedrock.${place}.amazonaws.com`;
+   const unreachable = `Amazon Bedrock could not be reached in ${place}.`;
+   const ask = async (path: string): Promise<unknown> => {
+      let response: Response;
+      try {
+         response = await fetchImpl(`${origin}${path}`, {
+            method: 'GET',
+            redirect: 'error',
+            signal: AbortSignal.timeout(TIMEOUT_MS),
+            headers: { accept: 'application/json', authorization: `Bearer ${token}` },
+         });
+      } catch {
+         throw new ApiTokenError('AI_RUNTIME_AUTH_UNAVAILABLE', unreachable);
+      }
+      if (response.status === 401 || response.status === 403) {
+         throw new ApiTokenError(
+            'AI_RUNTIME_AUTH_FAILED',
+            `Amazon Bedrock refused that API key in ${place}. Check the Region, and that the key may list and invoke models.`
+         );
+      }
+      if (!response.ok) throw new ApiTokenError('AI_RUNTIME_AUTH_UNAVAILABLE', unreachable);
+      try {
+         return await response.json();
+      } catch {
+         throw new ApiTokenError('AI_RUNTIME_AUTH_UNAVAILABLE', unreachable);
+      }
+   };
+   const profiles = await ask('/inference-profiles?typeEquals=SYSTEM_DEFINED&maxResults=1000');
+   const foundation = await ask('/foundation-models?byOutputModality=TEXT&byInferenceType=ON_DEMAND');
+   const models = [
+      ...fromList(profiles, 'inferenceProfileSummaries', (row) => {
+         if (row.status !== undefined && row.status !== 'ACTIVE') return null;
+         const id = text(row.inferenceProfileId);
+         return id === null ? null : { id, name: text(row.inferenceProfileName) ?? id };
+      }),
+      ...fromList(foundation, 'modelSummaries', (row) => {
+         const lifecycle = row.modelLifecycle as { status?: unknown } | undefined;
+         if (lifecycle?.status !== undefined && lifecycle.status !== 'ACTIVE') return null;
+         const id = text(row.modelId);
+         if (id === null) return null;
+         const name = text(row.modelName);
+         const provider = text(row.providerName);
+         return { id, name: name ? (provider ? `${provider} ${name}` : name) : id };
+      }),
+   ]
+      .filter((model) => bedrockRunsTasks(model.id))
+      .filter((model, index, all) => all.findIndex((other) => other.id === model.id) === index)
+      .toSorted(compareBedrockModels)
+      .slice(0, BEDROCK_LIMIT);
+   if (models.length === 0) {
+      throw new ApiTokenError('AI_RUNTIME_AUTH_FAILED', `Amazon Bedrock listed no text models in ${place}.`);
+   }
+   return models;
+}
+
+/**
+ * Bedrock models that cannot run a Berry task: no tool use on Converse
+ * (every task calls tools), or not a chat model at all. Matched on the id
+ * after any inference-profile prefix, so `us.deepseek.r1-v1:0` goes too.
+ */
+const BEDROCK_NO_TOOLS = [
+   /embed/i,
+   /rerank/i,
+   /^amazon\.titan-/i,
+   /^ai21\.j2-/i,
+   /^anthropic\.claude-(?:v2|instant)/i,
+   /^cohere\.command-(?:text|light)/i,
+   /^meta\.llama2-/i,
+   /^meta\.llama3-(?:8b|70b)-instruct/i,
+   /^mistral\.(?:mistral-7b|mixtral-8x7b)/i,
+   /^deepseek\.r1/i,
+];
+
+const BEDROCK_PROFILE_PREFIX = /^(?:us|us-gov|eu|apac|jp|au|ca|global)\./i;
+
+/** Strips a cross-Region inference profile's prefix (`us.`, `eu.`, `apac.`, `global.` …) and an ARN's path. */
+function bedrockBaseId(id: string): string {
+   const tail = id.includes('/') ? id.slice(id.lastIndexOf('/') + 1) : id;
+   return tail.replace(BEDROCK_PROFILE_PREFIX, '');
+}
+
+export function bedrockRunsTasks(id: string): boolean {
+   const base = bedrockBaseId(id);
+   return !BEDROCK_NO_TOOLS.some((pattern) => pattern.test(base));
+}
+
+/**
+ * How good a default this Bedrock model is, lower first. Claude called
+ * through an inference profile is what most Bedrock accounts can invoke on
+ * demand and is the strongest at tool use, so it leads; Sonnet before Opus
+ * (cost) before Haiku, newest first. The first listed model is the default a
+ * connection runs on, so alphabetical order picked whatever sorted first
+ * (`ai21…`, `amazon.nova-micro`).
+ */
+function bedrockRank(id: string): [number, number, number] {
+   const base = bedrockBaseId(id);
+   const claude = /^anthropic\.claude-/i.test(base);
+   const profile = BEDROCK_PROFILE_PREFIX.test(id);
+   const group = claude ? (profile ? 0 : 1) : /^(?:amazon\.nova|mistral\.|meta\.|cohere\.|qwen\.|openai\.)/i.test(base) ? 2 : 3;
+   if (!claude) return [group, 0, 0];
+   const family = /sonnet/i.test(base) ? 0 : /opus/i.test(base) ? 1 : /haiku/i.test(base) ? 2 : 3;
+   // claude-sonnet-4-5-20250929-v1:0 and claude-3-7-sonnet-20250219-v1:0 both
+   // carry their version as the small numbers left once the date and the
+   // `-v1:0` suffix are gone.
+   const numbers = base
+      .replace(/-v\d+(?::\d+)?$/i, '')
+      .replace(/-\d{8}/g, '')
+      .match(/\d+/g) ?? [];
+   const major = Number(numbers[0] ?? 0);
+   const minor = Number(numbers[1] ?? 0);
+   return [group, family, -(major * 100 + (minor < 100 ? minor : 0))];
+}
+
+export function compareBedrockModels(left: ApiTokenModel, right: ApiTokenModel): number {
+   const a = bedrockRank(left.id);
+   const b = bedrockRank(right.id);
+   for (let index = 0; index < a.length; index += 1) {
+      const difference = (a[index] ?? 0) - (b[index] ?? 0);
+      if (difference !== 0) return difference;
+   }
+   return left.id.localeCompare(right.id);
 }
 
 function text(value: unknown): string | null {

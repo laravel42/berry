@@ -1,16 +1,19 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import type { BearerResolver } from '../auth/credentials.ts';
+import type { BoardRepository } from '../core/boards.ts';
 import { InvalidParent, type Comment, type CommentRepository } from '../core/comments.ts';
 import {
    apiStatusToDb,
    dbStatusToApi,
    InvalidTransition,
    OpenPullRequest,
+   ProjectNotFound,
    type Issue,
    type IssuePatch,
    type IssueRepository,
 } from '../core/issues.ts';
+import type { Project, ProjectPatch, ProjectRepository } from '../core/projects.ts';
 import type { Sql } from '../db/pool.ts';
 import { json } from '../http/app.ts';
 import { ApiError } from '../http/errors.ts';
@@ -49,6 +52,8 @@ export interface PublicApiOptions {
    sql: Sql;
    issues: IssueRepository;
    comments: CommentRepository;
+   boards: BoardRepository;
+   projects: ProjectRepository;
    plugins: PluginRuntimeStore | null;
    /** Null without INTEGRATION_ENCRYPTION_KEY: a plugin cannot read its sealed secrets. */
    installations: PluginRepository | null;
@@ -58,6 +63,22 @@ export interface PublicApiOptions {
 
 const STATUSES = ['backlog', 'todo', 'inProgress', 'inReview', 'done', 'blocked', 'cancelled'] as const;
 const PRIORITIES = ['none', 'urgent', 'high', 'medium', 'low'] as const;
+const PROJECT_STATUSES = ['planned', 'active', 'paused', 'completed', 'cancelled'] as const;
+const PROJECT_PRIORITIES = ['none', 'low', 'medium', 'high', 'urgent'] as const;
+const PROJECT_HEALTHS = ['noUpdate', 'onTrack', 'atRisk', 'offTrack'] as const;
+const HEALTH_TO_DB: Record<string, string> = {
+   noUpdate: 'no_update',
+   onTrack: 'on_track',
+   atRisk: 'at_risk',
+   offTrack: 'off_track',
+};
+const HEALTH_TO_API: Record<string, string> = {
+   no_update: 'noUpdate',
+   on_track: 'onTrack',
+   at_risk: 'atRisk',
+   off_track: 'offTrack',
+};
+
 
 const patchSchema = z
    .object({
@@ -75,6 +96,51 @@ const commentSchema = z
       parentId: z.uuid().nullable().optional(),
    })
    .strict();
+
+const issueCreateSchema = z
+   .object({
+      boardId: z.uuid(),
+      title: z.string().trim().min(1).max(500),
+      description: z.string().max(100_000).nullable().optional(),
+      status: z.enum(STATUSES).optional(),
+      priority: z.enum(PRIORITIES).optional(),
+      projectId: z.uuid().nullable().optional(),
+      assignee: z
+         .object({ type: z.enum(['user', 'agent']), id: z.uuid() })
+         .nullable()
+         .optional(),
+      startDate: z.iso.date().nullable().optional(),
+      dueDate: z.iso.date().nullable().optional(),
+      sortOrder: z.number().int().min(0).optional(),
+   })
+   .strict();
+
+const projectCreateSchema = z
+   .object({
+      /** Required of a personal token; a plugin token is bound to its workspace already. */
+      workspaceId: z.uuid().optional(),
+      name: z.string().trim().min(1).max(200),
+      description: z.string().max(100_000).nullable().optional(),
+      status: z.enum(PROJECT_STATUSES).optional(),
+      priority: z.enum(PROJECT_PRIORITIES).optional(),
+      health: z.enum(PROJECT_HEALTHS).optional(),
+      startDate: z.iso.date().nullable().optional(),
+      targetDate: z.iso.date().nullable().optional(),
+   })
+   .strict();
+
+const projectPatchSchema = z
+   .object({
+      name: z.string().trim().min(1).max(200).optional(),
+      description: z.string().max(100_000).nullable().optional(),
+      status: z.enum(PROJECT_STATUSES).optional(),
+      priority: z.enum(PROJECT_PRIORITIES).optional(),
+      health: z.enum(PROJECT_HEALTHS).optional(),
+      startDate: z.iso.date().nullable().optional(),
+      targetDate: z.iso.date().nullable().optional(),
+   })
+   .strict()
+   .refine((value) => Object.keys(value).length > 0, 'Name at least one field to change.');
 
 const storageSchema = z.object({ value: z.json() }).strict();
 
@@ -133,6 +199,92 @@ function publicApiRoutes(options: PublicApiOptions): Hono<{ Variables: PublicApi
       const response = json({ config: installation.config, secrets });
       response.headers.set('Cache-Control', 'no-store');
       return response;
+   });
+
+   route.get('/issues', async (context) => {
+      const principal = context.get('principal');
+      requireScope(principal, 'issues:read');
+      const boardId = z.uuid().safeParse(context.req.query('boardId') ?? '');
+      if (!boardId.success) throw new ApiError(422, 'VALIDATION_FAILED', 'boardId must be a UUID.');
+      const scope = await options.boards
+         .authorize(actorId(principal), boardId.data, 'product.read')
+         .catch(mapBoardError);
+      if (principal.kind === 'plugin' && scope.workspaceId !== principal.plugin.workspaceId) {
+         throw ApiError.notFound('Board');
+      }
+      const first = Math.min(100, Math.max(1, Number(context.req.query('first') ?? '50') || 50));
+      const statuses = z.enum(STATUSES).array().safeParse(splitParam(context.req.query('status')));
+      const priorities = z.enum(PRIORITIES).array().safeParse(splitParam(context.req.query('priority')));
+      if (!statuses.success || !priorities.success) {
+         throw new ApiError(422, 'VALIDATION_FAILED', 'status and priority take comma-separated known values.');
+      }
+      const found = await options.issues.list({
+         boardId: boardId.data,
+         statuses: statuses.data.length > 0 ? statuses.data.map(apiStatusToDb) : null,
+         priorities: priorities.data.length > 0 ? priorities.data : null,
+         assignee: null,
+         query: context.req.query('q') ?? null,
+         after: null,
+         limit: first,
+      });
+      return json({ nodes: found.map(serializeIssue) });
+   });
+
+   route.post('/issues', async (context) => {
+      const principal = context.get('principal');
+      requireScope(principal, 'issues:write');
+      const body = await readJson(context, issueCreateSchema);
+      const scope = await options.boards
+         .authorize(actorId(principal), body.boardId, 'product.write')
+         .catch(mapBoardError);
+      // A plugin is bound to one workspace; a board outside it does not exist.
+      if (principal.kind === 'plugin' && scope.workspaceId !== principal.plugin.workspaceId) {
+         throw ApiError.notFound('Board');
+      }
+      // `in_review` and `done` cannot be an issue's first state: both mean work
+      // has already been through a stage that never happened.
+      const status = body.status ?? 'backlog';
+      if (status === 'inReview' || status === 'done') {
+         throw new ApiError(409, 'INVALID_TRANSITION', `An issue cannot start as ${status}.`);
+      }
+      if (
+         body.startDate !== undefined && body.startDate !== null &&
+         body.dueDate !== undefined && body.dueDate !== null &&
+         body.startDate > body.dueDate
+      ) {
+         throw new ApiError(422, 'VALIDATION_FAILED', 'startDate must not be after dueDate.');
+      }
+      if (body.assignee) {
+         const present = await options.issues.assigneeExistsInWorkspace(
+            scope.workspaceId, body.assignee.type, body.assignee.id
+         );
+         if (!present) {
+            throw new ApiError(422, 'VALIDATION_FAILED', 'assignee is not a member of this workspace.');
+         }
+      }
+      const sortOrder = body.sortOrder ?? (await nextSortOrder(options.sql, body.boardId));
+      const created = await options.issues
+         .create({
+            boardId: body.boardId,
+            title: body.title,
+            description: body.description ?? null,
+            status: apiStatusToDb(status),
+            priority: body.priority ?? 'none',
+            sortOrder,
+            startDate: body.startDate ?? null,
+            dueDate: body.dueDate ?? null,
+            assignee: body.assignee ?? null,
+            project: body.projectId ?? null,
+            createdBy: actorId(principal),
+         })
+         .catch((error: unknown) => {
+            if (error instanceof ProjectNotFound) {
+               throw new ApiError(422, 'VALIDATION_FAILED', 'projectId does not name a project in this workspace.');
+            }
+            return mapIssueError(error);
+         });
+      await publish(options.broadcaster, created.events);
+      return json(serializeIssue(created.issue), 201);
    });
 
    route.get('/issues/:ref', async (context) => {
@@ -204,6 +356,78 @@ function publicApiRoutes(options: PublicApiOptions): Hono<{ Variables: PublicApi
       return json(serializeComment(created.comment), 201);
    });
 
+   route.get('/projects', async (context) => {
+      const principal = context.get('principal');
+      requireScope(principal, 'projects:read');
+      const workspaceId = await resolveWorkspace(options, principal, context.req.query('workspaceId') ?? null, 'product.read');
+      const first = Math.min(100, Math.max(1, Number(context.req.query('first') ?? '50') || 50));
+      const status = optionalEnum(context.req.query('status'), PROJECT_STATUSES);
+      const priority = optionalEnum(context.req.query('priority'), PROJECT_PRIORITIES);
+      const found = await options.projects.list(
+         workspaceId,
+         { query: context.req.query('q') ?? '', status, priority },
+         null,
+         first
+      );
+      return json({ nodes: found.map(serializeProject) });
+   });
+
+   route.post('/projects', async (context) => {
+      const principal = context.get('principal');
+      requireScope(principal, 'projects:write');
+      const body = await readJson(context, projectCreateSchema);
+      const workspaceId = await resolveWorkspace(options, principal, body.workspaceId ?? null, 'product.write');
+      const created = await options.projects
+         .create({
+            workspaceId,
+            name: body.name,
+            description: body.description ?? null,
+            status: body.status ?? 'planned',
+            priority: body.priority ?? 'none',
+            ...(body.health !== undefined ? { health: HEALTH_TO_DB[body.health] } : {}),
+            startDate: body.startDate ?? null,
+            targetDate: body.targetDate ?? null,
+            githubRepoId: null,
+            githubRepoFullName: null,
+            createdBy: actorId(principal),
+         })
+         .catch(mapProjectError);
+      return json(serializeProject(created), 201);
+   });
+
+   route.get('/projects/:id', async (context) => {
+      const principal = context.get('principal');
+      requireScope(principal, 'projects:read');
+      const project = await loadProject(options, principal, context.req.param('id'), 'product.read');
+      return json(serializeProject(project));
+   });
+
+   route.patch('/projects/:id', async (context) => {
+      const principal = context.get('principal');
+      requireScope(principal, 'projects:write');
+      const project = await loadProject(options, principal, context.req.param('id'), 'product.write');
+      const body = await readJson(context, projectPatchSchema);
+      const patch: ProjectPatch = {
+         descriptionSet: body.description !== undefined,
+         startDateSet: body.startDate !== undefined,
+         targetDateSet: body.targetDate !== undefined,
+         githubRepoSet: false,
+         gitlabRepoSet: false,
+         leadSet: false,
+         ...(body.name !== undefined ? { name: body.name } : {}),
+         ...(body.description !== undefined ? { description: body.description } : {}),
+         ...(body.status !== undefined ? { status: body.status } : {}),
+         ...(body.priority !== undefined ? { priority: body.priority } : {}),
+         ...(body.health !== undefined ? { health: HEALTH_TO_DB[body.health] } : {}),
+         ...(body.startDate !== undefined ? { startDate: body.startDate } : {}),
+         ...(body.targetDate !== undefined ? { targetDate: body.targetDate } : {}),
+      };
+      const updated = await options.projects
+         .update(project.workspaceId, project.id, patch)
+         .catch(mapProjectError);
+      return json(serializeProject(updated));
+   });
+
    route.get('/storage', async (context) => {
       const principal = context.get('principal');
       const plugin = requirePlugin(principal);
@@ -256,6 +480,81 @@ function publicApiRoutes(options: PublicApiOptions): Hono<{ Variables: PublicApi
    });
 
    return route;
+}
+
+/**
+ * The workspace a project call runs in. A plugin token is bound to its own
+ * workspace (a `workspaceId` naming another reads as missing); a personal
+ * token must name one it belongs to, checked through the same membership query
+ * the product API uses.
+ */
+async function resolveWorkspace(
+   options: PublicApiOptions,
+   principal: ApiPrincipal,
+   workspaceId: string | null,
+   permission: Permission
+): Promise<string> {
+   if (principal.kind === 'plugin') {
+      if (workspaceId !== null && workspaceId !== principal.plugin.workspaceId) {
+         throw ApiError.notFound('Workspace');
+      }
+      return principal.plugin.workspaceId;
+   }
+   if (workspaceId === null) {
+      throw new ApiError(422, 'VALIDATION_FAILED', 'workspaceId is required.');
+   }
+   const scope = await options.projects.authorize(actorId(principal), workspaceId, permission).catch(mapProjectError);
+   return scope.workspaceId;
+}
+
+async function loadProject(
+   options: PublicApiOptions,
+   principal: ApiPrincipal,
+   projectId: string,
+   permission: Permission
+): Promise<Project> {
+   const workspaceId = await options.projects.workspaceFor(projectId);
+   if (workspaceId === null) throw ApiError.notFound('Project');
+   // A plugin is bound to one workspace; outside it, a project does not exist.
+   if (principal.kind === 'plugin' && workspaceId !== principal.plugin.workspaceId) {
+      throw ApiError.notFound('Project');
+   }
+   await options.projects.authorize(actorId(principal), workspaceId, permission).catch(mapProjectError);
+   return options.projects.get(workspaceId, projectId).catch(mapProjectError);
+}
+
+async function nextSortOrder(sql: Sql, boardId: string): Promise<number> {
+   const [row] = await sql`
+      SELECT COALESCE(MAX(sort_order), 0) + 1 AS next FROM issues WHERE board_id = ${boardId}`;
+   return row?.next as number;
+}
+
+function splitParam(raw: string | undefined): string[] {
+   return (raw ?? '').split(',').map((value) => value.trim()).filter((value) => value.length > 0);
+}
+
+function optionalEnum<T extends string>(raw: string | undefined, values: readonly T[]): T | null {
+   if (raw === undefined || raw === '') return null;
+   if (!(values as readonly string[]).includes(raw)) {
+      throw new ApiError(422, 'VALIDATION_FAILED', `Unknown value ${raw}; expected one of ${values.join(', ')}.`);
+   }
+   return raw as T;
+}
+
+function mapBoardError(error: unknown): never {
+   if (error instanceof NotFound) throw ApiError.notFound('Board');
+   if (error instanceof Forbidden) {
+      throw new ApiError(403, 'FORBIDDEN', 'You do not have permission to perform this action.');
+   }
+   throw error;
+}
+
+function mapProjectError(error: unknown): never {
+   if (error instanceof NotFound) throw ApiError.notFound('Project');
+   if (error instanceof Forbidden) {
+      throw new ApiError(403, 'FORBIDDEN', 'You do not have permission to perform this action.');
+   }
+   throw error;
 }
 
 async function loadIssue(
@@ -328,6 +627,27 @@ function serializeIssue(issue: Issue): Record<string, unknown> {
       assignee: issue.assignee ? { type: issue.assignee.type, id: issue.assignee.id, name: issue.assignee.name } : null,
       createdAt: issue.createdAt,
       updatedAt: issue.updatedAt,
+   };
+}
+
+function serializeProject(project: Project): Record<string, unknown> {
+   return {
+      id: project.id,
+      workspaceId: project.workspaceId,
+      name: project.name,
+      description: project.description,
+      status: project.status,
+      priority: project.priority,
+      health: HEALTH_TO_API[project.health] ?? 'noUpdate',
+      startDate: project.startDate,
+      targetDate: project.targetDate,
+      githubRepo: project.githubRepo,
+      gitlabRepo: project.gitlabRepo,
+      gitRepo: project.gitRepo,
+      lead: project.lead,
+      createdBy: project.createdBy,
+      createdAt: project.createdAt,
+      updatedAt: project.updatedAt,
    };
 }
 

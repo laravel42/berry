@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { ApiTokenError, listApiTokenModels } from './api-token-runtimes.ts';
+import { ApiTokenError, bedrockRunsTasks, compareBedrockModels, listApiTokenModels } from './api-token-runtimes.ts';
 
 const json = (status: number, body: unknown): Response =>
    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -170,6 +170,112 @@ describe('LM Studio model lists', () => {
       await assert.rejects(
          () => listApiTokenModels('lmstudio', null, async () => json(200, { data: [{ id: 'text-embedding-bge' }] }), base),
          (error: unknown) => error instanceof ApiTokenError && /Download a model/.test(error.message)
+      );
+   });
+});
+
+describe('Amazon Bedrock model lists', () => {
+   test('lists inference profiles and on-demand text models in the key’s Region, with a bearer token', async () => {
+      const secret = 'bedrock-api-key-secret';
+      const asked: string[] = [];
+      const models = await listApiTokenModels(
+         'bedrock',
+         secret,
+         async (url, init) => {
+            asked.push(url);
+            assert.equal(new Headers(init.headers).get('authorization'), `Bearer ${secret}`);
+            if (url.includes('/inference-profiles')) {
+               return json(200, {
+                  inferenceProfileSummaries: [
+                     { inferenceProfileId: 'us.anthropic.claude-sonnet-4-6', inferenceProfileName: 'US Claude Sonnet 4.6', status: 'ACTIVE' },
+                  ],
+               });
+            }
+            return json(200, {
+               modelSummaries: [
+                  { modelId: 'amazon.nova-lite-v1:0', modelName: 'Nova Lite', providerName: 'Amazon', modelLifecycle: { status: 'ACTIVE' } },
+                  { modelId: 'amazon.titan-embed-text-v2:0', modelName: 'Titan Embeddings', providerName: 'Amazon' },
+                  { modelId: 'old.model-v1', modelName: 'Old', modelLifecycle: { status: 'LEGACY' } },
+               ],
+            });
+         },
+         undefined,
+         'us-east-1'
+      );
+      assert.ok(asked.every((url) => url.startsWith('https://bedrock.us-east-1.amazonaws.com/')));
+      assert.ok(asked.every((url) => !url.includes(secret)));
+      // Claude through its inference profile leads: the first model is the
+      // connection's default, and it has to call tools well.
+      assert.deepEqual(models, [
+         { id: 'us.anthropic.claude-sonnet-4-6', name: 'US Claude Sonnet 4.6' },
+         { id: 'amazon.nova-lite-v1:0', name: 'Amazon Nova Lite' },
+      ]);
+   });
+
+   test('drops models that cannot call tools', () => {
+      for (const id of [
+         'amazon.titan-text-express-v1',
+         'ai21.j2-ultra-v1',
+         'anthropic.claude-v2:1',
+         'anthropic.claude-instant-v1',
+         'meta.llama3-8b-instruct-v1:0',
+         'mistral.mistral-7b-instruct-v0:2',
+         'us.deepseek.r1-v1:0',
+         'cohere.rerank-v3-5:0',
+      ]) {
+         assert.equal(bedrockRunsTasks(id), false, id);
+      }
+      for (const id of ['us.anthropic.claude-sonnet-4-5-20250929-v1:0', 'amazon.nova-pro-v1:0', 'meta.llama3-1-70b-instruct-v1:0']) {
+         assert.equal(bedrockRunsTasks(id), true, id);
+      }
+   });
+
+   test('ranks Claude profiles first, Sonnet before Opus before Haiku, newest first', () => {
+      const ids = [
+         'ai21.jamba-1-5-large-v1:0',
+         'amazon.nova-micro-v1:0',
+         'anthropic.claude-3-5-sonnet-20240620-v1:0',
+         'us.anthropic.claude-3-5-haiku-20241022-v1:0',
+         'us.anthropic.claude-opus-4-1-20250805-v1:0',
+         'us.anthropic.claude-3-7-sonnet-20250219-v1:0',
+         'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+      ];
+      const ranked = ids.map((id) => ({ id, name: id })).toSorted(compareBedrockModels).map((model) => model.id);
+      assert.deepEqual(ranked, [
+         'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+         'us.anthropic.claude-3-7-sonnet-20250219-v1:0',
+         'us.anthropic.claude-opus-4-1-20250805-v1:0',
+         'us.anthropic.claude-3-5-haiku-20241022-v1:0',
+         'anthropic.claude-3-5-sonnet-20240620-v1:0',
+         'amazon.nova-micro-v1:0',
+         'ai21.jamba-1-5-large-v1:0',
+      ]);
+   });
+
+   test('refuses a Region that is not one, before any request', async () => {
+      let called = false;
+      await assert.rejects(
+         () =>
+            listApiTokenModels('bedrock', 'key', async () => {
+               called = true;
+               return json(200, {});
+            }, undefined, 'evil.example.com/x'),
+         (error: unknown) => error instanceof ApiTokenError && error.code === 'AI_RUNTIME_AUTH_FAILED'
+      );
+      assert.equal(called, false);
+   });
+
+   test('a refused key names the Region and not the key', async () => {
+      const secret = 'bedrock-api-key-secret';
+      await assert.rejects(
+         () => listApiTokenModels('bedrock', secret, async () => json(403, { message: secret }), undefined, 'eu-west-1'),
+         (error: unknown) => {
+            assert.ok(error instanceof ApiTokenError);
+            assert.equal(error.code, 'AI_RUNTIME_AUTH_FAILED');
+            assert.match(error.message, /eu-west-1/);
+            assert.equal(error.message.includes(secret), false);
+            return true;
+         }
       );
    });
 });

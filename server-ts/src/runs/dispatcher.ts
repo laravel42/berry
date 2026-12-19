@@ -2,6 +2,8 @@ import { withinTx, type Sql } from '../db/pool.ts';
 import type { Logger } from '../observability/log.ts';
 import { retryAfterFault } from './continuation.ts';
 import { pickupReadyAgentTasks } from './pickup.ts';
+import { appendIssueUpdatedEvent } from './ledger.ts';
+import { pausedRuntimeFilter } from './runtime-health.ts';
 
 /**
  * What turns a queued run into a running one.
@@ -33,8 +35,31 @@ import { pickupReadyAgentTasks } from './pickup.ts';
  * dispatchers reaching for one run means one of them loses and moves on.
  */
 
+/** Why a run nobody will finish is recorded as failed. Always retryable. */
+interface AbandonReason {
+   code: string;
+   message: string;
+}
+
+const ABANDONED: AbandonReason = {
+   code: 'DISPATCH_ABANDONED',
+   message: 'The process running this task stopped before it finished.',
+};
+
 /** How long a claim is good for without a renewal. */
 const LEASE_MS = 60_000;
+
+/**
+ * How long a claimed run may produce no event at all before the sweep treats
+ * it as abandoned even though its lease is still fresh. The heartbeat renews
+ * the lease while the executor awaits the runtime stream, so a runtime that
+ * goes silent would otherwise hold its slot forever; model calls stream
+ * deltas, so five minutes without a single event means the stream is dead.
+ */
+const SILENT_MS = 5 * 60_000;
+// A quiet command or verification step is not silence: the runtime beats
+// every 30 seconds while one runs (`task.progress`), and the executor moves
+// `runs.last_event_at` on each beat.
 
 /** Renewed well inside the lease, so one slow beat is not a lost run. */
 const HEARTBEAT_MS = 15_000;
@@ -80,12 +105,21 @@ export interface DispatcherOptions {
     * Slots kept for interactive runs: single model calls (`kind: 'completion'`)
     * and chat replies. They do not count against `concurrency`, because a
     * person is waiting on them and a task run can hold a slot for an hour.
-    * Defaults to 2.
+    * Defaults to 4 (`BERRY_INTERACTIVE_CONCURRENCY`).
     */
    interactiveConcurrency?: number;
    pollMs?: number;
    leaseMs?: number;
    heartbeatMs?: number;
+   /**
+    * How long a claimed run may stay silent — no `run_events` row — before
+    * the sweep abandons it regardless of lease freshness. Defaults to five
+    * minutes: the heartbeat keeps the lease alive while the runtime stream
+    * is awaited, so lease expiry alone cannot detect a dead stream.
+    */
+   silentMs?: number;
+   /** How long stop() waits for detached runs to settle. Tests whose runs never settle shorten it. */
+   detachGraceMs?: number;
    /**
     * The workspaces this dispatcher serves. Omitted — what a deployment does —
     * means every run in the database.
@@ -115,6 +149,8 @@ export class Dispatcher {
    readonly #pollMs: number;
    readonly #leaseMs: number;
    readonly #heartbeatMs: number;
+   readonly #silentMs: number;
+   readonly #detachGraceMs: number;
    /** The workspaces this dispatcher serves, or null for all of them. */
    readonly #workspaceIds: readonly string[] | null;
    /** AI runtimes this dispatcher may claim, or null when it claims every run. */
@@ -145,10 +181,12 @@ export class Dispatcher {
       this.#executor = options.executor;
       this.#logger = options.logger;
       this.#concurrency = Math.max(1, options.concurrency ?? 2);
-      this.#interactiveConcurrency = Math.max(1, options.interactiveConcurrency ?? 2);
+      this.#interactiveConcurrency = Math.max(1, options.interactiveConcurrency ?? 4);
       this.#pollMs = options.pollMs ?? POLL_MS;
       this.#leaseMs = options.leaseMs ?? LEASE_MS;
       this.#heartbeatMs = options.heartbeatMs ?? HEARTBEAT_MS;
+      this.#silentMs = options.silentMs ?? SILENT_MS;
+      this.#detachGraceMs = options.detachGraceMs ?? DETACH_GRACE_MS;
       this.#workspaceIds =
          options.workspaceIds && options.workspaceIds.length > 0
             ? [...options.workspaceIds]
@@ -226,7 +264,7 @@ export class Dispatcher {
       await Promise.race([
          Promise.allSettled([...this.#settled.values()]),
          new Promise((resolve) => {
-            timer = setTimeout(resolve, DETACH_GRACE_MS);
+            timer = setTimeout(resolve, this.#detachGraceMs);
             timer.unref?.();
          }),
       ]);
@@ -341,7 +379,13 @@ export class Dispatcher {
          // Nonblocking and shared across all dispatcher processes. The claim
          // query is a separate statement so READ COMMITTED sees the previous
          // owner's committed leases rather than a snapshot from before locking.
-         const [lock] = await tx`SELECT pg_try_advisory_xact_lock(hashtextextended('berry:runs:dispatch-capacity', 0)) AS acquired`;
+         // One claimer at a time per scope. A dispatcher confined to some
+         // workspaces (tests, which share one database and run side by side)
+         // locks only those: capacity is counted per agent and runtime, which
+         // belong to one workspace, and a shared key made a confined claim
+         // come back empty whenever another file's dispatcher was claiming.
+         const scope = this.#workspaceIds ? `berry:runs:dispatch-capacity:${[...this.#workspaceIds].sort().join(',')}` : 'berry:runs:dispatch-capacity';
+         const [lock] = await tx`SELECT pg_try_advisory_xact_lock(hashtextextended(${scope}, 0)) AS acquired`;
          if (lock?.acquired !== true) return [];
          const rows = await tx`
             WITH runtime_busy AS (
@@ -384,6 +428,7 @@ export class Dispatcher {
                      AND (r.kind = 'completion' OR r.chat_session_id IS NOT NULL) = ${lane === 'interactive'}
                      ${this.#scope('r')}
                      ${this.#aiRuntimes('r')}
+                     ${pausedRuntimeFilter(this.#sql, 'r')}
                      -- One task per chat session at a time (spec 2.2a): a
                      -- session's run waits while another of its runs is running
                      -- or is ahead of it in claim order.
@@ -420,11 +465,17 @@ export class Dispatcher {
    }
 
    /**
-    * Fails runs whose lease has expired.
+    * Fails runs whose lease has expired, and runs whose stream has gone silent.
     *
     * `dispatch_state <> 'pending'` is what separates abandoned from waiting: a
     * run still pending has not been claimed by anyone, expired lease or not,
     * and belongs to `#claim` rather than here.
+    *
+    * The silent check exists because the heartbeat renews the lease for as long
+    * as the executor is awaiting the runtime stream: a runtime that stops
+    * responding keeps a fresh lease forever, and lease expiry alone would
+    * never reap it. A claimed run with no `run_events` row and no progress
+    * beat newer than `silentMs` (`runs.last_event_at`) is treated as abandoned.
     *
     * Retryable, and phrased for whoever reads it on the task: nothing about
     * the work was wrong, the process doing it went away.
@@ -435,7 +486,14 @@ export class Dispatcher {
           WHERE status IN ('queued', 'running')
             AND dispatch_state <> 'pending'
             AND NOT EXISTS (SELECT 1 FROM ai_runtime_connections c WHERE c.id = runs.ai_runtime_connection_id AND c.metadata ? 'companionId')
-            AND dispatch_lease_until < now()
+            AND (
+               dispatch_lease_until < now()
+               -- Kept on the row (migration 267): every event moves it, and
+               -- so does a runtime's progress beat during a quiet command.
+               -- Reading max(occurred_at) here scanned each run's whole log.
+               OR COALESCE(runs.last_event_at, runs.started_at)
+                  < now() - ${`${this.#silentMs} milliseconds`}::interval
+            )
             ${this.#scope('runs')}
           LIMIT 20`;
 
@@ -456,9 +514,9 @@ export class Dispatcher {
     * process went away, not the task, as any other fault outside the task is
     * (continuation.ts). `owned` when this process holds its lease.
     */
-   async #giveUp(runId: string, owned: boolean): Promise<void> {
+   async #giveUp(runId: string, owned: boolean, failure: AbandonReason = ABANDONED): Promise<void> {
       try {
-         if (!(await this.#abandon(runId, owned))) return;
+         if (!(await this.#abandon(runId, owned, failure))) return;
          const retry = await retryAfterFault(this.#sql, { runId });
          this.#logger.info('recorded an abandoned run', {
             runId,
@@ -512,10 +570,21 @@ export class Dispatcher {
             }
             this.#logger.info(mode === 'resume' ? 'resumed run finished' : 'run finished', { runId, ...summarise(outcome) });
          })
-         .catch((error) => {
+         .catch(async (error) => {
             // The executor records the run's own failure; this is the line
             // that says which process was carrying it when it happened.
             this.#logger.error('run did not finish', { runId, error: message(error) });
+            // The executor itself broke (it could not record an event, say),
+            // so nothing recorded the run's end. Record it now, with the real
+            // reason: left to the sweep, it read "the process stopped" a
+            // minute later, which hid the cause.
+            if (!isDetached(controller.signal)) {
+               clearInterval(heartbeat);
+               await this.#giveUp(runId, true, {
+                  code: 'RUN_RECORDING_FAILED',
+                  message: `Berry could not record this run: ${message(error)}`.slice(0, 2000),
+               });
+            }
          })
          .finally(async () => {
             clearInterval(heartbeat);
@@ -572,7 +641,7 @@ export class Dispatcher {
    }
 
    /** True when this call recorded the run as abandoned. */
-   async #abandon(runId: string, owned = false): Promise<boolean> {
+   async #abandon(runId: string, owned = false, failure: AbandonReason = ABANDONED): Promise<boolean> {
       // Written directly rather than through the ledger's `fail`, because that
       // allocates a sequence and appends an event, and this must also hold for
       // a run whose ledger the dead process left mid-write. The status change
@@ -580,9 +649,14 @@ export class Dispatcher {
       return await this.#sql.begin(async (transaction) => {
          const tx = transaction as unknown as Sql;
          const [run] = await tx`
-            SELECT id, issue_id, board_id, status FROM runs
+            SELECT id, issue_id, board_id, workspace_id, status FROM runs
              WHERE id = ${runId} AND status IN ('queued', 'running')
-               AND (${owned} OR dispatch_lease_until < now())
+               -- Silent past the window counts as gone even under a fresh
+               -- lease: a process that renews a lease but writes nothing is
+               -- the case sweep() looks for, and refusing it here meant such
+               -- a run was never reaped.
+               AND (${owned} OR dispatch_lease_until < now()
+                    OR COALESCE(last_event_at, started_at) < now() - ${`${this.#silentMs} milliseconds`}::interval)
              FOR UPDATE`;
          // Someone else swept it, or it finished between the select and here.
          if (!run) return false;
@@ -590,17 +664,38 @@ export class Dispatcher {
          await tx`
             UPDATE runs
                SET status = 'failed',
-                   failure_code = 'DISPATCH_ABANDONED',
-                   failure_message = 'The process running this task stopped before it finished.',
+                   failure_code = ${failure.code},
+                   failure_message = ${failure.message},
                    failure_retryable = true,
                    dispatch_state = 'failed',
                    dispatch_lease_until = NULL,
                    completed_at = now(),
                    updated_at = now()
              WHERE id = ${runId}`;
-         await tx`
-            UPDATE issues SET active_run_id = NULL, updated_at = now()
-             WHERE id = ${run.issue_id} AND active_run_id = ${runId}`;
+         // As the ledger's `fail` does: nobody is working the task now, so a
+         // task this run had moved to In progress goes back to To do, and the
+         // board is told. Without it the task read "In progress" while its
+         // retry sat queued for a slot.
+         const released = await tx`
+            UPDATE issues
+               SET active_run_id = NULL,
+                   status = CASE WHEN status = 'in_progress' THEN 'todo'::issue_status ELSE status END,
+                   updated_at = now()
+             WHERE id = ${run.issue_id} AND active_run_id = ${runId}
+             RETURNING id`;
+         if (released.length > 0) {
+            const [{ now }] = (await tx`SELECT now()::text AS now`) as unknown as [{ now: string }];
+            await appendIssueUpdatedEvent(
+               tx,
+               {
+                  id: runId,
+                  issueId: run.issue_id as string,
+                  workspaceId: run.workspace_id as string,
+                  boardId: run.board_id as string,
+               },
+               now
+            );
+         }
 
          const [sequence] = await tx`SELECT berry_allocate_run_event_sequence(${runId}) AS n`;
          await tx`
@@ -608,11 +703,7 @@ export class Dispatcher {
             VALUES (gen_random_uuid(), ${runId}, ${run.board_id}, ${run.issue_id},
                     ${Number(sequence!.n)}, 'run.failed',
                     ${tx.json({
-                       failure: {
-                          code: 'DISPATCH_ABANDONED',
-                          message: 'The process running this task stopped before it finished.',
-                          retryable: true,
-                       },
+                       failure: { code: failure.code, message: failure.message, retryable: true },
                     } as never)},
                     true)`;
          return true;

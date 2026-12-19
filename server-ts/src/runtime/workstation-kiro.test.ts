@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after } from 'node:test';
 import type { TaskEnvelope } from './envelope.ts';
 import { workstationKiro } from './workstation-kiro.ts';
+
+// Runs are detached and keep their files under the work root; not the real one.
+const workRoot = mkdtempSync(join(tmpdir(), 'berry-ws-kiro-'));
+process.env.BERRY_WORKSTATION_WORK_ROOT = workRoot;
+after(() => rmSync(workRoot, { recursive: true, force: true }));
 
 const SCRIPT = `
 let raw = '';

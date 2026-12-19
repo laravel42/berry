@@ -55,6 +55,7 @@ test('a boolean capability is reported as it always was', async () => {
       magicLink: false,
       passwordReset: false,
       twoFactor: false,
+      aiProviders: false,
    });
 });
 
@@ -71,6 +72,19 @@ test('modelGateway says whether models are called through a gateway with tiers',
 
 test('voiceAgents is true only when this process can mint a LiveKit token', async () => {
    assert.equal((await capabilitiesOf({ ...base, voiceAgents: true })()).voiceAgents, true);
+});
+
+test('aiProviders is asked for the request that reads it', async () => {
+   const asked: string[] = [];
+   const read = capabilitiesOf({
+      ...base,
+      aiProviders: async (request) => {
+         asked.push(new URL(request.url).search);
+         return true;
+      },
+   });
+   assert.equal((await read()).aiProviders, true);
+   assert.deepEqual(asked, ['']);
 });
 
 test('signInOrigin is the browser origin GitHub sign-in must start on', async () => {

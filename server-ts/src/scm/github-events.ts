@@ -54,22 +54,7 @@ export class GitHubEvents {
       const settings = await this.#deps.settings.get(workspaceId);
       if (!settings.enabled) return IGNORED('GitHub is switched off for this workspace');
 
-      if (event === 'pull_request') {
-         const pr = parsePullRequest(payload);
-         if (!pr) return IGNORED('not a pull request payload');
-         const { id, stale } = await this.#deps.pullRequests.upsertPullRequest(workspaceId, pr);
-         const linked = await this.#deps.pullRequests.linkIssues(workspaceId, id, pr, {
-            autoLink: settings.autoLinkPullRequests,
-         });
-         // A stale delivery describes a past the row has moved beyond, so it
-         // cannot be the merge that closes anything.
-         const closed =
-            !stale && pr.state === 'merged'
-               ? await this.#deps.pullRequests.closeLinkedIssues(workspaceId, id, null)
-               : [];
-         await this.#deps.pullRequests.publishUpdated(workspaceId, [...new Set([...linked, ...closed])], id);
-         return { applied: true, reason: `pull request ${pr.state}` };
-      }
+      if (event === 'pull_request') return this.#pullRequest(workspaceId, payload, settings);
 
       if (event === 'check_run' || event === 'check_suite') {
          const check = parseCheck(event, payload);
@@ -80,6 +65,41 @@ export class GitHubEvents {
       }
 
       return IGNORED(`unhandled event ${event}`);
+   }
+
+   /**
+    * A pull request Berry itself delivered to, read back from GitHub's API
+    * (`pull`: the REST object, the same shape a webhook carries). The task
+    * page lists a task's pull requests from these rows, and they came only
+    * from webhooks, which a server GitHub cannot reach (local development)
+    * never gets: a run's pull request was opened and never shown. Webhooks
+    * still keep the rows current where they arrive.
+    */
+   async recordDelivered(workspaceId: string, pull: Record<string, unknown>): Promise<InboundResult> {
+      const settings = await this.#deps.settings.get(workspaceId);
+      if (!settings.enabled) return IGNORED('GitHub is switched off for this workspace');
+      return this.#pullRequest(workspaceId, { pull_request: pull }, settings);
+   }
+
+   async #pullRequest(
+      workspaceId: string,
+      payload: Record<string, unknown>,
+      settings: { autoLinkPullRequests: boolean }
+   ): Promise<InboundResult> {
+      const pr = parsePullRequest(payload);
+      if (!pr) return IGNORED('not a pull request payload');
+      const { id, stale } = await this.#deps.pullRequests.upsertPullRequest(workspaceId, pr);
+      const linked = await this.#deps.pullRequests.linkIssues(workspaceId, id, pr, {
+         autoLink: settings.autoLinkPullRequests,
+      });
+      // A stale delivery describes a past the row has moved beyond, so it
+      // cannot be the merge that closes anything.
+      const closed =
+         !stale && pr.state === 'merged'
+            ? await this.#deps.pullRequests.closeLinkedIssues(workspaceId, id, null)
+            : [];
+      await this.#deps.pullRequests.publishUpdated(workspaceId, [...new Set([...linked, ...closed])], id);
+      return { applied: true, reason: `pull request ${pr.state}` };
    }
 
    /**

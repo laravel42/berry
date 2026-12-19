@@ -109,6 +109,13 @@ export const mcpServerRefSchema = z.object({
    allowedTools: z.array(z.string().min(1)).nullable(),
 });
 
+/**
+ * An AWS Region name, such as `us-east-1` or `ap-southeast-2`. It becomes part
+ * of a hostname, so nothing else passes. The one copy: the envelope, the
+ * runtime's Bedrock client and the control plane's connect check all use it.
+ */
+export const AWS_REGION_PATTERN = /^[a-z]{2}(?:-[a-z]+)+-\d{1,2}$/;
+
 const runtimeCredentialSchema = z.object({
    type: z.enum(['oauth', 'api_key']),
    token: z.string().min(1),
@@ -120,6 +127,8 @@ const runtimeCredentialSchema = z.object({
     * Not a secret.
     */
    baseUrl: z.url({ protocol: /^https?$/ }).max(2048).optional(),
+   /** The AWS Region an Amazon Bedrock key calls. Not a secret. */
+   region: z.string().regex(AWS_REGION_PATTERN).optional(),
 });
 
 export const taskEnvelopeSchema = z.object({
@@ -138,19 +147,6 @@ export const taskEnvelopeSchema = z.object({
          /** Provider agent profile, such as `kiro_default`. Absent uses the CLI default. */
          agent: z.string().min(1).max(80).nullable().optional(),
          credential: runtimeCredentialSchema,
-      })
-      .nullable()
-      .optional(),
-   /**
-    * The model Berry provides (src/runtime/platform-model.ts), for chat and
-    * the product's own single calls. The runtime calls it with the host's
-    * own AWS credentials; nothing secret travels here. Absent otherwise.
-    */
-   platformModel: z
-      .object({
-         provider: z.literal('bedrock'),
-         model: z.string().min(1).max(300),
-         region: z.string().min(1).max(40),
       })
       .nullable()
       .optional(),
@@ -294,6 +290,14 @@ export const CURSOR_CLI_LOGIN = 'cursor-cli';
 export const QODER_CLI_LOGIN = 'qoder-cli';
 
 /**
+ * Marks a Mistral run whose login stays inside the Vibe CLI. The CLI signs in
+ * with `vibe auth login` (OIDC device flow) and keeps the account token in its
+ * own local store. Berry does not store or read that credential. The value is
+ * not a secret.
+ */
+export const MISTRAL_CLI_LOGIN = 'mistral-cli';
+
+/**
  * Marks an LM Studio connection whose server has authentication off. The
  * runtime sends no Authorization header. The value is not a secret.
  */
@@ -329,9 +333,11 @@ export const runtimeControlRequestSchema = z
       control: z
          .object({
             runtimeSessionId: z.string().min(33).max(100).regex(/^[A-Za-z0-9_-]+$/),
-            operation: z.enum(['availability', 'connection', 'models']),
+            operation: z.enum(['availability', 'connection', 'models', 'doctor']),
             runtimeId: z.string().min(1).max(64),
             credential: runtimeCredentialSchema.nullable(),
+            /** `doctor` only: the model to check with; absent uses the CLI's default. */
+            model: z.string().min(1).max(300).nullable().optional(),
          })
          .strict(),
    })
@@ -370,6 +376,10 @@ export const runtimeControlResponseSchema = z.discriminatedUnion('ok', [
          })
          .optional(),
       models: z.array(runtimeControlModelSchema).optional(),
+      /** `doctor`: whether one real run of the CLI reached and called a Berry tool. */
+      doctor: z
+         .object({ passed: z.boolean(), message: z.string().nullable(), version: z.string().nullable() })
+         .optional(),
    }),
    z.object({
       ok: z.literal(false),

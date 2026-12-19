@@ -24,12 +24,14 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import Header from '@/components/layout/headers/settings/header';
 import MainLayout from '@/components/layout/main-layout';
 import {
+   checkAiRuntime,
    connectAiRuntime,
    disconnectAiRuntime,
    loadAiRuntimeCatalog,
    type AiRuntimeDefinition,
 } from '@/lib/runtimes';
 import { cn } from '@/lib/utils';
+import { refreshAiProviders } from '@/store/ai-providers-store';
 import { useTranslations } from 'next-intl';
 import { useMemo, useState, type ReactNode } from 'react';
 import { toast } from 'sonner';
@@ -62,6 +64,14 @@ function takesServerAddress(runtime: AiRuntimeDefinition | null): boolean {
    return runtime?.id === 'lmstudio';
 }
 
+/** Called in the AWS Region its key was made for. */
+function takesRegion(runtime: AiRuntimeDefinition | null): boolean {
+   return runtime?.id === 'bedrock';
+}
+
+/** An AWS Region code, the shape the server accepts. */
+const AWS_REGION = /^[a-z]{2}(?:-[a-z]+)+-\d{1,2}$/;
+
 /** A CLI on PATH, or a runtime Berry calls directly, which needs no local binary. */
 function connectable(runtime: AiRuntimeDefinition): boolean {
    return runtime.installed === true || directInference(runtime);
@@ -90,6 +100,7 @@ export default function RuntimesList() {
    const [tokenRuntime, setTokenRuntime] = useState<AiRuntimeDefinition | null>(null);
    const [token, setToken] = useState('');
    const [serverAddress, setServerAddress] = useState(LMSTUDIO_DEFAULT_BASE_URL);
+   const [region, setRegion] = useState('us-east-1');
    const [openId, setOpenId] = useState<string | null>(null);
 
    const nodes = catalog.value?.nodes ?? [];
@@ -122,7 +133,7 @@ export default function RuntimesList() {
 
    const connect = async (
       runtime: AiRuntimeDefinition,
-      details: { apiKey?: string; baseUrl?: string } = {}
+      details: { apiKey?: string; baseUrl?: string; region?: string } = {}
    ) => {
       setBusy(runtime.id);
       try {
@@ -134,16 +145,37 @@ export default function RuntimesList() {
                     baseUrl: details.baseUrl,
                     ...(details.apiKey ? { apiKey: details.apiKey } : {}),
                  }
-               : directInference(runtime)
-                 ? { name: runtime.name, apiKey: details.apiKey }
-                 : { name: runtime.name, host: 'localhost' }
+               : takesRegion(runtime)
+                 ? { name: runtime.name, apiKey: details.apiKey, region: details.region }
+                 : directInference(runtime)
+                   ? { name: runtime.name, apiKey: details.apiKey }
+                   : { name: runtime.name, host: 'localhost' }
          );
          toast.success(`${runtime.name} connected`);
          setToken('');
          setTokenRuntime(null);
          catalog.reload();
+         refreshAiProviders();
       } catch (error) {
          toast.error(error instanceof Error ? error.message : `${runtime.name} could not connect.`);
+      } finally {
+         setBusy(null);
+      }
+   };
+
+   const check = async (runtime: AiRuntimeDefinition) => {
+      setBusy(runtime.id);
+      try {
+         const result = await checkAiRuntime(runtime.id);
+         if (result.passed) toast.success(t('checkPassed', { name: runtime.name }));
+         else toast.error(t('checkFailed', { name: runtime.name, reason: result.message ?? '' }));
+         catalog.reload();
+      } catch (error) {
+         toast.error(
+            error instanceof Error
+               ? error.message
+               : t('checkFailed', { name: runtime.name, reason: '' })
+         );
       } finally {
          setBusy(null);
       }
@@ -153,6 +185,7 @@ export default function RuntimesList() {
       if (directInference(runtime)) {
          setToken('');
          setServerAddress(LMSTUDIO_DEFAULT_BASE_URL);
+         setRegion('us-east-1');
          setTokenRuntime(runtime);
          return;
       }
@@ -173,6 +206,7 @@ export default function RuntimesList() {
          toast.success(`${disconnecting.name} disconnected`);
          setDisconnecting(null);
          catalog.reload();
+         refreshAiProviders();
       } catch (error) {
          toast.error(
             error instanceof Error ? error.message : 'The connection could not be removed.'
@@ -272,6 +306,9 @@ export default function RuntimesList() {
             onDisconnect={(runtime) => {
                if (busy === null) setDisconnecting(runtime);
             }}
+            onCheck={(runtime) => {
+               if (busy === null) void check(runtime);
+            }}
          />
 
          <Dialog open={tokenRuntime !== null} onOpenChange={(open) => !open && closeToken()}>
@@ -289,6 +326,12 @@ export default function RuntimesList() {
                         return;
                      }
                      if (!apiKey) return;
+                     if (takesRegion(tokenRuntime)) {
+                        const named = region.trim().toLowerCase();
+                        if (!AWS_REGION.test(named)) return;
+                        void connect(tokenRuntime, { apiKey, region: named });
+                        return;
+                     }
                      void connect(tokenRuntime, { apiKey });
                   }}
                >
@@ -297,7 +340,11 @@ export default function RuntimesList() {
                         {t('connect')} {tokenRuntime?.name}
                      </DialogTitle>
                      <DialogDescription>
-                        {takesServerAddress(tokenRuntime) ? t('serverHint') : t('tokenHint')}
+                        {takesServerAddress(tokenRuntime)
+                           ? t('serverHint')
+                           : takesRegion(tokenRuntime)
+                             ? t('bedrockHint')
+                             : t('tokenHint')}
                      </DialogDescription>
                   </DialogHeader>
                   {takesServerAddress(tokenRuntime) ? (
@@ -339,6 +386,20 @@ export default function RuntimesList() {
                         onChange={(event) => setToken(event.target.value)}
                      />
                   </label>
+                  {takesRegion(tokenRuntime) ? (
+                     <label className="flex flex-col gap-1" htmlFor="runtime-region">
+                        <span>{t('regionLabel')}</span>
+                        <Input
+                           variant="settings"
+                           id="runtime-region"
+                           autoComplete="off"
+                           spellCheck={false}
+                           value={region}
+                           placeholder="us-east-1"
+                           onChange={(event) => setRegion(event.target.value)}
+                        />
+                     </label>
+                  ) : null}
                   <DialogFooter>
                      <Button type="button" variant="quiet" size="sm" onClick={closeToken}>
                         {t('tokenCancel')}
@@ -350,7 +411,9 @@ export default function RuntimesList() {
                            busy !== null ||
                            (takesServerAddress(tokenRuntime)
                               ? serverAddress.trim() === ''
-                              : token.trim() === '')
+                              : token.trim() === '' ||
+                                (takesRegion(tokenRuntime) &&
+                                   !AWS_REGION.test(region.trim().toLowerCase())))
                         }
                      >
                         {busy === tokenRuntime?.id ? t('connecting') : t('connect')}
@@ -389,6 +452,9 @@ function RuntimeCard({
    unavailable?: boolean;
    busy: boolean;
 }) {
+   const t = useTranslations('areas.runtimes');
+   // Berry stopped sending it tasks after repeated failures (runtime-health.ts).
+   const paused = runtime.health?.state === 'tripped';
    const identity = (
       <>
          <SettingsTile size="lg" className={titleHeight}>
@@ -409,9 +475,14 @@ function RuntimeCard({
             </div>
             <p
                data-settings-type="caption"
-               className="mt-1.5 line-clamp-3 min-h-[3lh] leading-[1.55] text-muted-foreground"
+               className={cn(
+                  'mt-1.5 line-clamp-3 min-h-[3lh] leading-[1.55]',
+                  paused ? 'text-destructive' : 'text-muted-foreground'
+               )}
             >
-               {runtime.unavailableReason ?? runtime.description}
+               {paused
+                  ? t('pausedReason', { reason: runtime.health?.lastFailure?.message ?? '' })
+                  : (runtime.unavailableReason ?? runtime.description)}
             </p>
          </div>
       </>

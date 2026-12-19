@@ -7,7 +7,7 @@ import { StateStore, type ToolContext } from '@strands-agents/sdk';
 import type { ExecutionSession } from '../../execution/driver.ts';
 import { LocalSession } from './container/local-session.ts';
 import { WORKDIR_KEY } from './command-tool.ts';
-import { repositoryTools } from './repository-tools.ts';
+import { PAGE_BYTES, page, repositoryTools } from './repository-tools.ts';
 
 /**
  * The read-only way into a checkout. The session is a fake that answers by
@@ -133,4 +133,39 @@ test('a missing file is found: false, and a huge one is named rather than dumped
    const huge = fakeSession(() => ({ stdout: `${10 * 1024 * 1024}\n`, exitCode: 0 }));
    const result = await call('read_repository_file', huge.session, { path: 'big.bin' }, '/w');
    assert.match(String(result.error), /only files up to/);
+});
+
+test('a long file is read a page of whole lines at a time, with where to go on from', async () => {
+   const text = Array.from({ length: 3000 }, (_, n) => `line ${n + 1} ${'x'.repeat(20)}`).join('\n') + '\n';
+   const answer = (command: string) => {
+      if (command.startsWith('test -f')) return { stdout: `${Buffer.byteLength(text)}\n`, exitCode: 0 };
+      if (command.includes('base64')) return { stdout: Buffer.from(text).toString('base64'), exitCode: 0 };
+      return { stdout: '', exitCode: 1 };
+   };
+   const first = await call('read_repository_file', fakeSession(answer).session, { path: 'big.ts' }, '/w');
+   assert.equal(first.found, true);
+   assert.ok(Buffer.byteLength(String(first.content)) <= PAGE_BYTES);
+   assert.match(String(first.content), /^line 1 /);
+   assert.equal(first.lines, 3000);
+   const next = first.nextFromLine as number;
+   assert.equal(next, (first.toLine as number) + 1);
+   assert.match(String(first.note), new RegExp(`fromLine ${next}`));
+   const second = await call('read_repository_file', fakeSession(answer).session, { path: 'big.ts', fromLine: next }, '/w');
+   assert.match(String(second.content), new RegExp(`^line ${next} `));
+   // A file that fits comes back whole, byte for byte, with no paging.
+   assert.deepEqual(page('a\nb\n', 1), { content: 'a\nb\n', lines: 2, fromLine: 1, toLine: 2 });
+   assert.equal(page('a\nb\n', 1).nextFromLine, undefined);
+   // One enormous line is cut rather than returned whole.
+   const minified = page('y'.repeat(100_000), 1);
+   assert.ok(Buffer.byteLength(minified.content) <= PAGE_BYTES);
+});
+
+test('a line range returns just those lines, with no next part to offer', () => {
+   const text = Array.from({ length: 50 }, (_, i) => `line ${i + 1}`).join('\n') + '\n';
+   const range = page(text, 10, 12);
+   assert.equal(range.content, 'line 10\nline 11\nline 12');
+   assert.deepEqual([range.fromLine, range.toLine, range.lines, range.nextFromLine], [10, 12, 50, undefined]);
+   // An end past the file stops at the file's end; an end before the start reads the start line.
+   assert.equal(page(text, 49, 999).toLine, 50);
+   assert.equal(page(text, 20, 5).content, 'line 20');
 });

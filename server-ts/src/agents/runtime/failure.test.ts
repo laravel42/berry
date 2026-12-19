@@ -164,3 +164,23 @@ test('a connection that failed is transient; a request that failed is not', () =
    // Not every TypeError is the network: a bug stays final.
    assert.equal(isTransient(new TypeError('x is not a function')), false);
 });
+
+test('an error that marks itself transient retries; a timeout reads as the provider being unavailable', () => {
+   const marked = Object.assign(new Error('The model provider rejected the request.'), { status: 500, transient: true });
+   assert.equal(isTransient(marked), true);
+   assert.equal(classify(marked).retryable, true);
+   const timeout = new Error('The model provider did not answer in time.', {
+      cause: new DOMException('The operation was aborted due to timeout', 'TimeoutError'),
+   });
+   assert.equal(isTransient(timeout), true);
+   assert.equal(classify(timeout).code, 'UPSTREAM_UNAVAILABLE');
+   assert.equal(isTransient(new TypeError('fetch failed')), true);
+});
+
+test('a reply cut at its output ceiling is final and says what to raise', () => {
+   const cut = Object.assign(new Error('Model reached maximum token limit.'), { name: 'MaxTokensError' });
+   const failure = classify(new Error('wrapped', { cause: cut }));
+   assert.equal(failure.code, 'OUTPUT_TOKEN_LIMIT');
+   assert.equal(failure.retryable, false);
+   assert.match(failure.message, /max tokens/);
+});

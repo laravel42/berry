@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
@@ -11,8 +12,9 @@ import { cleanupUsageWorld, seedUsageWorld, type UsageWorld } from '../usage/tes
 import { logsMounts } from './logs.ts';
 
 /**
- * The prompt log, driven through the real app: completion runs only, their
- * spec and answer read back whole, and another workspace's call a 404.
+ * The prompt log, driven through the real app: this workspace's completion
+ * calls and agent runs, a completion's spec and answer read back whole, and
+ * another workspace's call a 404.
  */
 
 const url = process.env.BERRY_TEST_DATABASE_URL;
@@ -81,12 +83,18 @@ describe('logs mount', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not set
 
    type Node = { id: string; purpose: string; structured: boolean; status: string };
 
-   test('lists only this workspace’s model calls, not its agent runs', async () => {
+   test('lists only this workspace’s model calls and agent runs', async () => {
       const { status, body } = await get(`/api/v1/logs/${mine.workspaceId}/prompts`);
       assert.equal(status, 200);
       const nodes = body.nodes as Node[];
-      assert.equal(nodes.length, 2);
-      assert.ok(!nodes.some((node) => node.id === mine.runId || node.id === theirRun));
+      assert.equal(nodes.length, 3);
+      assert.ok(nodes.some((node) => node.id === mine.runId));
+      assert.ok(!nodes.some((node) => node.id === theirRun));
+      const completions = (await get(`/api/v1/logs/${mine.workspaceId}/prompts?kind=completion`)).body.nodes as Node[];
+      assert.equal(completions.length, 2);
+      assert.ok(!completions.some((node) => node.id === mine.runId));
+      const agents = (await get(`/api/v1/logs/${mine.workspaceId}/prompts?kind=agent`)).body.nodes as Node[];
+      assert.deepEqual(agents.map((node) => node.id), [mine.runId]);
    });
 
    test('filters by structured output, purpose and status', async () => {
@@ -99,11 +107,11 @@ describe('logs mount', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not set
    });
 
    test('pages with a cursor', async () => {
-      const base = `/api/v1/logs/${mine.workspaceId}/prompts`;
-      const first = await get(`${base}?first=1`);
+      const base = `/api/v1/logs/${mine.workspaceId}/prompts?kind=completion`;
+      const first = await get(`${base}&first=1`);
       const pageInfo = first.body.pageInfo as { hasNextPage: boolean; endCursor: string };
       assert.equal(pageInfo.hasNextPage, true);
-      const second = await get(`${base}?first=1&after=${pageInfo.endCursor}`);
+      const second = await get(`${base}&first=1&after=${pageInfo.endCursor}`);
       assert.equal((second.body.nodes as Node[]).length, 1);
       assert.equal((second.body.pageInfo as { hasNextPage: boolean }).hasNextPage, false);
    });
@@ -117,15 +125,18 @@ describe('logs mount', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not set
       assert.deepEqual((body.response as { structured: unknown }).structured, { ok: true });
    });
 
-   test('another workspace’s call, or an agent run, is a 404', async () => {
+   test('another workspace’s call is a 404; this workspace’s agent run is not', async () => {
       const base = `/api/v1/logs/${mine.workspaceId}/prompts`;
       assert.equal((await get(`${base}/${theirRun}`)).status, 404);
-      assert.equal((await get(`${base}/${mine.runId}`)).status, 404);
+      const agentRun = await get(`${base}/${mine.runId}`);
+      assert.equal(agentRun.status, 200);
+      assert.equal(agentRun.body.kind, 'agent');
       assert.equal((await get(`/api/v1/logs/${theirs.workspaceId}/prompts`)).status, 404);
    });
 
    test('purposes lists what this workspace called with', async () => {
       const { body } = await get(`/api/v1/logs/${mine.workspaceId}/purposes`);
-      assert.deepEqual(body.purposes, ['chat', 'planner']);
+      // An agent run's purpose is its trigger, `agent_<source>`.
+      assert.deepEqual(body.purposes, ['agent_assignment', 'chat', 'planner']);
    });
 });

@@ -57,6 +57,8 @@ export interface ProjectDraftFields {
    priority: ProjectDraftPriority;
    startDate: string | null;
    targetDate: string | null;
+   /** The repository the project delivers into, or null. */
+   repository: string | null;
 }
 
 const projectDraftPatchSchema = z.object({

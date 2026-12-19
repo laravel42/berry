@@ -108,14 +108,13 @@ export const SUMMARIZE_ONLY_AT = 2;
 export const SUMMARIZE_ONLY =
    'Refused: this run is out of steps, and only summarize is accepted now. Call summarize with what is done and what is left.';
 
-/** Appended to the task prompt. Empty when the run has no step limit. */
+/** Appended to the system prompt: the same for every run of the agent. Empty when the run has no step limit. */
 export function budgetContract(maxTurns: number | undefined): string {
    if (!maxTurns) return '';
    return (
       '\n\nYour step budget\n' +
       `This run ends after ${maxTurns} steps. A step is one reply from you. ` +
-      'Run one command at a time and wait for its result before the next. ' +
-      'Do not send several commands in one reply. ' +
+      'Use each step fully: tool calls that do not depend on each other go in the same reply. ' +
       `When about ${wrapUpAt(maxTurns)} steps are left you will be told to call summarize. ` +
       `In the last ${SUMMARIZE_ONLY_AT} steps every other tool call is refused. ` +
       'That ends this run. The next one starts fresh from the summary, without this ' +
@@ -139,6 +138,16 @@ export class StepBudgetPlugin implements Plugin {
    /** The handover, once summarize was accepted. Null until then. */
    summary(): string | null {
       return this.#handoff.summary;
+   }
+
+   /** Steps this run has left, or null when it has no limit. Never negative. */
+   stepsLeft(): number | null {
+      return this.#maxTurns ? Math.max(0, this.#maxTurns - this.#steps) : null;
+   }
+
+   /** Whether the agent was already told to wrap up: no new work starts after that. */
+   wrappingUp(): boolean {
+      return this.#toldToWrapUp;
    }
 
    /** The task this run stopped for, once report_blocked was accepted. Null until then. */

@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 // Feature: auth-and-tenant-isolation, Property 2: No cross-workspace read.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -15,6 +16,7 @@ import { Registry } from '../http/registry.ts';
 import { workspaceReadMounts } from './workspace-reads.ts';
 import { deleteWorkspaceBoards } from '../test-support/boards.ts';
 import { deleteWorkspaceAgents } from '../test-support/protected-agents.ts';
+import { propertyRuns } from '../test-support/property-runs.ts';
 
 /**
  * Database-backed property test, gated the way the rest of the server suite
@@ -58,7 +60,7 @@ const url = process.env.BERRY_TEST_DATABASE_URL;
 // Each iteration drives real HTTP reads through the app against Postgres over a
 // randomized world, so hold the run at the ≥100 floor the property suite
 // requires.
-const RUNS = 100;
+const RUNS = propertyRuns();
 
 /** The roles a membership can carry; every one may read (membership suffices). */
 const ROLE_POOL = ['owner', 'admin', 'member', 'viewer'] as const;

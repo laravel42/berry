@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { AgentCoreRunMemory, nullRunMemory, recallPrompt } from './memory.ts';
+import { AgentCoreRunMemory, nullRunMemory, priorWorkPrompt, recallPrompt } from './memory.ts';
 
 /**
  * Run recall against a fake client.
@@ -183,4 +183,10 @@ test('recall carries the run an event was recorded with', async () => {
    const f = fake({ events: [{ ...event('did a thing', 10), metadata: { runId: { stringValue: 'run-7' } } }] });
    const [recalled] = await memory(f).recall({ agentId: AGENT, issueId: ISSUE });
    assert.equal(recalled!.runId, 'run-7');
+});
+
+test('prior work is left out when the transcript already carries those runs', () => {
+   const events = [{ role: 'ASSISTANT' as const, text: 'did a thing', at: new Date(0) }];
+   assert.equal(priorWorkPrompt(events, [{ role: 'user', text: 'earlier' }]), null);
+   assert.equal(priorWorkPrompt(events, []), recallPrompt(events));
 });

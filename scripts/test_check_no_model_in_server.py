@@ -44,14 +44,15 @@ class CheckTest(unittest.TestCase):
         root = tree({"server-ts/src/a.ts": "import type { Message } from '@strands-agents/sdk';\n"})
         self.assertEqual(check.find_offences(root), [])
 
-    def test_catalog_may_use_the_bedrock_control_plane_only(self) -> None:
+    def test_no_control_plane_file_may_use_the_bedrock_control_plane(self) -> None:
         root = tree({
             "server-ts/src/agents/catalog.ts": "import { BedrockClient } from '@aws-sdk/client-bedrock';\n",
             "server-ts/src/b.ts": "import { BedrockClient } from '@aws-sdk/client-bedrock';\n",
         })
         offences = check.find_offences(root)
-        self.assertEqual(len(offences), 1)
-        self.assertIn("server-ts/src/b.ts", offences[0])
+        self.assertEqual(len(offences), 2)
+        self.assertTrue(any("server-ts/src/agents/catalog.ts" in o for o in offences))
+        self.assertTrue(any("server-ts/src/b.ts" in o for o in offences))
 
     def test_provider_sdk_in_any_package_json_is_refused(self) -> None:
         root = tree({
@@ -61,7 +62,7 @@ class CheckTest(unittest.TestCase):
         })
         self.assertEqual(len(check.find_offences(root)), 2)
 
-    def test_the_runtime_manifest_may_depend_on_openai_only(self) -> None:
+    def test_no_package_json_may_depend_on_openai(self) -> None:
         root = tree({
             "server-ts/package.json": json.dumps({
                 "dependencies": {"openai": "^6"},
@@ -71,7 +72,7 @@ class CheckTest(unittest.TestCase):
             "server-ts/src/plans/x.ts": "import OpenAI from 'openai';\n",
         })
         offences = check.find_offences(root)
-        self.assertEqual(len(offences), 3)
+        self.assertEqual(len(offences), 4)
         self.assertTrue(any("devDependencies" in o for o in offences))
         self.assertTrue(any("frontend/package.json" in o for o in offences))
         self.assertTrue(any("server-ts/src/plans/x.ts" in o for o in offences))

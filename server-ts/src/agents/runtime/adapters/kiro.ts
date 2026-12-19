@@ -10,7 +10,7 @@ import { KiroAcpClient, classifyKiroText, redactSecret, spawnKiroProcess, type K
 import { acpToolName, ledgerToolName } from '../runtime-aliases.ts';
 import { logRuntimePrompt } from '../prompt-log.ts';
 import { runtimeToolNote, runtimeTurnNoteFor } from '../tool-note.ts';
-import { BerryMcpHost } from './kiro-mcp.ts';
+import { startBerryTools, type BridgeLaunch } from './kiro-mcp.ts';
 import type {
    AgentProcessAdapter,
    AgentProcessResult,
@@ -29,7 +29,6 @@ const DEFAULT_DEADLINE_MS = 2 * 60 * 60 * 1000;
 /** Boardless chat has no checkout; two hours of silence is a stuck CLI, not a long task. */
 const CHAT_PROMPT_MS = 90_000;
 const HANDSHAKE_MS = 20_000;
-const BRIDGE = fileURLToPath(new URL('./kiro-mcp-bridge.ts', import.meta.url));
 
 /**
  * macOS `sockaddr_un.sun_path` is 104 bytes, including the trailing NUL, so a
@@ -240,8 +239,15 @@ export class KiroAgentAdapter implements AgentProcessAdapter {
          onPermission: (params: unknown) => selectKiroPermission(params, allowed),
       };
       const socketPath = kiroMcpSocketPath();
-      const host = new BerryMcpHost(socketPath, sessionTools, input.workingDirectory, input.signal);
-      await host.listen();
+      const host = await startBerryTools({
+         runtimeName: 'Kiro CLI',
+         bridge: 'line',
+         socketPath,
+         tools: sessionTools,
+         workingDirectory: input.workingDirectory,
+         signal: input.signal,
+         heartbeat: () => input.emit({ type: 'task.progress' }),
+      });
       const client = await this.#open(input.stateDirectory, handlers);
       let sessionId = '';
       let timedOut = false;
@@ -252,7 +258,8 @@ export class KiroAgentAdapter implements AgentProcessAdapter {
       let deadline: ReturnType<typeof setTimeout> | null = null;
       try {
          await client.request('initialize', initializeParams(), HANDSHAKE_MS);
-         const mcpServers = [berryMcpServer(socketPath)];
+         host.superviseConnection('Kiro CLI', abort);
+         const mcpServers = [berryMcpServer(host.launch)];
          const saved = await readSessionId(input.stateDirectory);
          const loaded = saved
             ? await client
@@ -301,7 +308,9 @@ export class KiroAgentAdapter implements AgentProcessAdapter {
             abort();
          }, promptMs);
          deadline.unref?.();
-         const cold = loaded ? '' : transcriptContext(input.envelope.transcript);
+         // A new session has not seen the agent's instructions, or the run
+         // policy at their end; a resumed one was given them when it began.
+         const cold = loaded ? '' : `${instructionsContext(input.envelope.agent.instructions)}${transcriptContext(input.envelope.transcript)}`;
          const prompt = `${cold}${input.envelope.task.prompt}${turnNote(input.envelope, allowed)}`;
          logRuntimePrompt(input.emit, 'user', prompt);
          const result = await client.request(
@@ -314,6 +323,7 @@ export class KiroAgentAdapter implements AgentProcessAdapter {
          );
          const reported = kiroUsageEvent(result, runtime.model) ?? pendingUsage;
          if (reported) input.emit(reported);
+         host.throwIfToolsUnreachable();
          if (input.signal.aborted) {
             throw new RuntimeAdapterError('RUNTIME_CANCELLED', 'The Kiro run was cancelled.', false);
          }
@@ -331,8 +341,10 @@ export class KiroAgentAdapter implements AgentProcessAdapter {
                false
             );
          }
+         host.assertToolsReached();
          return { text: textOf(normalization), sessionId };
       } catch (cause) {
+         host.throwIfToolsUnreachable();
          if (timedOut) {
             throw new RuntimeAdapterError(
                'RUNTIME_LIMIT_REACHED',
@@ -503,11 +515,10 @@ export function kiroCallAllowed(params: unknown, allowed: ReadonlySet<string>): 
    return allowed.has(identity.toolName);
 }
 
-function berryMcpServer(socketPath: string): unknown {
+function berryMcpServer(launch: BridgeLaunch): unknown {
    return {
       name: 'berry',
-      command: process.execPath,
-      args: ['--experimental-strip-types', BRIDGE, socketPath],
+      ...launch,
       env: [],
    };
 }
@@ -827,4 +838,10 @@ function contentText(content: { type?: unknown; text?: unknown } | Array<{ type?
 function recordedName(update: unknown, input: unknown, tools?: ReadonlySet<string>): string {
    const name = acpToolName(update);
    return name === null ? 'tool' : ledgerToolName('kiro', name, input, tools);
+}
+
+/** The agent's instructions, for a CLI that takes no system prompt of its own. */
+function instructionsContext(instructions: string): string {
+   const text = instructions.trim();
+   return text === '' ? '' : `${text}\n\n`;
 }

@@ -80,9 +80,12 @@ export async function ensureDiscovery(
       const created: string[] = [];
       if (agents.length === 0) return { created };
       const boardId = await defaultBoardId(tx, workspaceId);
-      for (const agent of agents) {
+      // Roles are independent rows, so eight are set up at a time: one by
+      // one, a full catalogue took seconds. The advisory lock above still
+      // keeps a second caller out until all of them are done.
+      const provision = async (agent: (typeof agents)[number]): Promise<string | null> => {
          const contract = parseContract(agent.role_contract);
-         if (!contract?.discovery) continue;
+         if (!contract?.discovery) return null;
          const name = `Discovery: ${contract.name}`;
 
          const orphan = await findOrphan(tx, workspaceId, agent.id, name);
@@ -110,8 +113,7 @@ export async function ensureDiscovery(
                });
             }
             await sql`UPDATE autopilots SET discovery_role = ${contract.id} WHERE id = ${orphan.id}`;
-            created.push(contract.id);
-            continue;
+            return contract.id;
          }
 
          const { issue } = await deps.issues.create({
@@ -152,7 +154,12 @@ export async function ensureDiscovery(
          // advisory-lock connection is still holding open.
          await deps.autopilots.addCronTrigger(workspaceId, autopilot.id, { expression: contract.discovery.cron, timezone: 'UTC', enabled: true });
          await sql`UPDATE autopilots SET discovery_role = ${contract.id} WHERE id = ${autopilot.id}`;
-         created.push(contract.id);
+         return contract.id;
+      };
+      for (let start = 0; start < agents.length; start += 8) {
+         for (const role of await Promise.all(agents.slice(start, start + 8).map(provision))) {
+            if (role) created.push(role);
+         }
       }
       return { created };
    });

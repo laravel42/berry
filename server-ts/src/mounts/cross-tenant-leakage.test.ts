@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 // Feature: auth-and-tenant-isolation, cross-tenant leakage tests (task 6.5).
 //
 // The four security guarantees, asserted against a hand-built two-workspace
@@ -33,6 +34,7 @@ import { personalTokenResolver } from '../auth/credentials.ts';
 import { SessionService } from '../auth/sessions.ts';
 import { issueTestToken } from '../auth/test-credentials.ts';
 import { BoardRepository } from '../core/boards.ts';
+import { ProjectRepository } from '../core/projects.ts';
 import { closeDatabase, openDatabase, type Sql } from '../db/pool.ts';
 import { createApp, type BerryApp } from '../http/app.ts';
 import { Registry } from '../http/registry.ts';
@@ -212,6 +214,8 @@ describe(
                sql,
                issues: new IssueRepository(sql),
                comments: new CommentRepository(sql),
+               boards: new BoardRepository(sql),
+               projects: new ProjectRepository(sql),
                plugins: pluginRuntime,
                installations: pluginRepo,
             })

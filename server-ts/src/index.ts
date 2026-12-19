@@ -21,6 +21,7 @@ import {
    agentExecutionAvailable,
    configureTaskExecution,
    requestedExecutionWorkspaceId,
+   workspaceHasExecutableSubscription,
    WORKSTATION_RUNTIME_KEYS,
 } from './runs/execution-policy.ts';
 import { loadConfig } from './config/config.ts';
@@ -99,6 +100,8 @@ import { RunRepository } from './runs/repository.ts';
 import { RunLedger, RunTerminal } from './runs/ledger.ts';
 import { Dispatcher } from './runs/dispatcher.ts';
 import { FollowupWorker } from './runs/followups.ts';
+import { listenForRunEvents } from './runs/event-stream.ts';
+import { snapshotCache } from './runtime/agent-tools/snapshot-cache.ts';
 import { publishRunArtifacts } from './runs/publish-artifacts.ts';
 import {
    agentCompletion,
@@ -167,14 +170,16 @@ import { GitHubClient } from './integrations/github.ts';
 import { AgentRepository } from './agents/repository.ts';
 import type { ModelSource } from './agents/catalog.ts';
 import { createLogger } from './observability/log.ts';
+import { linkDeliveredPullRequests } from './scm/delivered-pull-requests.ts';
+import { startRuntimeDoctorMonitor } from './runtime/runtime-doctor.ts';
 import { AgentCoreRunMemory, nullRunMemory } from './agentcore/memory.ts';
 import { registerMilestoneTool } from './runtime/agent-tools/milestone-tool.ts';
 import { agentToolMounts } from './runtime/agent-tools/mount.ts';
 import { agentCoreTransport } from './runtime/agentcore-transport.ts';
 import { EnvelopeBuilder } from './runtime/envelope-builder.ts';
-import { isApiTokenRuntime, takesBaseUrl } from './runtime/ai-runtime-catalog.ts';
+import { AI_RUNTIME_IDS, awsRegion, isApiTokenRuntime, takesBaseUrl, takesRegion } from './runtime/ai-runtime-catalog.ts';
 import { lmStudioBaseUrl } from './runtime/lmstudio-endpoint.ts';
-import { CLAUDE_CLI_LOGIN, CODEX_CLI_LOGIN, CURSOR_CLI_LOGIN, GROK_CLI_LOGIN, KIMI_CLI_LOGIN, KIRO_CLI_LOGIN, LMSTUDIO_NO_TOKEN, QODER_CLI_LOGIN, type RuntimeControlRequest } from './runtime/envelope.ts';
+import { CLAUDE_CLI_LOGIN, CODEX_CLI_LOGIN, CURSOR_CLI_LOGIN, GROK_CLI_LOGIN, KIMI_CLI_LOGIN, KIRO_CLI_LOGIN, LMSTUDIO_NO_TOKEN, MISTRAL_CLI_LOGIN, QODER_CLI_LOGIN, type RuntimeControlRequest, type RuntimeControlResponse } from './runtime/envelope.ts';
 import { httpTransport } from './runtime/http-transport.ts';
 import { awsMicrovmApi, microvmHealth, microvmTransport, postgresMicrovmSessions } from './runtime/microvm-transport.ts';
 import { RuntimeTaskExecutor, type UsageRecorder, resolveTarget } from './runtime/task-executor.ts';
@@ -182,7 +187,6 @@ import { routingTransport, type RuntimeTarget } from './runtime/transport.ts';
 import { workstationKiro } from './runtime/workstation-kiro.ts';
 import { runtimeMounts } from './mounts/runtimes.ts';
 import { organizationMounts } from './mounts/organization.ts';
-import { configurePlatformModel } from './runtime/platform-model.ts';
 import { syncPlatformRuntime, type RuntimeHosts } from './runtime/runtimes.ts';
 import { ensureDiscovery } from './organization/discovery.ts';
 import { ensureOrganizationEverywhere } from './organization/provision.ts';
@@ -491,6 +495,7 @@ const scmSync = scm.sync;
 const githubSettings = new GitHubSettingsRepository(sql);
 const gitlabSettings = new GitLabSettingsRepository(sql);
 const pullRequests = new PullRequestStore({ sql, issues });
+let githubEvents: GitHubEvents;
 const workspaceForInstallation = async (installationId: number): Promise<string | null> =>
    githubApp ? githubApp.claimedBy(installationId) : null;
 const scmInbound = new ScmInbound({
@@ -500,7 +505,7 @@ const scmInbound = new ScmInbound({
    // Reviews and runs are matched by branch, which only one workspace's
    // installation may reach.
    workspaceForInstallation,
-   github: new GitHubEvents({
+   github: (githubEvents = new GitHubEvents({
       workspaceForInstallation,
       settings: githubSettings,
       pullRequests,
@@ -514,7 +519,16 @@ const scmInbound = new ScmInbound({
             aggregateId: workspaceId,
             payload: { installed: false },
          }),
-   }),
+   })),
+});
+// The pull request a run delivered is linked to its task from the delivery,
+// not only from GitHub's webhook, which a server GitHub cannot reach never
+// gets (scm/delivered-pull-requests.ts).
+linkDeliveredPullRequests({
+   sql,
+   github: async (workspaceId, owner) => new GitHubClient({ token: (await scm.gitCredential(workspaceId, owner)).password }),
+   events: githubEvents,
+   log: logger,
 });
 
 /**
@@ -641,9 +655,6 @@ const runtimeHosts: RuntimeHosts = {
    ],
 };
 
-// Chat and the product's own single calls run on Berry's Bedrock model, when
-// the deployment names one; agent work stays on the workspace's providers.
-configurePlatformModel(config.bedrock ? { provider: 'bedrock', ...config.bedrock } : null);
 configureTaskExecution({ nativeExecution: defaultTarget !== null, workstationKeys: WORKSTATION_RUNTIME_KEYS });
 const hasAgentExecution = (workspaceId: string): Promise<boolean> =>
    agentExecutionAvailable(sql, {
@@ -657,8 +668,8 @@ const hasAgentExecution = (workspaceId: string): Promise<boolean> =>
  * subscription does not make execution true here, and an anonymous read
  * with no native host stays false.
  */
-const executionForRequest = async (request: Request): Promise<boolean> => {
-   if (defaultTarget) return true;
+/** The workspace a config read is about, when the reader may read it. */
+const configWorkspace = async (request: Request): Promise<string | null> => {
    let fallback: string | null = null;
    let userId: string | null = null;
    try {
@@ -669,13 +680,29 @@ const executionForRequest = async (request: Request): Promise<boolean> => {
       userId = null;
    }
    const workspaceId = requestedExecutionWorkspaceId(request, userId ? fallback : null);
-   if (!workspaceId || !userId) return false;
+   if (!workspaceId || !userId) return null;
    try {
       await resolveWorkspaceContext(sql, userId, workspaceId, 'workspace.read');
    } catch {
-      return false;
+      return null;
    }
-   return hasAgentExecution(workspaceId);
+   return workspaceId;
+};
+const executionForRequest = async (request: Request): Promise<boolean> => {
+   if (defaultTarget) return true;
+   const workspaceId = await configWorkspace(request);
+   return workspaceId ? hasAgentExecution(workspaceId) : false;
+};
+/**
+ * Whether the workspace has an AI provider connected that can run here: a
+ * workstation CLI anywhere, an API-key provider only with a runtime target
+ * (`taskExecutionAllowed`). Berry has no model of its own, so this is what
+ * decides whether chat and the AI helpers are offered at all.
+ */
+const aiProvidersForRequest = async (request: Request): Promise<boolean> => {
+   const workspaceId = await configWorkspace(request);
+   if (!workspaceId) return false;
+   return workspaceHasExecutableSubscription(sql, workspaceId, defaultTarget ? AI_RUNTIME_IDS : WORKSTATION_RUNTIME_KEYS);
 };
 
 /**
@@ -816,11 +843,18 @@ const executor = new RuntimeTaskExecutor({
                  if (!sealer || !sealed) {
                     throw new Error('the personal AI runtime connection is no longer usable');
                  }
+                 // Amazon Bedrock is called in the Region its key was made for.
+                 const stored = connection.metadata?.region;
+                 const region = takesRegion(runtimeId) && typeof stored === 'string' ? awsRegion(stored) : null;
+                 if (takesRegion(runtimeId) && region === null) {
+                    throw new Error('the personal AI runtime connection is no longer usable');
+                 }
                  return {
                     type: 'api_key',
                     token: sealer.open(sealed),
                     accountId: connection.external_account_id,
                     accountName: connection.external_account_name,
+                    ...(region ? { region } : {}),
                  };
               }
               if (
@@ -830,7 +864,8 @@ const executor = new RuntimeTaskExecutor({
                  runtimeId === 'kimi' ||
                  runtimeId === 'kiro' ||
                  runtimeId === 'grok' ||
-                 runtimeId === 'qoder'
+                 runtimeId === 'qoder' ||
+                 runtimeId === 'mistral'
               ) {
                  return {
                     type: 'oauth',
@@ -847,7 +882,9 @@ const executor = new RuntimeTaskExecutor({
                                   ? GROK_CLI_LOGIN
                                   : runtimeId === 'qoder'
                                     ? QODER_CLI_LOGIN
-                                    : CLAUDE_CLI_LOGIN,
+                                    : runtimeId === 'mistral'
+                                      ? MISTRAL_CLI_LOGIN
+                                      : CLAUDE_CLI_LOGIN,
                     accountId: connection.external_account_id,
                     accountName: connection.external_account_name,
                  };
@@ -1139,6 +1176,8 @@ registry.registerAll(
       sql,
       issues,
       comments,
+      boards,
+      projects,
       plugins: pluginRuntime,
       installations: pluginRepository,
       broadcaster,
@@ -1276,6 +1315,7 @@ companionSweep.unref();
 registerMilestoneTool({ sql, milestones, boards, scm: scmSync });
 // Berry's tools for a running task, behind its task token (not a session).
 registry.registerAll(agentToolMounts({ sql, storage, issues, projects,
+   snapshotCache: config.runtime.snapshotCache ? snapshotCache(config.runtime.snapshotCache) : null,
    ...(scm.provisioning ? { github: async (workspaceId: string, owner?: string | null) => new GitHubClient({ token: (await scm.gitCredential(workspaceId, owner)).password }) } : {}),
    ...(gitlabClient ? { gitlab: gitlabClient } : {}),
    // `link_project_repository`: the same resolution a person's repository
@@ -1301,6 +1341,31 @@ registry.registerAll(agentToolMounts({ sql, storage, issues, projects,
         }
       : null,
 }));
+/**
+ * Adapter control operations (availability, login, models, doctor): the
+ * workstation CLIs on this machine, anything else in the runtime image.
+ */
+const runtimeControl = (request: RuntimeControlRequest, signal?: AbortSignal): Promise<RuntimeControlResponse> => {
+   if (
+      request.runtimeId === 'kiro' ||
+      request.runtimeId === 'claude' ||
+      request.runtimeId === 'codex' ||
+      request.runtimeId === 'cursor' ||
+      request.runtimeId === 'kimi' ||
+      request.runtimeId === 'grok' ||
+      request.runtimeId === 'qoder' ||
+      request.runtimeId === 'mistral'
+   ) {
+      return kiroOnWorkstation.control(request, signal ?? AbortSignal.timeout(120_000));
+   }
+   const control = transport.control;
+   if (!defaultTarget || !control) throw new Error('runtime control is unavailable');
+   return control({
+      target: defaultTarget,
+      request,
+      signal: signal ?? AbortSignal.timeout(30_000),
+   });
+};
 const agentCore = config.agentCore;
 registry.registerAll(
    runtimeMounts({
@@ -1308,26 +1373,7 @@ registry.registerAll(
       sql,
       sealer: config.integrationKey ? sealerFromKey(config.integrationKey) : null,
       cancelRun: cancelPersonalRuntimeRun,
-      runtimeControl: (request: RuntimeControlRequest, signal) => {
-         if (
-            request.runtimeId === 'kiro' ||
-            request.runtimeId === 'claude' ||
-            request.runtimeId === 'codex' ||
-            request.runtimeId === 'cursor' ||
-            request.runtimeId === 'kimi' ||
-            request.runtimeId === 'grok' ||
-            request.runtimeId === 'qoder'
-         ) {
-            return kiroOnWorkstation.control(request, signal ?? AbortSignal.timeout(120_000));
-         }
-         const control = transport.control;
-         if (!defaultTarget || !control) throw new Error('runtime control is unavailable');
-         return control({
-            target: defaultTarget,
-            request,
-            signal: signal ?? AbortSignal.timeout(30_000),
-         });
-      },
+      runtimeControl,
       defaultTarget,
       hosts: runtimeHosts,
       health: async (target) => {
@@ -1613,6 +1659,7 @@ registry.registerAll(
          // is about. Refreshed per read so connecting a runtime takes effect.
          // Another workspace's connection does not count.
          agentExecution: executionForRequest,
+         aiProviders: aiProvidersForRequest,
          metrics: true,
          // The event streams are served here now. The relay is not wired, so
          // a fact published by another process arrives on the next poll
@@ -1652,10 +1699,30 @@ const dispatcher = new Dispatcher({
    executor,
    logger,
    concurrency: config.runtime.concurrency,
+   interactiveConcurrency: config.runtime.interactiveConcurrency,
    // Without a compute host this process can only run the workstation CLIs.
    ...(defaultTarget ? {} : { onlyAiRuntimeKeys: [...WORKSTATION_RUNTIME_KEYS] }),
 });
 dispatcher.start();
+
+// The canary: doctors each connected AI runtime daily and when its CLI version
+// changes, so a CLI release that breaks Berry pauses the runtime before tasks
+// reach it (runtime/runtime-doctor.ts).
+const stopRuntimeDoctor = startRuntimeDoctorMonitor({
+   sql,
+   runtimeControl,
+   sealer: config.integrationKey ? sealerFromKey(config.integrationKey) : null,
+   log: logger,
+});
+
+// Run streams read the moment their run's events commit, through one shared
+// LISTEN, instead of each polling the database eight times a second.
+const stopRunEventListener = listenForRunEvents(sql, {
+   onError: (error) =>
+      logger.error('run streams could not listen for events; polling only', {
+         error: error instanceof Error ? error.message : String(error),
+      }),
+});
 
 /**
  * Publish, then review.
@@ -1697,8 +1764,9 @@ const followupWorker = reviewGate
         logger,
         // Review completions use dispatcher slots too. Cap them at half the
         // configured local throughput, never above eight, so publication and
-        // review cannot crowd all implementation work out of the queue.
-        concurrency: Math.max(1, Math.min(8, Math.ceil(config.runtime.concurrency / 2))),
+        // review cannot crowd all implementation work out of the queue. Never
+        // below two, so one slow review does not hold up every other one.
+        concurrency: Math.max(2, Math.min(8, Math.ceil(config.runtime.concurrency / 2))),
      })
    : null;
 followupWorker?.start();
@@ -1761,9 +1829,6 @@ logger.info('Berry server listening', {
    // Named at boot because recall is invisible from outside: an agent with no
    // memory and an agent whose store is misconfigured both just start fresh.
    runMemory: runMemory ? 'agentcore' : 'off',
-   // Named at boot: without it chat and the editors' AI help need a provider
-   // connected in every workspace.
-   platformModel: config.bedrock ? `bedrock ${config.bedrock.model} (${config.bedrock.region})` : 'off',
    // Named at boot so an operator can see whether a run can reach a
    // repository, without reading the environment back.
    integrations: connections
@@ -1805,12 +1870,17 @@ const SHUTDOWN_GRACE_MS = 5_000;
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
    process.once(signal, () => {
       logger.info('shutting down', { signal });
+      // The dispatcher stops at once, before the HTTP drain: it aborts what it
+      // is running, and a run left mid-flight is reclaimed from its lease
+      // rather than recorded from a process on its way out. Stopped after the
+      // drain, it went on claiming queued runs for those seconds, and each one
+      // it claimed died with this process (2026-12-19).
+      const dispatcherStopped = dispatcher ? dispatcher.stop() : Promise.resolve();
       void drain(server, { graceMs: SHUTDOWN_GRACE_MS }).then(() => {
-         // The dispatcher first: it aborts what it is running, and a run left
-         // mid-flight is reclaimed from its lease rather than recorded from a
-         // process that is on its way out.
          void Promise.all([
-            dispatcher ? dispatcher.stop() : Promise.resolve(),
+            Promise.resolve(stopRuntimeDoctor()),
+            dispatcherStopped,
+            stopRunEventListener.then((stop) => stop()).catch(() => undefined),
             followupWorker ? followupWorker.stop() : Promise.resolve(),
             autopilotScheduler ? autopilotScheduler.stop() : Promise.resolve(),
             loopWorker.stop(),

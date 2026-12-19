@@ -85,6 +85,7 @@ export default defineConfig([
       '.next-verify/**',
       '.next-docker/**',
       '.next-desktop/**',
+      '.next-desktop-bundle/**',
       'out/**',
       'build/**',
       'next-env.d.ts',

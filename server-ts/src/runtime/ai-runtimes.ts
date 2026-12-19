@@ -9,6 +9,7 @@ import {
    type AiRuntimeDefinition,
    type AiRuntimeId,
 } from './ai-runtime-catalog.ts';
+import { bedrockRunsTasks, compareBedrockModels } from './api-token-runtimes.ts';
 
 export const NATIVE_AI_RUNTIME = 'berry-native';
 
@@ -88,8 +89,7 @@ export class AiRuntimeSelectionError extends Error {
 
 /**
  * Nothing is connected that could run this: no runtime was named and the
- * agent's tier has no connected model. The queue runs such a task on the
- * platform model when the deployment has one; otherwise it is refused.
+ * agent's tier has no connected model. The task is refused.
  */
 export class NoAiRuntimeConnected extends AiRuntimeSelectionError {
    constructor() {
@@ -700,15 +700,17 @@ async function agentForTier(
 }
 
 /**
- * The first model on this agent's tier whose runtime this run can actually
- * use. The tier's order is the order; a newer connection of another runtime
- * does not jump the queue.
+ * The model on this agent's tier whose runtime this run can actually use.
+ * The tier's order is the order; a newer connection of another runtime does
+ * not jump the queue. `rotation` (the task's review rejections) moves down
+ * that order, so work a reviewer sent back is tried on the tier's next model.
  */
 async function connectedTierPlacement(
    sql: Sql,
    workspaceId: string,
    userId: string | null,
-   berryAgentId: string
+   berryAgentId: string,
+   rotation = 0
 ): Promise<{ runtimeId: AiRuntimeId; modelId: string } | null> {
    const tier = await berryAgentTier(sql, workspaceId, berryAgentId);
    const [row] = await sql<Array<Record<string, string[]>>>`
@@ -716,7 +718,19 @@ async function connectedTierPlacement(
        WHERE workspace_id = ${workspaceId}`;
    if (!row) return null;
    const connected = await connectedRuntimeIds(sql, workspaceId, userId);
-   return firstConnectedPlacement(stringList(row[tier]), connected);
+   return rotatedConnectedPlacement(stringList(row[tier]), connected, rotation);
+}
+
+/**
+ * How many times a reviewer has sent this task back. Zero for a task never
+ * rejected, a chat, or a task that is gone.
+ */
+async function reviewRejections(sql: Sql, issueId: string | null | undefined): Promise<number> {
+   if (!issueId) return 0;
+   const [row] = await sql<Array<{ review_rejections: number | null }>>`
+      SELECT review_rejections FROM issues WHERE id = ${issueId}`;
+   const count = Number(row?.review_rejections ?? 0);
+   return Number.isInteger(count) && count > 0 ? count : 0;
 }
 
 /** Runtimes this run may start: the person's own when they authorized it, otherwise the workspace's. */
@@ -733,12 +747,17 @@ async function connectedRuntimeIds(sql: Sql, workspaceId: string, userId: string
    return new Set(rows.map((row) => row.runtime_key));
 }
 
-/** The first model this runtime has in the Berry agent's tier. `runtime/model` in storage. */
+/**
+ * The model this runtime has in the Berry agent's tier. `runtime/model` in
+ * storage. The first, or with `rotation` (review rejections) the next one
+ * along, wrapping round.
+ */
 async function modelForTier(
    sql: Sql,
    workspaceId: string,
    runtimeId: AiRuntimeId,
-   berryAgentId: string | null | undefined
+   berryAgentId: string | null | undefined,
+   rotation = 0
 ): Promise<string | null> {
    if (!berryAgentId) return null;
    const tier = await berryAgentTier(sql, workspaceId, berryAgentId);
@@ -746,14 +765,23 @@ async function modelForTier(
       SELECT berry_max, berry_xhigh, berry_high, berry_mid, berry_low FROM workspace_tier_models
        WHERE workspace_id = ${workspaceId}`;
    if (!row) return null;
+   return rotatedTierModel(stringList(row[tier]), runtimeId, rotation);
+}
+
+/** The runtime's models on a tier, in order, and the one `rotation` steps along. */
+export function rotatedTierModel(entries: readonly string[], runtimeId: AiRuntimeId, rotation: number): string | null {
    const prefix = `${runtimeId}/`;
-   for (const entry of stringList(row[tier])) {
-      if (entry.startsWith(prefix)) {
-         const model = entry.slice(prefix.length);
-         if (model.length > 0) return model;
-      }
-   }
-   return null;
+   const models = entries
+      .filter((entry) => entry.startsWith(prefix))
+      .map((entry) => entry.slice(prefix.length))
+      .filter((model) => model.length > 0);
+   return pickRotated(models, rotation);
+}
+
+function pickRotated<T>(items: readonly T[], rotation: number): T | null {
+   if (items.length === 0) return null;
+   const step = Number.isInteger(rotation) && rotation > 0 ? rotation : 0;
+   return items[step % items.length] ?? null;
 }
 
 function stringList(value: string[] | undefined): string[] {
@@ -795,33 +823,74 @@ export function firstConnectedPlacement(
    entries: readonly string[],
    connected: ReadonlySet<string>
 ): { runtimeId: AiRuntimeId; modelId: string } | null {
+   return rotatedConnectedPlacement(entries, connected, 0);
+}
+
+/**
+ * The placed model `rotation` steps down the tier's connected ones, wrapping
+ * round: 0 is the first, and a task rejected once runs on the second.
+ */
+export function rotatedConnectedPlacement(
+   entries: readonly string[],
+   connected: ReadonlySet<string>,
+   rotation: number
+): { runtimeId: AiRuntimeId; modelId: string } | null {
+   const usable: Array<{ runtimeId: AiRuntimeId; modelId: string }> = [];
    for (const entry of entries) {
       const placed = splitPlacedModel(entry);
-      if (placed && connected.has(placed.runtimeId)) return placed;
+      if (placed && connected.has(placed.runtimeId)) usable.push(placed);
    }
-   return null;
+   return pickRotated(usable, rotation);
+}
+
+/**
+ * Completions that are small, frequent and judged by a person at a glance:
+ * a chat's title, its suggested follow-ups, an editor rewrite, a draft. They
+ * run on the cheapest tier (berry_low) whatever agent answers them, and on
+ * the agent's own tier only when nothing is placed on berry_low. Everything
+ * else — the review gate, chat replies, triage, planning — stays on the
+ * agent's tier, where its judgement was placed.
+ */
+export const LIGHT_COMPLETION_PURPOSES: ReadonlySet<string> = new Set([
+   'chat_title',
+   'chat_follow_ups',
+   'editor_assist',
+   'project_draft',
+   'loop_draft',
+   'agent_builder',
+]);
+
+/** The tiers a completion tries, in order. */
+export function completionTiers(agentTier: RuntimeAgentTier, purpose: string | null | undefined): RuntimeAgentTier[] {
+   if (purpose && LIGHT_COMPLETION_PURPOSES.has(purpose) && agentTier !== 'berry_low') {
+      return ['berry_low', agentTier];
+   }
+   return [agentTier];
 }
 
 /**
  * The runtime a completion should use: the first connected model on the
- * agent's selected tier. Throws when the tier has none: completions do not
+ * agent's selected tier, or for a light purpose (`LIGHT_COMPLETION_PURPOSES`)
+ * on berry_low first. Throws when no tier tried has one: completions do not
  * fall back to a native model.
  */
 export async function resolveCompletionRuntime(
    sql: Sql,
-   input: { workspaceId: string; berryAgentId: string; userId: string | null }
+   input: { workspaceId: string; berryAgentId: string; userId: string | null; purpose?: string | null | undefined }
 ): Promise<ResolvedAiRuntimeSelection> {
    const tier = await berryAgentTier(sql, input.workspaceId, input.berryAgentId);
    const [row] = await sql<Array<Record<string, string[]>>>`
       SELECT berry_max, berry_xhigh, berry_high, berry_mid, berry_low FROM workspace_tier_models
        WHERE workspace_id = ${input.workspaceId}`;
    if (!row) requireSubscription();
-   for (const entry of stringList(row[tier])) {
-      const placed = splitPlacedModel(entry);
-      if (!placed) continue;
-      const picked = await pickConnectedRuntime(sql, input.workspaceId, input.userId, placed.runtimeId);
-      if (!picked) continue;
-      return snapshot(picked, placed.modelId, null);
+   for (const candidate of completionTiers(tier, input.purpose)) {
+      for (const entry of stringList(row[candidate])) {
+         const placed = splitPlacedModel(entry);
+         if (!placed) continue;
+         const picked = await pickConnectedRuntime(sql, input.workspaceId, input.userId, placed.runtimeId);
+         if (!picked) continue;
+         return snapshot(picked, placed.modelId, null);
+      }
    }
    requireSubscription();
 }
@@ -944,6 +1013,10 @@ export async function resolveAiRuntimeSelection(
    let runtimeId = input.overrideRuntimeId;
    let modelId = input.overrideModelId;
    let agentId = input.overrideAgentId ?? null;
+   // A task a reviewer sent back runs on the tier's next model: the one that
+   // wrote the rejected work is not asked to do it again the same way. Only
+   // the tier's own choice rotates; a model someone named stays named.
+   const rotation = await reviewRejections(sql, input.issueId);
    if (runtimeId === null && input.issueId) {
       const project = await projectRuntimeForIssue(sql, input.issueId);
       if (project) {
@@ -964,7 +1037,7 @@ export async function resolveAiRuntimeSelection(
    // choice, including which subscription they run on. Otherwise the newest
    // connection wins and a tier that names a different runtime never starts.
    if (runtimeId === null && modelId === null && input.berryAgentId) {
-      const placed = await connectedTierPlacement(sql, input.workspaceId, input.userId, input.berryAgentId);
+      const placed = await connectedTierPlacement(sql, input.workspaceId, input.userId, input.berryAgentId, rotation);
       if (placed) {
          runtimeId = placed.runtimeId;
          modelId = placed.modelId;
@@ -988,7 +1061,7 @@ export async function resolveAiRuntimeSelection(
             accountName: connected.accountName,
             metadata: connected.metadata,
          },
-         modelId ?? (await modelForTier(sql, input.workspaceId, runtimeId, input.berryAgentId)),
+         modelId ?? (await modelForTier(sql, input.workspaceId, runtimeId, input.berryAgentId, rotation)),
          await agentForTier(sql, input.workspaceId, input.berryAgentId, agentId)
       );
    }
@@ -1004,7 +1077,7 @@ export async function resolveAiRuntimeSelection(
    }
    return snapshot(
       picked,
-      modelId ?? (await modelForTier(sql, input.workspaceId, picked.runtimeId, input.berryAgentId)),
+      modelId ?? (await modelForTier(sql, input.workspaceId, picked.runtimeId, input.berryAgentId, rotation)),
       await agentForTier(sql, input.workspaceId, input.berryAgentId, agentId)
    );
 }
@@ -1057,17 +1130,27 @@ function snapshot(
    };
 }
 
-function modelOf(metadata: unknown, definition: AiRuntimeDefinition): string {
+export function modelOf(metadata: unknown, definition: Pick<AiRuntimeDefinition, 'id' | 'defaultModel'>): string {
    const models = metadata && typeof metadata === 'object' ? (metadata as { models?: unknown }).models : null;
+   const ids: string[] = [];
    if (Array.isArray(models)) {
       for (const model of models) {
          if (model && typeof model === 'object' && typeof (model as { id?: unknown }).id === 'string') {
             const id = (model as { id: string }).id;
-            if (id !== '') return id;
+            if (id !== '') ids.push(id);
          }
       }
    }
-   return definition.defaultModel ?? SUBSCRIPTION_DEFAULT_MODEL;
+   if (definition.id === 'bedrock') {
+      // A connection saved before Bedrock's list was ranked holds it in
+      // alphabetical order; rank it here so the default can call tools.
+      const best = ids
+         .filter(bedrockRunsTasks)
+         .map((id) => ({ id, name: id }))
+         .toSorted(compareBedrockModels)[0];
+      if (best) return best.id;
+   }
+   return ids[0] ?? definition.defaultModel ?? SUBSCRIPTION_DEFAULT_MODEL;
 }
 
 /**
@@ -1116,6 +1199,15 @@ async function pickConnectedRuntime(
                    WHEN ${userId}::uuid IS NOT NULL AND connection.user_id = ${userId}::uuid THEN 0
                    ELSE 1
                 END,
+                -- A runtime whose recent runs all failed is tried last: a
+                -- workstation CLI that no longer answers must not hold every
+                -- task's slot while a working runtime sits idle beside it.
+                COALESCE((
+                   SELECT count(*)::int FROM runs AS recent
+                    WHERE recent.ai_runtime_connection_id = connection.id
+                      AND recent.status = 'failed'
+                      AND recent.completed_at > now() - interval '1 hour'
+                ), 0) ASC,
                 connection.connected_at DESC, connection.id DESC
        LIMIT 1
        FOR SHARE OF connection`;

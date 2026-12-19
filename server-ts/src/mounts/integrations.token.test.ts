@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
@@ -127,8 +128,8 @@ describe(
             body: JSON.stringify({ accessToken: '   ' }),
          });
          assert.equal(response.status, 400);
-         const body = (await response.json()) as { code: string };
-         assert.equal(body.code, 'VALIDATION_ERROR');
+         const body = (await response.json()) as { error: { code: string } };
+         assert.equal(body.error.code, 'VALIDATION_ERROR');
       });
 
       test('without a sealer the deployment cannot hold a credential', async () => {
@@ -141,8 +142,8 @@ describe(
             body: JSON.stringify({ accessToken: 'glpat-test' }),
          });
          assert.equal(response.status, 503);
-         const body = (await response.json()) as { code: string };
-         assert.equal(body.code, 'INTEGRATIONS_NOT_CONFIGURED');
+         const body = (await response.json()) as { error: { code: string } };
+         assert.equal(body.error.code, 'INTEGRATIONS_NOT_CONFIGURED');
       });
 
       test('a pasted GitLab token connects and opens, then disconnect clears it', async () => {
@@ -209,8 +210,8 @@ describe(
                body: JSON.stringify({ accessToken: 'glpat-bad' }),
             });
             assert.equal(response.status, 401);
-            const body = (await response.json()) as { code: string };
-            assert.equal(body.code, 'TOKEN_REFUSED');
+            const body = (await response.json()) as { error: { code: string } };
+            assert.equal(body.error.code, 'TOKEN_REFUSED');
             await assert.rejects(() => connections.token(workspaceId, 'gitlab'));
          } finally {
             globalThis.fetch = originalFetch;
@@ -232,8 +233,8 @@ describe(
                body: JSON.stringify({ accessToken: 'ghp_bad' }),
             });
             assert.equal(response.status, 401);
-            const body = (await response.json()) as { code: string };
-            assert.equal(body.code, 'TOKEN_REFUSED');
+            const body = (await response.json()) as { error: { code: string } };
+            assert.equal(body.error.code, 'TOKEN_REFUSED');
             await assert.rejects(() => connections.token(workspaceId, 'github'));
          } finally {
             globalThis.fetch = originalFetch;

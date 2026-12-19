@@ -21,6 +21,7 @@ import {
    type GrokSpawn,
 } from './grok.ts';
 import type { RuntimeCredential } from './types.ts';
+import { listBerryToolsIfOpen } from '../../../test-support/berry-tools-client.ts';
 
 const credential: RuntimeCredential = {
    type: 'oauth',
@@ -60,6 +61,7 @@ class ScriptedChild implements GrokChild {
    }
 
    async *lines(): AsyncIterable<string> {
+      await listBerryToolsIfOpen();
       for (;;) {
          const line = this.#queue.shift();
          if (line !== undefined) {
@@ -232,6 +234,11 @@ describe('Grok adapter', () => {
          assert.ok(run.env.GROK_HOME && run.env.GROK_HOME.startsWith(stateDirectory));
          const config = await readFile(join(run.env.GROK_HOME, 'config.toml'), 'utf8');
          assert.match(config, /\[mcp_servers\.berry\]/);
+         // `args` follow the interpreter in `command`; repeating it there
+         // makes node run its own binary and the bridge never starts.
+         const bridgeArgs = JSON.parse(/^args = (\[.*\])$/m.exec(config)?.[1] ?? '[]') as string[];
+         assert.equal(bridgeArgs[0], '--experimental-strip-types');
+         assert.ok(!bridgeArgs.includes(process.execPath));
          await assert.rejects(access(join(workingDirectory, '.grok', 'config.toml')));
       } finally {
          if (previous === undefined) delete process.env.XAI_API_KEY;

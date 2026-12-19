@@ -164,6 +164,18 @@ export async function bindRolePackSkills(q: Queryable, workspaceId: string): Pro
          AND s.source_url LIKE 'seed://%'
       ON CONFLICT (agent_id, skill_id) DO NOTHING
       RETURNING 1`;
+   // Also sync the denormalized agents.skills column so the Agents list shows them.
+   await q`
+      UPDATE agents a
+         SET skills = COALESCE(sub.names, ARRAY[]::text[]), updated_at = now()
+        FROM (
+           SELECT b.agent_id, array_agg(s.name ORDER BY s.name) AS names
+             FROM agent_skills b
+             JOIN skills s ON s.id = b.skill_id AND s.workspace_id = b.workspace_id
+            WHERE b.workspace_id = ${workspaceId} AND b.enabled
+            GROUP BY b.agent_id
+        ) sub
+       WHERE a.id = sub.agent_id AND a.workspace_id = ${workspaceId}`;
    return linked.length;
 }
 

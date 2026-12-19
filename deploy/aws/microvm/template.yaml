@@ -103,8 +103,8 @@ Resources:
                   - logs:PutLogEvents
                 Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda-microvms/*'
 
-  # Assumed inside each running VM: logs, and the Bedrock model Berry provides
-  # for chat (BERRY_BEDROCK_MODEL). The runtime reaches Berry over HTTPS with a
+  # Assumed inside each running VM: logs, and Bedrock calls made with the VM's
+  # own role. The runtime reaches Berry over HTTPS with a
   # task token and needs nothing else of the account.
   ExecutionRole:
     Type: AWS::IAM::Role

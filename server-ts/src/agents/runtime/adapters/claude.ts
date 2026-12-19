@@ -10,7 +10,7 @@ import { leakedInvokes, MAX_LEAKED_TOOL_ROUNDS, proseBesideInvokes, resumeAfterL
 import { ledgerToolName } from '../runtime-aliases.ts';
 import { logRuntimePrompt } from '../prompt-log.ts';
 import { runtimeTurnNoteFor } from '../tool-note.ts';
-import { BerryMcpHost } from './kiro-mcp.ts';
+import { BERRY_TOOL_TIMEOUT_SECONDS, startBerryTools, type BerryMcpHost } from './kiro-mcp.ts';
 import {
    RuntimeAdapterError,
    type AgentProcessAdapter,
@@ -23,7 +23,6 @@ import {
    type RuntimePrincipalIsolation,
 } from './types.ts';
 
-const BRIDGE = fileURLToPath(new URL('./claude-mcp-bridge.ts', import.meta.url));
 
 /** Aliases `claude --model` accepts. The CLI maps each one to its current model. */
 const MODELS: readonly RuntimeModel[] = [
@@ -230,8 +229,15 @@ export class ClaudeAgentAdapter implements AgentProcessAdapter {
       await mkdir(input.stateDirectory, { recursive: true, mode: 0o700 });
       await chmod(input.stateDirectory, 0o700);
       const socketPath = join(process.platform === 'win32' ? tmpdir() : '/tmp', `berry-claude-${randomBytes(8).toString('hex')}.sock`);
-      const host = new BerryMcpHost(socketPath, input.tools, input.workingDirectory, input.signal);
-      await host.listen();
+      const host = await startBerryTools({
+         runtimeName: 'Claude Code',
+         bridge: 'framed',
+         socketPath,
+         tools: input.tools,
+         workingDirectory: input.workingDirectory,
+         signal: input.signal,
+         heartbeat: () => input.emit({ type: 'task.progress' }),
+      });
       const configPath = join(input.stateDirectory, 'mcp.json');
       const instructionsPath = join(input.stateDirectory, 'instructions.txt');
       await writeFile(
@@ -239,8 +245,7 @@ export class ClaudeAgentAdapter implements AgentProcessAdapter {
          `${JSON.stringify({
             mcpServers: {
                berry: {
-                  command: process.execPath,
-                  args: ['--experimental-strip-types', BRIDGE, socketPath],
+                  ...host.launch,
                },
             },
          })}\n`
@@ -274,7 +279,7 @@ export class ClaudeAgentAdapter implements AgentProcessAdapter {
          logRuntimePrompt(input.emit, 'system', input.envelope.agent.instructions);
          for (let round = 0; round < MAX_LEAKED_TOOL_ROUNDS; round++) {
             logRuntimePrompt(input.emit, 'user', stdin);
-            const turn = await this.#turn(input, args, model ?? 'claude', stdin, resumeId);
+            const turn = await this.#turn(input, args, model ?? 'claude', stdin, resumeId, host);
             const invokes = leakedInvokes(turn.text);
             if (invokes.length === 0) {
                if (turn.text !== '') {
@@ -312,7 +317,8 @@ export class ClaudeAgentAdapter implements AgentProcessAdapter {
       args: string[],
       model: string,
       stdin: string,
-      resume: string | null
+      resume: string | null,
+      host: BerryMcpHost
    ): Promise<{ text: string; sessionId: string }> {
       const turnArgs = resume ? [...args, '--resume', resume] : args;
       const child = this.#launch({
@@ -324,6 +330,9 @@ export class ClaudeAgentAdapter implements AgentProcessAdapter {
       });
       const tracked = resume ?? input.envelope.runId;
       this.#active.set(tracked, child);
+      // Each round is a new process; the first one to list Berry's tools
+      // settles it for the run.
+      if (!host.toolsListed) host.superviseConnection('Claude Code', () => child.kill());
       let text = '';
       let sessionId = resume ?? '';
       const stop = () => child.kill();
@@ -340,12 +349,14 @@ export class ClaudeAgentAdapter implements AgentProcessAdapter {
             if (parsed.failure) throw new RuntimeAdapterError(parsed.failure.code, parsed.failure.message, parsed.failure.retryable);
          }
          const exit = await child.exited;
+         host.throwIfToolsUnreachable();
          if (input.signal.aborted) {
             throw new RuntimeAdapterError('RUNTIME_CANCELLED', 'The Claude CLI was stopped.', false);
          }
          if (exit.code !== 0 && text === '') {
             throw new RuntimeAdapterError('RUNTIME_ERROR', exit.stderr || `Claude CLI exited ${exit.code ?? 'without a status'}.`, true);
          }
+         host.assertToolsReached();
          return { text, sessionId };
       } finally {
          input.signal.removeEventListener('abort', stop);
@@ -469,7 +480,9 @@ export function spawnClaudeProcess(spec: ClaudeSpawn): ClaudeChild {
 }
 
 function childEnvironment(): Record<string, string> {
-   const env: Record<string, string> = { ...SKILL_OFF };
+   // Claude Code's per-call MCP limit, in milliseconds; kept past Berry's own
+   // longest tool so a long build or test is not cancelled by the CLI.
+   const env: Record<string, string> = { ...SKILL_OFF, MCP_TOOL_TIMEOUT: String(BERRY_TOOL_TIMEOUT_SECONDS * 1000) };
    for (const name of INHERITED) {
       const value = process.env[name];
       if (value) env[name] = value;

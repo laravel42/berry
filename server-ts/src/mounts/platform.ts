@@ -56,6 +56,12 @@ export interface Capabilities {
    passwordReset?: boolean;
    /** TOTP / OTP second factor is available on this deployment. */
    twoFactor?: boolean;
+   /**
+    * The workspace this read is about has an AI provider connected that can
+    * run here. Berry has no model of its own, so without one the web app
+    * hides chat and the AI helpers. Absent is false.
+    */
+   aiProviders?: CapabilityProbe;
 }
 
 export interface PlatformOptions {
@@ -198,6 +204,7 @@ function configRoute(
             magicLink: capabilities.magicLink ?? false,
             passwordReset: capabilities.passwordReset ?? false,
             twoFactor: capabilities.twoFactor ?? false,
+            aiProviders: capabilities.aiProviders ? await readProbe(capabilities.aiProviders, request) : false,
          },
       });
    });

@@ -15,5 +15,6 @@
  * - shell: run_command
  * - fetch: fetch_url
  * - patch: Codex's apply_patch, applied through write_file, edit_file, delete_file and move_file
+ * - delegate: delegate_to_agent (Vibe's agents_spawn, Kiro 2.x delegate)
  */
-export type AliasRoute = 'read' | 'list' | 'glob' | 'grep' | 'write' | 'replace' | 'delete' | 'shell' | 'fetch' | 'patch';
+export type AliasRoute = 'read' | 'list' | 'glob' | 'grep' | 'write' | 'replace' | 'delete' | 'shell' | 'fetch' | 'patch' | 'delegate';

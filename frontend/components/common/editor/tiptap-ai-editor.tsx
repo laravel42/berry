@@ -1,6 +1,7 @@
 'use client';
 
 import { EditorAiBar } from '@/components/common/editor/editor-ai-bar';
+import { useAiAvailable } from '@/hooks/use-ai-available';
 import { formatExtensions } from '@/components/common/editor/format-extensions';
 import { SlashMenu } from '@/components/common/editor/slash-menu';
 import { Button } from '@/components/ui/button';
@@ -88,11 +89,14 @@ export function TiptapAiEditor({
    className,
    'aria-label': ariaLabel,
    'data-heading': dataHeading,
-   aiAssist = true,
+   'aiAssist': aiAssistWanted = true,
    formatting = false,
    editable = true,
    slashMenu = false,
 }: TiptapAiEditorProps) {
+   // The rewrite bar calls a model; with no AI provider connected it is not drawn.
+   const aiAvailable = useAiAvailable();
+   const aiAssist = aiAssistWanted && aiAvailable === true;
    const [aiPrompt, setAiPrompt] = useState('');
    const [aiPending, setAiPending] = useState(false);
    const [formatRevision, setFormatRevision] = useState(0);

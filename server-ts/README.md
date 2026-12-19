@@ -80,7 +80,7 @@ commit values):
   S3-compatible endpoint works via `S3_ENDPOINT`.
 - **Agents / Bedrock**: `BERRY_BEDROCK_REGION` (or `AWS_REGION`),
   `BERRY_BEDROCK_*` credentials, `BERRY_AGENT_DEFAULT_MODEL` (a Bedrock
-  inference profile id), `BERRY_RUN_CONCURRENCY`.
+  inference profile id), `BERRY_MAX_CONCURRENCY`.
 - **Model gateway (ADR-0017)**: `BERRY_MODEL_PROVIDER` (`bedrock`, the
   default, or `kilo` to call models through the Kilo AI gateway in Berry
   tiers), `BERRY_KILO_API_KEY` (required with `kilo`; from app.kilo.ai → Your

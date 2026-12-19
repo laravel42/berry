@@ -12,21 +12,26 @@ import { CursorAgentAdapter } from '../adapters/cursor.ts';
 import { GrokAgentAdapter } from '../adapters/grok.ts';
 import { KimiAgentAdapter } from '../adapters/kimi.ts';
 import { KiroAgentAdapter } from '../adapters/kiro.ts';
+import { MistralAgentAdapter } from '../adapters/mistral.ts';
 import { QoderAgentAdapter } from '../adapters/qoder.ts';
 import { RuntimeAdapterRegistry } from '../adapters/registry.ts';
 import { runtimeControlRequestSchema, taskEnvelopeSchema } from '../../../runtime/envelope.ts';
+import { stopCommandsOnExit } from '../container/process-reaper.ts';
 
 /**
- * Kiro, Claude Code, Codex, Cursor, Kimi, Grok, and Qoder on the machine the person is using.
+ * Kiro, Claude Code, Codex, Cursor, Kimi, Grok, Qoder, and Mistral Vibe on the machine the person is using.
  *
  * The product server starts this process and writes one JSON document on
  * stdin: a runtime control request, or a task envelope. Lifecycle events come
  * back as one JSON object per line. `kiro-cli`, `claude`, `codex`, `cursor-agent`,
- * `kimi`, `grok`, or `qoder` is a child of this process, found on the workstation
- * PATH. Nothing here listens on a port, and the runtime container is not involved.
+ * `kimi`, `grok`, `qoder`, or `vibe` is a child of this process, found on the
+ * workstation PATH. Nothing here listens on a port, and the runtime container
+ * is not involved.
  */
 
 const workRoot = (process.env.BERRY_WORKSTATION_WORK_ROOT ?? '').trim() || join(homedir(), '.berry', 'workstation');
+// The commands this run starts end with it, however it ends (process-reaper.ts).
+stopCommandsOnExit();
 await mkdir(workRoot, { recursive: true });
 
 const adapters = new RuntimeAdapterRegistry([
@@ -37,6 +42,7 @@ const adapters = new RuntimeAdapterRegistry([
    new KimiAgentAdapter({ principalIsolation: 'workstation' }),
    new GrokAgentAdapter({ principalIsolation: 'workstation' }),
    new QoderAgentAdapter({ principalIsolation: 'workstation' }),
+   new MistralAgentAdapter({ principalIsolation: 'workstation' }),
 ]);
 const modelFactory = (() => {
    throw new Error('This workstation process does not call a Berry model provider.');

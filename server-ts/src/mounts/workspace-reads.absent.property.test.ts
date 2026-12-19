@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 // Feature: auth-and-tenant-isolation, Property 3: Cross-workspace and
 // non-existent resources are indistinguishably absent.
 import assert from 'node:assert/strict';
@@ -16,6 +17,7 @@ import { Registry } from '../http/registry.ts';
 import { workspaceReadMounts } from './workspace-reads.ts';
 import { deleteWorkspaceBoards } from '../test-support/boards.ts';
 import { deleteWorkspaceAgents } from '../test-support/protected-agents.ts';
+import { propertyRuns } from '../test-support/property-runs.ts';
 
 /**
  * Database-backed property test, gated the way the rest of the server suite
@@ -50,7 +52,7 @@ const url = process.env.BERRY_TEST_DATABASE_URL;
 
 // Each iteration drives real HTTP requests through the app against Postgres, so
 // hold the run at the ≥100 floor the property suite requires.
-const RUNS = 100;
+const RUNS = propertyRuns();
 
 // A client-supplied correlation id is echoed verbatim by the app when it is
 // safe (isValidRequestId), and it is the one per-request-random field in the

@@ -101,7 +101,8 @@
       "hoverNoSkills": "No skills",
       "hoverOpen": "Open profile",
       "runtimeDefault": "Default",
-      "sparkEmptyShort": "No runs"
+      "sparkEmptyShort": "No runs",
+      "colTier": "Tier"
    },
    "detail": {
       "loading": "Loading agent…",
@@ -119,6 +120,8 @@
       "bannerArchivedRestore": "Restore it",
       "bannerNoRuntime": "This agent has no runtime, so its work cannot run.",
       "bannerNoRuntimeLink": "Choose one in settings",
+      "badgeNoAiProvider": "No AI provider",
+      "badgeNoAiProviderHint": "No AI provider is connected in this workspace, so this agent cannot run. Connect one under Settings → AI providers.",
       "notFound": "This agent does not exist, or is not in this workspace.",
       "notFoundBack": "Back to agents",
       "forbidden": "You do not have access to this agent.",
@@ -256,7 +259,8 @@
          },
          "leaderboardUnavailable": "Leaderboard unavailable",
          "pinned": "Pinned: {model}",
-         "useTier": "Use tier"
+         "useTier": "Use tier",
+         "noModels": "No models on this tier"
       },
       "tabGeneral": "General",
       "heroRunning": "Running now",
@@ -344,7 +348,7 @@
       "headerMenu": "Conversation actions",
       "tierModel": "Model",
       "tierModelFailed": "The model could not be changed.",
-      "composerPlaceholder": "Message {name}…",
+      "composerPlaceholder": "Plan, search, build anything",
       "send": "Send",
       "voiceOpen": "Talk",
       "queue": "Queue",
@@ -393,7 +397,6 @@
       "followingQueued": "Waiting to start",
       "pin": "Pin",
       "unpin": "Unpin",
-      "composerPlaceholder": "Plan, search, build anything",
       "repositoryCurrent": "Repository: {name}",
       "repositoryNone": "Repository",
       "repositoryClear": "No repository",

@@ -20,7 +20,9 @@ import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { BerryApiError } from '@/lib/api';
 import { isTier, updateAgentConfig, type Agent, type Tier } from '@/lib/agents';
+import { getTierModels, type RuntimeAgentTierPlacement } from '@/lib/runtimes';
 import { cn } from '@/lib/utils';
+import { useAiAvailable } from '@/hooks/use-ai-available';
 
 const reason = (error: unknown, fallback: string) =>
    error instanceof BerryApiError ? error.message : fallback;
@@ -31,6 +33,8 @@ const tierOf = (agent: Agent): Tier | null => (isTier(agent.tier) ? agent.tier :
 interface AgentSettingsTabProps {
    agent: Agent;
    readOnly: boolean;
+   /** The Orchestrator: name/description stay locked, but its tier is editable. */
+   tierEditable?: boolean;
    onChange: (agent: Agent) => void;
    /** Told whenever an editor holds unsaved settings, for the page's leave guard. */
    onDirtyChange: (dirty: boolean) => void;
@@ -48,6 +52,7 @@ interface AgentSettingsTabProps {
 export default function AgentSettingsTab({
    agent,
    readOnly,
+   tierEditable = false,
    onChange,
    onDirtyChange,
    onForbidden,
@@ -55,6 +60,29 @@ export default function AgentSettingsTab({
 }: AgentSettingsTabProps) {
    const t = useTranslations('agentsChat.detail');
    const common = useTranslations('agentsChat.common');
+   // The tier picks a provider's model: shown but disabled when no AI provider
+   // is connected (no models are listed on any tier).
+   const aiAvailable = useAiAvailable() === true;
+   // Which models are placed on each tier, so tiers with none are not selectable.
+   const [placement, setPlacement] = useState<RuntimeAgentTierPlacement | null>(null);
+   useEffect(() => {
+      if (!aiAvailable) {
+         setPlacement(null);
+         return;
+      }
+      let cancelled = false;
+      getTierModels()
+         .then((mt) => {
+            if (cancelled) return;
+            setPlacement(mt.tiers);
+         })
+         .catch(() => {
+            if (!cancelled) setPlacement(null);
+         });
+      return () => {
+         cancelled = true;
+      };
+   }, [aiAvailable]);
 
    const failed = useCallback(
       (error: unknown) => {
@@ -210,7 +238,8 @@ export default function AgentSettingsTab({
                         agent={agent}
                         tier={tier}
                         model={model}
-                        disabled={readOnly}
+                        placement={placement}
+                        disabled={readOnly && !tierEditable ? true : !aiAvailable}
                         onTierChange={setTier}
                         onUnpin={() => {
                            setProvider(null);
@@ -228,7 +257,7 @@ export default function AgentSettingsTab({
             ) : null}
          </div>
 
-         {!readOnly && combinedDirty ? (
+         {(!readOnly || tierEditable) && combinedDirty ? (
             <UnsavedChangesBar
                busy={combinedBusy}
                onDiscard={discard}

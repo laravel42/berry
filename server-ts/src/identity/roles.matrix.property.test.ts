@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 // Feature: auth-and-tenant-isolation, Property 4: Authorization grants exactly
 // the role-permission matrix.
 import assert from 'node:assert/strict';

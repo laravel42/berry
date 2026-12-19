@@ -241,6 +241,38 @@ export function taskCanBeRestarted(status: string): boolean {
    return status === 'todo' || status === 'in_progress' || status === 'in_review';
 }
 
+/**
+ * How many times in a row a run Berry itself dropped (`DISPATCH_ABANDONED`:
+ * the server restarted under it) is started again. A restart says nothing
+ * about the task or its runtime, and a developer's server restarts often; it
+ * used to spend the task's one retry, so the next real fault was not retried.
+ */
+export const MAX_ABANDONED_RETRIES = 3;
+
+/**
+ * Whether one more automatic retry is allowed. `earlier` are the task's agent
+ * runs before this one, newest first. A real fault is retried once: the run
+ * before it failing the same way (a real fault) means this was the retry.
+ * Abandoned runs count only against their own, larger allowance.
+ */
+export function retryBudgetLeft(
+   earlier: readonly { status?: unknown; failure_code?: unknown; failure_retryable?: unknown }[],
+   code: string
+): boolean {
+   let abandoned = code === 'DISPATCH_ABANDONED' ? 1 : 0;
+   for (const run of earlier) {
+      if (run.status !== 'failed' || run.failure_retryable !== true) break;
+      if (run.failure_code === 'DISPATCH_ABANDONED') {
+         abandoned += 1;
+         continue;
+      }
+      // A real fault right before: it was retried once, which is the limit —
+      // unless this run was only Berry restarting under that retry.
+      if (code !== 'DISPATCH_ABANDONED') return false;
+   }
+   return abandoned <= MAX_ABANDONED_RETRIES;
+}
+
 export type RetryOutcome =
    | { retried: true; runId: string }
    | { retried: false; reason: 'not_retryable' | 'already_retried' | 'superseded' | 'task_moved_on' | 'busy' };
@@ -266,13 +298,11 @@ export async function retryAfterFault(sql: Sql, input: { runId: string }): Promi
    }
 
    const history = await sql`
-      SELECT id, status, failure_retryable FROM runs
+      SELECT id, status, failure_code, failure_retryable FROM runs
        WHERE issue_id = ${run.issue_id as string} AND kind = 'agent'
-       ORDER BY created_at DESC, id DESC LIMIT 2`;
+       ORDER BY created_at DESC, id DESC LIMIT ${MAX_ABANDONED_RETRIES + 2}`;
    if (history[0]?.id !== run.id) return { retried: false, reason: 'superseded' };
-   // The run before this one failed the same way: this was the retry.
-   const previous = history[1];
-   if (previous && previous.status === 'failed' && previous.failure_retryable === true) {
+   if (!retryBudgetLeft(history.slice(1), String(history[0]?.failure_code ?? ''))) {
       return { retried: false, reason: 'already_retried' };
    }
 
@@ -375,7 +405,9 @@ export function recoveryInstructions(input: {
    const lead =
       `${leadStart} Do not start over. ` +
       saved +
-      `First see what is already there (git status and the files), one command at a time. ${SNAPSHOT_HISTORY} ` +
+      // Not "one command at a time": every step is a full model round, and on
+      // 2026-12-19 most of a run went on steps that each read one thing.
+      `First see what is already there (git status and the files); check several things in one step where you can. ${SNAPSHOT_HISTORY} ` +
       `${RECONCILE} Then do only what is still missing.`;
    const prior = input.prior?.trim() ?? '';
    if (!prior || prior.startsWith(leadStart)) return lead;

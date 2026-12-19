@@ -15,10 +15,13 @@ import { postRunResult } from '../runs/result-comment.ts';
 import { parseRepository } from './checkout.ts';
 import { repositoryForIssue } from './repository-context.ts';
 import { readyDependents } from '../work/ready-dependents.ts';
-import { filesText, listingText, MAX_READ_ROUNDS, openReviewFiles, type ReviewFiles } from './review-files.ts';
+import { filesText, listingText, MAX_READ_ROUNDS, newlyRequested, normalisePath, openReviewFiles, type ReviewFiles } from './review-files.ts';
 import type { TranscriptMessage } from '../runtime/envelope.ts';
 import { deliveredHead } from './delivered-head.ts';
-import { INCOMPLETE_REVIEW } from './prompt.ts';
+import { findingLine, INCOMPLETE_REVIEW } from './prompt.ts';
+import { TIERS, type Tier } from './model-tiers.ts';
+import { catalogRole } from '../organization/catalog.ts';
+import type { RoleKey } from '../organization/contract.ts';
 import { truncateUtf8 } from './runtime/utf8.ts';
 
 /**
@@ -175,7 +178,17 @@ export interface ReviewMaterial {
    verified: {
       passed: boolean;
       complete: boolean;
-      results: Array<{ command: string; exitCode: number | null; passed: boolean }>;
+      results: Array<{
+         command: string;
+         exitCode: number | null;
+         passed: boolean;
+         /**
+          * The same check fails on the commit the branch was cut from, so this
+          * change did not break it. Only verification records it; absent means
+          * nobody checked, and a failure then counts against the change.
+          */
+         preExisting?: boolean;
+      }>;
    } | null;
    repository: string | null;
    workspaceId: string;
@@ -193,6 +206,8 @@ export interface Reviewer {
    id: string;
    name: string;
    model: string | null;
+   /** The reviewer's role key, when it holds one: its review call runs as that role, on its tier. */
+   roleKey?: string | null;
 }
 
 /** A role the author's contract requires, resolved to the agent that holds it. */
@@ -272,9 +287,14 @@ export interface ReviewGateOptions {
 
 const DEFAULT_MAX_ATTEMPTS = 2;
 const DEFAULT_AUTO_GATE_ROUNDS = 3;
-const DEFAULT_MAX_DIFF_BYTES = 120 * 1024;
+/**
+ * Every reviewer is sent the diff, and every read round resends the opening
+ * prompt as transcript, so this is paid several times per review. Files left
+ * out are named and can be read on request.
+ */
+const DEFAULT_MAX_DIFF_BYTES = 48 * 1024;
 /** Text of the run's own files the reviewer is shown, in total and per file. */
-const MAX_ARTIFACT_TEXT_BYTES = 120 * 1024;
+const MAX_ARTIFACT_TEXT_BYTES = 48 * 1024;
 const MAX_ONE_ARTIFACT_BYTES = 32 * 1024;
 /** Paths whose bytes are worth showing a reviewer as text. */
 const TEXTUAL = /^(text\/|application\/(json|xml|javascript|typescript|x-yaml|yaml))/;
@@ -288,6 +308,14 @@ the task, where a person's newer instruction wins over the older text. Done
 means the requested outcome is implemented, the change is coherent and does
 not silently break or delete things it should not, and the checks that ran
 support it.
+
+You cannot run anything: this turn has no shell, and nothing you say runs a
+check. Judge the checks from the recorded results you are shown, never from
+the author's account of them. Where your role says to run or verify the
+checks yourself, read those recorded results instead, and do not reject work
+only because you could not run something. A check recorded as failed blocks
+approval unless it is marked as failing before this change too; Berry
+enforces that whatever you answer, so say in \`reason\` what the failure means.
 
 Answer with \`status\`, one of:
 - \`approved\`: what you were shown or read establishes that the work does the
@@ -403,7 +431,7 @@ export class ReviewGate {
                : null;
          decision = await this.#consult(
             material,
-            { model: reviewer.model ?? this.#defaultModel, system: SYSTEM, schema: VERDICT },
+            { model: reviewer.model ?? this.#defaultModel, system: SYSTEM, schema: VERDICT, agentRole: reviewer.roleKey ?? null },
             reviewPrompt(material, diff),
             await this.#reviewFiles(material),
             (value) => plainFindings(value.findings)
@@ -428,6 +456,7 @@ export class ReviewGate {
          return { kind: 'skipped', because: 'no_reviewer' };
       }
 
+      decision = gateOnChecks(decision, material.verified);
       if (decision.status === 'inconclusive') {
          await this.#decide(reviewId, { approved: false, reason: inconclusiveReason(decision), findings: [] });
          await this.#comment(material.issue.id, reviewer.id, inconclusiveComment(decision, material));
@@ -482,11 +511,11 @@ export class ReviewGate {
       if (await this.#hasDecided(input.runId, input.reviewerId)) {
          throw new ReviewRefused('ALREADY_REVIEWED', 'this run already has your verdict');
       }
-      const verdict: Verdict = {
+      const verdict: Verdict = gateVerdictOnChecks({
          approved: input.verdict.approved,
          reason: input.verdict.reason.trim() || (input.verdict.approved ? 'The work does what the task asked.' : 'The reviewer did not say why.'),
          findings: input.verdict.findings.map((finding) => ({ severity: finding.severity, path: finding.path ?? null, message: finding.message })),
-      };
+      }, material.verified);
 
       // Recorded in its own short transaction under the settle lock, and
       // committed before settling: the insert's foreign key takes a key-share
@@ -501,12 +530,14 @@ export class ReviewGate {
          const now = this.#clock().toISOString();
          const written = await tx`
             INSERT INTO issue_auto_reviews (id, workspace_id, issue_id, run_id, reviewer_id, author_id, attempt, started_at,
-                                            approved, reason, decided_at, reviewer_role, authority)
+                                            approved, reason, findings, decided_at, reviewer_role, authority)
             VALUES (${this.#newId()}, ${material.workspaceId}, ${material.issue.id}, ${material.run.id},
                     ${input.reviewerId}, ${material.run.agentId}, ${Math.min(attempt, 100)}, ${now},
-                    ${verdict.approved}, ${reasonWithFindings(verdict)}, ${now}, ${input.reviewerRole}, ${rule.authority})
+                    ${verdict.approved}, ${reasonWithFindings(verdict)}, ${tx.json(storedFindings(verdict) as never)},
+                    ${now}, ${input.reviewerRole}, ${rule.authority})
             ON CONFLICT (run_id, reviewer_id) DO UPDATE
-               SET approved = EXCLUDED.approved, reason = EXCLUDED.reason, decided_at = EXCLUDED.decided_at,
+               SET approved = EXCLUDED.approved, reason = EXCLUDED.reason, findings = EXCLUDED.findings,
+                   decided_at = EXCLUDED.decided_at,
                    reviewer_role = EXCLUDED.reviewer_role, authority = EXCLUDED.authority
              WHERE issue_auto_reviews.decided_at IS NULL OR issue_auto_reviews.reason LIKE ${UNDECIDED_REASON}
             RETURNING id`;
@@ -573,7 +604,7 @@ export class ReviewGate {
                const reviewId = await this.#openRequired(material, reviewer, attempt);
                if (!reviewId) return { reviewer, decided: false, failed: false };
                try {
-                  const decision = await this.#ask(material, reviewer, diff, files);
+                  const decision = gateOnChecks(await this.#ask(material, reviewer, diff, files), material.verified);
                   return {
                      reviewer,
                      decided: await this.#decideRequired(
@@ -842,15 +873,18 @@ export class ReviewGate {
       const model = reviewer.model ?? this.#defaultModel;
       const system = reviewerSystem(reviewer.contract);
       const user = reviewPrompt(material, diff);
+      // Run as the reviewer's own role, so the call is served on that role's
+      // tier rather than the Orchestrator's when the agent names no model.
+      const agentRole = reviewer.role;
       if (reviewer.role === 'security-engineer') {
-         return this.#consult(material, { model, system, schema: SECURITY_ANSWER }, user, files, (value) => securityFindings(value.findings));
+         return this.#consult(material, { model, system, schema: SECURITY_ANSWER, agentRole }, user, files, (value) => securityFindings(value.findings));
       }
-      return this.#consult(material, { model, system, schema: VERDICT }, user, files, (value) => plainFindings(value.findings));
+      return this.#consult(material, { model, system, schema: VERDICT, agentRole }, user, files, (value) => plainFindings(value.findings));
    }
 
    #consult<T extends Answer>(
       material: ReviewMaterial,
-      call: { model: string; system: string; schema: z.ZodType<T> },
+      call: { model: string; system: string; schema: z.ZodType<T>; agentRole?: string | null },
       user: string,
       files: ReviewFiles | null,
       findings: (value: T) => Finding[]
@@ -887,7 +921,7 @@ export class ReviewGate {
          ON CONFLICT (run_id, reviewer_id) DO UPDATE
             SET attempt = EXCLUDED.attempt, started_at = EXCLUDED.started_at,
                 reviewer_role = EXCLUDED.reviewer_role, authority = EXCLUDED.authority,
-                approved = NULL, reason = NULL, decided_at = NULL
+                approved = NULL, reason = NULL, findings = '[]'::jsonb, decided_at = NULL
           WHERE issue_auto_reviews.decided_at IS NULL OR issue_auto_reviews.reason LIKE ${UNDECIDED_REASON}
          RETURNING id`;
       return row?.id ?? null;
@@ -898,6 +932,7 @@ export class ReviewGate {
       const updated = await this.#sql`
          UPDATE issue_auto_reviews
             SET approved = ${verdict.approved}, reason = ${reasonWithFindings(verdict)},
+                findings = ${this.#sql.json(storedFindings(verdict) as never)},
                 decided_at = ${this.#clock().toISOString()}
           WHERE id = ${reviewId} AND decided_at IS NULL
          RETURNING id`;
@@ -968,7 +1003,11 @@ export class ReviewGate {
       // Merge before closing. A task marked done over an unmerged branch is a
       // lie in the direction that costs the most: the board says shipped and
       // main does not have it.
-      if (material.delivered?.pullRequest && material.repository) {
+      // A pull request with no repository to merge it in is not merged either:
+      // closing it used to rely on the issue update's open-pull-request check,
+      // which no longer applies to a write made as the requesting person.
+      if (material.delivered?.pullRequest) {
+         if (!material.repository) return false;
          const merge = await this.#merge(material, reviewerId);
          if (!merge) return false;
       }
@@ -1343,20 +1382,19 @@ export class ReviewGate {
    }
 
    /**
-    * A peer to review. Prefers an agent whose name or capabilities say
-    * "review", never the author, never the protected orchestrator — it
-    * decides who works, and a router that also grades the work is a loop.
+    * A peer to review: the agent best suited to it by role, then the one on
+    * the highest tier (`rankReviewers`). Never the author, never the
+    * protected orchestrator — it decides who works, and a router that also
+    * grades the work is a loop.
     */
    async #pickReviewer(workspaceId: string, authorId: string): Promise<Reviewer | null> {
-      const rows = await this.#sql<Array<{ id: string; name: string; model_name: string | null }>>`
-         SELECT id, name, model_name
+      const rows = await this.#sql<Array<ReviewerCandidate>>`
+         SELECT id, name, model_name, model_tier, role_key, role_contract, capabilities
            FROM agents
           WHERE workspace_id = ${workspaceId} AND archived_at IS NULL
-            AND protected = false AND id <> ${authorId}
-          ORDER BY (lower(name) LIKE '%review%' OR 'review' = ANY(capabilities)) DESC, name ASC
-          LIMIT 1`;
-      const row = rows[0];
-      return row ? { id: row.id, name: row.name, model: row.model_name } : null;
+            AND protected = false AND id <> ${authorId}`;
+      const row = rankReviewers(rows)[0];
+      return row ? { id: row.id, name: row.name, model: row.model_name, roleKey: row.role_key ?? null } : null;
    }
 
    /** Opens the peer's row, reopening one that holds no verdict. Null when this peer already decided the run. */
@@ -1367,7 +1405,7 @@ export class ReviewGate {
                  ${reviewer.id}, ${material.run.agentId}, ${Math.min(attempt, 100)}, ${this.#clock().toISOString()})
          ON CONFLICT (run_id, reviewer_id) DO UPDATE
             SET attempt = EXCLUDED.attempt, started_at = EXCLUDED.started_at,
-                approved = NULL, reason = NULL, decided_at = NULL
+                approved = NULL, reason = NULL, findings = '[]'::jsonb, decided_at = NULL
           WHERE issue_auto_reviews.decided_at IS NULL OR issue_auto_reviews.reason LIKE ${UNDECIDED_REASON}
          RETURNING id`;
       return row?.id ?? null;
@@ -1377,6 +1415,7 @@ export class ReviewGate {
       await this.#sql`
          UPDATE issue_auto_reviews
             SET approved = ${verdict.approved}, reason = ${verdict.reason.slice(0, 4000)},
+                findings = ${this.#sql.json(storedFindings(verdict) as never)},
                 decided_at = ${this.#clock().toISOString()}
           WHERE id = ${reviewId}`;
    }
@@ -1489,7 +1528,7 @@ export function reviewPrompt(material: ReviewMaterial, diff: ReviewDiff | null):
          ? `Files changed (${material.delivered.files.length}):\n${material.delivered.files.map((file) => `- ${file}`).join('\n')}`
          : '',
       // A pull request diff already contains the file contents in review form.
-      // Sending the same work again as up to 120 KiB of artifacts doubles input
+      // Sending the same work again as up to 48 KiB of artifacts doubles input
       // and parsing time for every reviewer; artifacts are the evidence only
       // when there is no diff.
       diff === null ? artifactsText(material.artifacts) : '',
@@ -1554,7 +1593,8 @@ function artifactsText(artifacts: ReviewArtifact[]): string {
 
 function checksText(verified: NonNullable<ReviewMaterial['verified']>): string {
    const lines = verified.results.map(
-      (result) => `${result.passed ? 'passed' : `failed (exit ${result.exitCode ?? 'none'})`}: ${result.command}`
+      (result) =>
+         `${result.passed ? 'passed' : `failed (exit ${result.exitCode ?? 'none'})${result.preExisting === true ? ', and fails on the base commit too' : ''}`}: ${result.command}`
    );
    if (!verified.complete) lines.push('the remaining checks did not run: the verification budget was spent');
    return lines.join('\n') || 'none';
@@ -1564,9 +1604,7 @@ function verdictComment(verdict: Verdict, material: ReviewMaterial, attempt: num
    const head = verdict.approved
       ? `**Peer review: approved.**`
       : `**Peer review: sent back** (attempt ${attempt}).`;
-   const findings = verdict.findings.map(
-      (finding) => `- ${finding.severity}${finding.path ? ` · \`${finding.path}\`` : ''}: ${finding.message}`
-   );
+   const findings = verdict.findings.map(findingLine);
    const pr = material.delivered?.pullRequest ? ` Pull request #${material.delivered.pullRequest}.` : '';
    return [head + pr, verdict.reason, ...(findings.length ? ['', ...findings] : [])].join('\n');
 }
@@ -1589,10 +1627,126 @@ function reviewerSystem(contract: RoleContract): string {
  * the findings without a second column.
  */
 function reasonWithFindings(verdict: Verdict): string {
-   const findings = verdict.findings.map(
-      (finding) => `- ${finding.severity}${finding.path ? ` · \`${finding.path}\`` : ''}: ${finding.message}`
-   );
-   return [verdict.reason, ...findings].join('\n').slice(0, 4000);
+   return [verdict.reason, ...verdict.findings.map(findingLine)].join('\n').slice(0, 4000);
+}
+
+/** Findings kept on a row (`issue_auto_reviews.findings`), bounded so one verbose reviewer cannot fill it. */
+const MAX_STORED_FINDINGS = 30;
+const MAX_STORED_FINDING_CHARS = 1000;
+
+/** What a verdict's row keeps of its findings, for the author's next prompt (`lastRejection`). */
+export function storedFindings(verdict: Pick<Verdict, 'findings'>): Finding[] {
+   return verdict.findings.slice(0, MAX_STORED_FINDINGS).map((finding) => ({
+      severity: finding.severity,
+      path: finding.path ? finding.path.slice(0, 500) : null,
+      message: finding.message.slice(0, MAX_STORED_FINDING_CHARS),
+   }));
+}
+
+type CheckResult = NonNullable<ReviewMaterial['verified']>['results'][number];
+
+/**
+ * The checks that failed on the delivered branch and count against it: every
+ * failure, except one verification recorded as failing on the base commit as
+ * well. Empty when the checks passed, or none ran.
+ */
+export function blockingChecks(verified: ReviewMaterial['verified']): CheckResult[] {
+   if (!verified || verified.passed !== false) return [];
+   return verified.results.filter((result) => !result.passed && result.preExisting !== true);
+}
+
+function checkFindings(failed: CheckResult[]): Finding[] {
+   return failed.map((result) => ({
+      severity: 'high' as const,
+      path: null,
+      message: `The check \`${result.command}\` failed (exit ${result.exitCode ?? 'none'}). Make it pass, or show it fails the same way without this change.`,
+   }));
+}
+
+function checksBlockedReason(failed: CheckResult[], said: string): string {
+   const named = failed.map((result) => `\`${result.command}\``).join(', ');
+   return [
+      `Not approved: ${failed.length === 1 ? 'a check' : `${failed.length} checks`} failed on the delivered branch (${named}). ` +
+         'A failing check blocks approval, and nothing recorded the failure as already present before this change.',
+      said ? `The reviewer otherwise said: ${said}` : '',
+   ].filter(Boolean).join('\n\n');
+}
+
+/**
+ * A reviewer's approval does not stand over a failing check. Whatever it
+ * said, the delivered verification decides: a check that failed, and that
+ * nothing recorded as failing before this change, sends the work back.
+ */
+export function gateOnChecks(decision: ReviewDecision, verified: ReviewMaterial['verified']): ReviewDecision {
+   if (decision.status !== 'approved') return decision;
+   const failed = blockingChecks(verified);
+   if (failed.length === 0) return decision;
+   return {
+      status: 'changes_requested',
+      reason: checksBlockedReason(failed, decision.reason),
+      findings: [...checkFindings(failed), ...decision.findings],
+   };
+}
+
+/** `gateOnChecks` for a verdict a reviewer submitted itself. */
+export function gateVerdictOnChecks(verdict: Verdict, verified: ReviewMaterial['verified']): Verdict {
+   if (!verdict.approved) return verdict;
+   const failed = blockingChecks(verified);
+   if (failed.length === 0) return verdict;
+   return {
+      approved: false,
+      reason: checksBlockedReason(failed, verdict.reason),
+      findings: [...checkFindings(failed), ...verdict.findings],
+   };
+}
+
+/** An agent the peer reviewer may be picked from, as `#pickReviewer` reads it. */
+export interface ReviewerCandidate {
+   id: string;
+   name: string;
+   model_name: string | null;
+   model_tier: string | null;
+   role_key: string | null;
+   role_contract: unknown;
+   capabilities: string[] | null;
+}
+
+/** Roles whose work is judging other work, best first after the Reviewer itself. */
+const REVIEWING_ROLES = ['reviewer', 'qa-engineer', 'quality-manager', 'security-engineer'];
+
+/** How suited an agent is to review, by role and capability rather than by name. Higher is better. */
+function reviewFit(candidate: ReviewerCandidate): number {
+   const role = candidate.role_key ?? '';
+   if (role === 'reviewer') return 5;
+   const contract = parseContract(candidate.role_contract);
+   const capabilities = [...(candidate.capabilities ?? []), ...(contract?.capabilities ?? [])];
+   if (capabilities.includes('review')) return 4;
+   if (REVIEWING_ROLES.includes(role)) return 3;
+   if ((contract?.review_domains.length ?? 0) > 0) return 2;
+   // An agent outside the organization says what it is only by its name.
+   if (role === '' && /review/i.test(candidate.name)) return 1;
+   return 0;
+}
+
+/** The tier an agent runs on, as `ai-runtimes.ts` decides it: its own, its contract's, its role's, else the lowest. */
+function candidateTier(candidate: ReviewerCandidate): Tier {
+   const known = (value: unknown): Tier | null =>
+      typeof value === 'string' && (TIERS as readonly string[]).includes(value) ? (value as Tier) : null;
+   const contract = candidate.role_contract;
+   const fromContract =
+      contract !== null && typeof contract === 'object' && !Array.isArray(contract) ? known((contract as { tier?: unknown }).tier) : null;
+   return known(candidate.model_tier) ?? fromContract ?? known(catalogRole((candidate.role_key ?? '') as RoleKey)?.tier) ?? 'berry_low';
+}
+
+/**
+ * Peer reviewers, best first: the agent whose role is to review, then on the
+ * highest tier, then by name so the choice is stable.
+ */
+export function rankReviewers<T extends ReviewerCandidate>(candidates: readonly T[]): T[] {
+   return candidates
+      .map((candidate) => ({ candidate, fit: reviewFit(candidate), tier: TIERS.indexOf(candidateTier(candidate)) }))
+      .sort((a, b) => b.fit - a.fit || a.tier - b.tier || a.candidate.name.localeCompare(b.candidate.name))
+      .map((entry) => entry.candidate);
 }
 
 /** The advisory lock that serialises recording and settling a task's required reviews. */
@@ -1809,12 +1963,15 @@ export function reviewResponse(value: Answer, findings: Finding[]): ReviewRespon
 export async function consultReviewer<T extends Answer>(
    completion: Pick<RuntimeCompletion, 'structured'>,
    material: Pick<ReviewMaterial, 'workspaceId' | 'issue'>,
-   call: { model: string; system: string; schema: z.ZodType<T> },
+   call: { model: string; system: string; schema: z.ZodType<T>; agentRole?: string | null },
    user: string,
    files: ReviewFiles | null,
    findings: (value: T) => Finding[]
 ): Promise<ReviewDecision> {
    const transcript: TranscriptMessage[] = [];
+   // Each round sends only files not already sent: the earlier rounds are in
+   // the transcript, so a file asked for twice would be paid for twice.
+   const sent = new Set<string>();
    let prompt = files ? `${user}\n\n${listingText(files)}` : user;
    for (let round = 0; ; round += 1) {
       const result: CompletionResult<T> = await completion.structured({
@@ -1825,6 +1982,7 @@ export async function consultReviewer<T extends Answer>(
          system: call.system,
          user: prompt,
          schema: call.schema,
+         ...(call.agentRole ? { agentRole: call.agentRole } : {}),
          ...(transcript.length > 0 ? { transcript: [...transcript] } : {}),
       });
       const response = reviewResponse(result.value, findings(result.value));
@@ -1842,9 +2000,11 @@ export async function consultReviewer<T extends Answer>(
             findings: [],
          };
       }
-      const read = await files.read(response.paths);
+      const { fresh, repeated } = newlyRequested(response.paths, sent);
+      const read = fresh.length > 0 ? await files.read(fresh) : [];
+      for (const file of read) if (file.text !== null) sent.add(normalisePath(file.path));
       transcript.push({ role: 'user', text: prompt }, { role: 'assistant', text: JSON.stringify(result.value) });
-      prompt = filesText(read, MAX_READ_ROUNDS - round - 1);
+      prompt = filesText(read, MAX_READ_ROUNDS - round - 1, repeated);
    }
 }
 

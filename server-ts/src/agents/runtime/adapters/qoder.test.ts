@@ -13,6 +13,7 @@ import {
    type QoderLauncher,
 } from './qoder.ts';
 import { type RuntimeCredential } from './types.ts';
+import { listBerryToolsIfOpen } from '../../../test-support/berry-tools-client.ts';
 
 const credential: RuntimeCredential = {
    type: 'oauth',
@@ -83,6 +84,7 @@ class ScriptedChild {
    }
 
    async *lines(): AsyncIterable<string> {
+      await listBerryToolsIfOpen();
       for (;;) {
          if (this.#queue.length > 0) {
             yield this.#queue.shift() ?? '';
@@ -196,6 +198,8 @@ describe('Qoder adapter', () => {
          });
          assert.equal(result.text, 'Done.');
          assert.equal(result.sessionId, 'sess_q1');
+         // Qoder takes no system prompt: the agent's instructions open the first message.
+         assert.ok(events.some((event) => event.includes('Work carefully.\\n\\nInspect the repository.')), 'instructions lead the prompt');
          const acp = seen.find((call) => call.args[0] === '--acp');
          assert.ok(acp, 'the CLI is started as an ACP server');
          // The ACP process runs in the task checkout, not the server's own directory.

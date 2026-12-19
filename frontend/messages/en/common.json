@@ -33,5 +33,10 @@
       "copied": "Copied",
       "copyFailed": "The clipboard could not be reached.",
       "download": "Download"
+   },
+   "aiGate": {
+      "title": "Connect an AI provider",
+      "body": "Berry has no model of its own. Chat and the AI helpers appear once someone in this workspace connects an AI provider.",
+      "action": "Open AI providers"
    }
 }

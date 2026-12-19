@@ -42,6 +42,7 @@ import {
    parseInstructions,
    type InstructionSection,
 } from '@/lib/instructions';
+import { useAiAvailable } from '@/hooks/use-ai-available';
 import { bindAgentRuntime, listRuntimes, type Runtime } from '@/lib/runtimes';
 import { listSkills, setSkillForAgent, type Skill } from '@/lib/skills';
 import { cn } from '@/lib/utils';
@@ -118,6 +119,8 @@ export default function NewAgentManual({ duplicateId }: NewAgentManualProps) {
    const admin = useTranslations('workspaceAdmin.agents');
    const organization = useTranslations('organization');
    const sessionUserId = useSessionStore((state) => state.user?.id);
+   // Tier, runtime and concurrency only matter when a run can happen.
+   const aiAvailable = useAiAvailable() === true;
 
    const [draft, setDraft] = useState<Draft>(EMPTY);
    const [tab, setTab] = useState<CreateTab>('general');
@@ -376,69 +379,84 @@ export default function NewAgentManual({ duplicateId }: NewAgentManualProps) {
                               onChange={(event) => set({ description: event.target.value })}
                            />
                         </FormRow>
-                        <FormRow label={detail('tiers.title')} caption={detail('setTierHint')}>
-                           <AgentTierSection
-                              bare
-                              agent={BLANK_AGENT}
-                              tier={draft.tier}
-                              model={null}
-                              onTierChange={(tier) => set({ tier })}
-                              onUnpin={() => set({ model: DEFAULT_MODEL })}
-                           />
-                        </FormRow>
+                        {aiAvailable ? (
+                           <FormRow label={detail('tiers.title')} caption={detail('setTierHint')}>
+                              <AgentTierSection
+                                 bare
+                                 agent={BLANK_AGENT}
+                                 tier={draft.tier}
+                                 model={null}
+                                 onTierChange={(tier) => set({ tier })}
+                                 onUnpin={() => set({ model: DEFAULT_MODEL })}
+                              />
+                           </FormRow>
+                        ) : null}
                      </div>
 
                      <div className="flex flex-col border-t border-border/70 pt-4">
-                        <FormRow label={detail('setRuntime')} caption={detail('setRuntimeHint')}>
-                           <div className="flex flex-wrap gap-2">
-                              <Button
-                                 type="button"
-                                 variant="secondary"
-                                 className={
-                                    draft.runtimeId === NO_RUNTIME ? CHOICE_SELECTED : undefined
-                                 }
-                                 onClick={() => set({ runtimeId: NO_RUNTIME })}
+                        {aiAvailable ? (
+                           <>
+                              <FormRow
+                                 label={detail('setRuntime')}
+                                 caption={detail('setRuntimeHint')}
                               >
-                                 {detail('setRuntimeNone')}
-                              </Button>
-                              {runtimes.map((runtime) => (
-                                 <Button
-                                    key={runtime.id}
-                                    type="button"
-                                    variant="secondary"
-                                    className={
-                                       draft.runtimeId === runtime.id ? CHOICE_SELECTED : undefined
-                                    }
-                                    onClick={() => set({ runtimeId: runtime.id })}
-                                 >
-                                    {runtime.name}
-                                    {runtime.status === 'active'
-                                       ? ''
-                                       : ` · ${list('runtimeUnreachable')}`}
-                                 </Button>
-                              ))}
-                           </div>
-                        </FormRow>
-                        <FormRow
-                           label={detail('setConcurrency')}
-                           caption={detail('setConcurrencyHint')}
-                        >
-                           <div className="flex flex-wrap gap-2">
-                              {[1, 2, 3, 4, 5].map((level) => (
-                                 <Button
-                                    key={level}
-                                    type="button"
-                                    variant="secondary"
-                                    className={
-                                       draft.concurrency === level ? CHOICE_SELECTED : undefined
-                                    }
-                                    onClick={() => set({ concurrency: level })}
-                                 >
-                                    {level}
-                                 </Button>
-                              ))}
-                           </div>
-                        </FormRow>
+                                 <div className="flex flex-wrap gap-2">
+                                    <Button
+                                       type="button"
+                                       variant="secondary"
+                                       className={
+                                          draft.runtimeId === NO_RUNTIME
+                                             ? CHOICE_SELECTED
+                                             : undefined
+                                       }
+                                       onClick={() => set({ runtimeId: NO_RUNTIME })}
+                                    >
+                                       {detail('setRuntimeNone')}
+                                    </Button>
+                                    {runtimes.map((runtime) => (
+                                       <Button
+                                          key={runtime.id}
+                                          type="button"
+                                          variant="secondary"
+                                          className={
+                                             draft.runtimeId === runtime.id
+                                                ? CHOICE_SELECTED
+                                                : undefined
+                                          }
+                                          onClick={() => set({ runtimeId: runtime.id })}
+                                       >
+                                          {runtime.name}
+                                          {runtime.status === 'active'
+                                             ? ''
+                                             : ` · ${list('runtimeUnreachable')}`}
+                                       </Button>
+                                    ))}
+                                 </div>
+                              </FormRow>
+                              <FormRow
+                                 label={detail('setConcurrency')}
+                                 caption={detail('setConcurrencyHint')}
+                              >
+                                 <div className="flex flex-wrap gap-2">
+                                    {[1, 2, 3, 4, 5].map((level) => (
+                                       <Button
+                                          key={level}
+                                          type="button"
+                                          variant="secondary"
+                                          className={
+                                             draft.concurrency === level
+                                                ? CHOICE_SELECTED
+                                                : undefined
+                                          }
+                                          onClick={() => set({ concurrency: level })}
+                                       >
+                                          {level}
+                                       </Button>
+                                    ))}
+                                 </div>
+                              </FormRow>
+                           </>
+                        ) : null}
                         <FormRow label={detail('setAccess')} caption={detail('setAccessHint')}>
                            <div className="flex flex-wrap gap-2">
                               {(

@@ -7,7 +7,7 @@ import { GitLabClient } from '../integrations/gitlab.ts';
 import { branchName, checkout, parseRepository, type Checkout } from './checkout.ts';
 import { commitAndPush } from './delivery.ts';
 import { coAuthorTrailer } from '../scm/commit-trailer.ts';
-import { summarise, verify, type VerificationReport } from './verification.ts';
+import { baseCommitEnv, summarise, verify, type VerificationReport } from './verification.ts';
 import { repositoryForIssue, type RepositoryContext } from './repository-context.ts';
 import type { PermissionSet } from './permissions.ts';
 import { insideDirectory, placeFiles, type TaskFiles } from './workspace-files.ts';
@@ -234,6 +234,7 @@ export async function deliverRepository(
       session: input.session,
       directory: prepared.checkout.directory,
       commands: prepared.repository.verifyCommands,
+      env: baseCommitEnv(prepared.checkout.baseCommit),
    });
    if (report.results.length > 0) {
       await deps.ledger.appendVerified(dispatch.runId, {

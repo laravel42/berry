@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import { closeDatabase, openDatabase, type Sql } from '../db/pool.ts';
@@ -50,7 +51,8 @@ describe('ready assigned pickup', { skip: url ? false : 'BERRY_TEST_DATABASE_URL
          const [issue] = await tx`SELECT active_run_id FROM issues WHERE id = ${issueId}`;
          await tx`
             UPDATE runs
-               SET status = 'failed', failure_code = 'UPSTREAM_REJECTED', failure_retryable = false,
+               SET status = 'failed', failure_code = 'UPSTREAM_REJECTED',
+                   failure_message = 'The provider refused the request.', failure_retryable = false,
                    dispatch_state = 'failed', completed_at = now(), updated_at = now()
              WHERE id = ${issue!.active_run_id}`;
          await tx`UPDATE issues SET active_run_id = NULL, updated_at = now() WHERE id = ${issueId}`;

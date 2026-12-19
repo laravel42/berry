@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildMessage } from './prompt.ts';
+import { buildMessage, runPolicy } from './prompt.ts';
 
 const base = { issueIdentifier: 'L42-7', issueTitle: 'Decide the cache TTL', issueDescription: 'Pick one.', instructions: null, reviewFeedback: null, repository: null } as unknown as Parameters<typeof buildMessage>[0];
 
@@ -12,7 +12,7 @@ test('a plugin named on the task is told to the agent with its tool prefix', () 
 });
 
 test('the agent is told which sandbox commands it may run, and to list aliases with list_run_tools', () => {
-   const message = buildMessage(base);
+   const message = runPolicy(base);
    assert.match(message, /Files/);
    assert.match(message, /list_files/);
    assert.match(message, /read_file/);
@@ -58,7 +58,7 @@ test('a task that waits on another reads its handoff where it actually is, and m
    assert.doesNotMatch(message, /read_file path \.handoffs/);
    assert.doesNotMatch(message, /Do not scan, list, or search/);
    assert.match(message, /write_file at \.handoffs\/L42-7 - decide-the-cache-ttl/);
-   assert.match(message, /Do not delete any file under \.handoffs\//);
+   assert.match(runPolicy(base), /Do not delete any file under \.handoffs\//);
    assert.doesNotMatch(buildMessage(base), /Handoffs from the tasks/);
    assert.doesNotMatch(buildMessage(base), /<dependency_handoffs>/);
 });
@@ -88,14 +88,14 @@ test('when comments do not fit, the newest are kept and the oldest are named as 
       createdAt: `2026-10-01T10:${String(index).padStart(2, '0')}:00.000Z`,
    }));
    const message = buildMessage({ ...base, issueDescription: 'd'.repeat(40_000), comments });
-   assert.ok(Buffer.byteLength(message, 'utf8') <= 64 * 1024);
+   assert.ok(Buffer.byteLength(message, 'utf8') <= 32 * 1024);
    assert.match(message, /COMMENT_39 /);
    assert.doesNotMatch(message, /COMMENT_0 /);
    assert.match(message, /The \d+ oldest comments are not shown, for want of room\./);
 });
 
-test('the message says what each kind of text is worth, instead of calling the task mere data', () => {
-   const message = buildMessage(base);
+test('the policy says what each kind of text is worth, instead of calling the task mere data', () => {
+   const message = runPolicy(base);
    assert.match(message, /issue_description and run_instructions are the task/);
    assert.match(message, /Do that work, within Berry's policy/);
    assert.match(message, /the newest one wins/);
@@ -114,12 +114,13 @@ test('review findings are checked against the task and the code, not followed bl
 });
 
 test('a code run merges the default branch into its own before the task goes to review', () => {
-   const message = buildMessage({ ...base, repository: 'acme/app' });
+   const message = runPolicy({ repository: 'acme/app' });
    assert.match(message, /Before the task moves to review/);
    assert.match(message, /default branch — main, unless the repository uses another — is merged into your branch/);
    assert.match(message, /Do not move the task to in review yourself/);
    assert.match(message, /This checkout is writable/);
-   assert.doesNotMatch(buildMessage(base), /Before the task moves to review/);
+   assert.doesNotMatch(runPolicy(base), /Before the task moves to review/);
+   assert.doesNotMatch(buildMessage({ ...base, repository: 'acme/app' }), /Before the task moves to review/);
 });
 
 test('the skills an agent carries are named, with what each is for and how to read one', () => {
@@ -138,4 +139,24 @@ test('the skills an agent carries are named, with what each is for and how to re
    assert.match(message, /\.berry\/skills\/<name>\/SKILL\.md/);
    assert.doesNotMatch(message, /\.claude\/skills/);
    assert.doesNotMatch(buildMessage({ ...base, skills: [] }), /Skills you carry/);
+});
+
+test('the fixed contracts are in the system prompt policy, not in each task message', () => {
+   const message = buildMessage({ ...base, repository: 'acme/app' });
+   for (const contract of ['How to read the task message', 'Commands in the sandbox', 'Reporting your result', 'Delivering your work']) {
+      assert.doesNotMatch(message, new RegExp(contract));
+      assert.match(runPolicy({ repository: 'acme/app' }), new RegExp(contract));
+   }
+   // The same policy for every task of the same kind: the handoff's path stays in the message.
+   assert.equal(runPolicy({ repository: 'acme/app' }), runPolicy({ repository: 'other/repo' }));
+   assert.doesNotMatch(runPolicy({ repository: 'acme/app' }), /L42-7/);
+   assert.match(message, /Your handoff: write it with write_file at \.handoffs\/L42-7 - decide-the-cache-ttl/);
+});
+
+test('commands may be batched, and a code run is told to run the checks before it finishes', () => {
+   const policy = runPolicy({ repository: 'acme/app' });
+   assert.doesNotMatch(policy, /one command at a time/i);
+   assert.doesNotMatch(policy, /several commands in one reply/);
+   assert.match(policy, /Commands sent in the same reply run at the same time/);
+   assert.match(policy, /run the repository's checks/);
 });

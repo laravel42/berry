@@ -4,6 +4,7 @@ import { getBytes, FileTooLarge } from '../../execution/bytes.ts';
 import { ExecutionUnavailable, type ExecutionSession } from '../../execution/driver.ts';
 import { shellQuote } from '../checkout.ts';
 import { WORKDIR_KEY } from './command-tool.ts';
+import { truncateUtf8 } from './utf8.ts';
 
 /**
  * The checkout, read without a shell.
@@ -20,8 +21,15 @@ import { WORKDIR_KEY } from './command-tool.ts';
 /** Entries a listing returns at most; a repository is bigger than a prompt. */
 const MAX_ENTRIES = 400;
 
-/** Bytes of one file the model is shown. */
-const MAX_FILE_BYTES = 64 * 1024;
+/** The largest file that can be read at all, a page at a time. */
+const MAX_FILE_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Bytes of a file one call returns. A 64 KB file read whole stayed in the
+ * conversation for every step after it; a page is whole lines up to this, and
+ * the result says where to go on from.
+ */
+export const PAGE_BYTES = 20 * 1024;
 
 /** Never listed: not source, and enough to swamp the listing on their own. */
 const SKIPPED = ['.git', 'node_modules', '.next', 'dist', 'build', 'coverage', '.pnpm-store'];
@@ -79,11 +87,16 @@ export function repositoryTools(session: () => Promise<ExecutionSession>): Tool[
       name: 'read_repository_file',
       description:
          "Read one file from this task's repository checkout, by its path from the repository root. " +
+         `A call returns whole lines up to ${PAGE_BYTES / 1024} KB; a longer file returns nextFromLine, to pass as fromLine for the next part. ` +
+         'Give fromLine and toLine to read just those lines, instead of a shell command. ' +
          'Read-only. For files saved on the task itself, use read_file.',
       inputSchema: z.object({
          path: z.string().describe('The file, relative to the repository root, e.g. src/app/page.tsx'),
+         fromLine: z.number().int().min(1).optional().describe('The first line to return, from 1. Defaults to 1.'),
+         // Agents asked for it before it existed: a range is what reading code wants.
+         toLine: z.number().int().min(1).optional().describe('The last line to return. Defaults to as much as fits.'),
       }),
-      callback: async ({ path }, context?: ToolContext) => {
+      callback: async ({ path, fromLine, toLine }, context?: ToolContext) => {
          const directory = workdir(context);
          if (!directory) return { path, found: false, error: NO_CHECKOUT };
          const relative = insideCheckout(path);
@@ -91,7 +104,7 @@ export function repositoryTools(session: () => Promise<ExecutionSession>): Tool[
          try {
             const bytes = await getBytes(await session(), relative, { maxBytes: MAX_FILE_BYTES, cwd: directory });
             if (!bytes) return { path: relative, found: false };
-            return { path: relative, found: true, sizeBytes: bytes.byteLength, content: Buffer.from(bytes).toString('utf8') };
+            return { path: relative, found: true, sizeBytes: bytes.byteLength, ...page(Buffer.from(bytes).toString('utf8'), fromLine ?? 1, toLine) };
          } catch (error) {
             if (error instanceof FileTooLarge) {
                return { path: relative, found: true, error: `the file is ${error.sizeBytes} bytes; only files up to ${MAX_FILE_BYTES} can be read` };
@@ -103,4 +116,54 @@ export function repositoryTools(session: () => Promise<ExecutionSession>): Tool[
    });
 
    return [browse, read];
+}
+
+/**
+ * Whole lines of a file from `fromLine`, up to `PAGE_BYTES`. A single line
+ * longer than that (minified code) is cut, and the next page starts after it.
+ */
+export function page(text: string, fromLine: number, lastLine?: number): {
+   content: string;
+   lines: number;
+   fromLine: number;
+   toLine: number;
+   nextFromLine?: number;
+   note?: string;
+} {
+   const lines = text.split('\n');
+   if (lines.length > 1 && lines.at(-1) === '') lines.pop();
+   const total = lines.length;
+   const start = Math.min(Math.max(1, fromLine), Math.max(1, total));
+   // The range asked for, or the file; a page never passes either.
+   const end = lastLine === undefined ? total : Math.min(total, Math.max(start, lastLine));
+   const kept: string[] = [];
+   let used = 0;
+   let index = start - 1;
+   while (index < end) {
+      const line = lines[index]!;
+      const cost = Buffer.byteLength(line, 'utf8') + 1;
+      if (used + cost > PAGE_BYTES) {
+         if (kept.length === 0) {
+            kept.push(`${truncateUtf8(line, PAGE_BYTES - 64)} […line cut]`);
+            index += 1;
+         }
+         break;
+      }
+      kept.push(line);
+      used += cost;
+      index += 1;
+   }
+   const toLine = start + kept.length - 1;
+   const whole = start === 1 && index >= total;
+   const content = kept.join('\n') + (whole && text.endsWith('\n') ? '\n' : '');
+   // Everything asked for fitted: no next part to offer, even when the file goes on.
+   if (index >= end) return { content, lines: total, fromLine: start, toLine };
+   return {
+      content,
+      lines: total,
+      fromLine: start,
+      toLine,
+      nextFromLine: index + 1,
+      note: `Lines ${start}-${toLine} of ${total}. Call read_repository_file again with fromLine ${index + 1} for the next part, only if you need it.`,
+   };
 }

@@ -20,6 +20,7 @@ import {
 } from '@/lib/agents';
 import { bindAgentRuntime, listRuntimes, unbindAgentRuntime, type Runtime } from '@/lib/runtimes';
 import { useSessionStore } from '@/store/session-store';
+import { useAiAvailable } from '@/hooks/use-ai-available';
 
 /** Same footprint as the tier cards: selected keeps secondary gray, adds a berry border. */
 const CHOICE_SIZE = '!h-auto min-h-11 px-4 py-3';
@@ -129,6 +130,8 @@ export default function AgentExecutionSettings({
    const common = useTranslations('agentsChat.common');
    const list = useTranslations('agentsChat.list');
    const sessionUserId = useSessionStore((state) => state.user?.id);
+   // Runtime and concurrency only matter when a run can happen: hidden with no AI provider.
+   const aiAvailable = useAiAvailable() === true;
 
    const failed = useCallback(
       (error: unknown) => {
@@ -287,56 +290,64 @@ export default function AgentExecutionSettings({
 
             {/* Runtime, concurrency and access: form rows, label and caption beside the control. */}
             <div hidden={hidden('runtime')} className="flex flex-col">
-               <FormRow label={t('setRuntime')} caption={t('setRuntimeHint')}>
-                  <div className="flex flex-wrap gap-2" role="group" aria-label={t('setRuntime')}>
-                     {[
-                        { id: null, label: t('setRuntimeNone') },
-                        ...runtimes.map((runtime) => ({
-                           id: runtime.id,
-                           label:
-                              runtime.status === 'active'
-                                 ? runtime.name
-                                 : `${runtime.name} · ${list('runtimeUnreachable')}`,
-                        })),
-                     ].map((choice) => {
-                        const selected = (runtimeId ?? null) === choice.id;
-                        return (
-                           <Button
-                              key={choice.id ?? NO_RUNTIME}
-                              size="xs"
-                              variant="secondary"
-                              className={`${CHOICE_SIZE} ${selected ? CHOICE_SELECTED : CHOICE_IDLE}`}
-                              disabled={readOnly}
-                              aria-pressed={selected}
-                              onClick={() => setRuntimeId(choice.id)}
-                           >
-                              {choice.label}
-                           </Button>
-                        );
-                     })}
-                  </div>
-               </FormRow>
+               {aiAvailable ? (
+                  <>
+                     <FormRow label={t('setRuntime')} caption={t('setRuntimeHint')}>
+                        <div
+                           className="flex flex-wrap gap-2"
+                           role="group"
+                           aria-label={t('setRuntime')}
+                        >
+                           {[
+                              { id: null, label: t('setRuntimeNone') },
+                              ...runtimes.map((runtime) => ({
+                                 id: runtime.id,
+                                 label:
+                                    runtime.status === 'active'
+                                       ? runtime.name
+                                       : `${runtime.name} · ${list('runtimeUnreachable')}`,
+                              })),
+                           ].map((choice) => {
+                              const selected = (runtimeId ?? null) === choice.id;
+                              return (
+                                 <Button
+                                    key={choice.id ?? NO_RUNTIME}
+                                    size="xs"
+                                    variant="secondary"
+                                    className={`${CHOICE_SIZE} ${selected ? CHOICE_SELECTED : CHOICE_IDLE}`}
+                                    disabled={readOnly}
+                                    aria-pressed={selected}
+                                    onClick={() => setRuntimeId(choice.id)}
+                                 >
+                                    {choice.label}
+                                 </Button>
+                              );
+                           })}
+                        </div>
+                     </FormRow>
 
-               <FormRow label={t('setConcurrency')} caption={t('setConcurrencyHint')}>
-                  <div className="grid grid-cols-5 gap-2">
-                     {([1, 2, 3, 4, 5] as const).map((level) => {
-                        const selected = concurrency === level;
-                        return (
-                           <Button
-                              key={level}
-                              size="xs"
-                              variant="secondary"
-                              className={`${CHOICE_SIZE} ${selected ? CHOICE_SELECTED : CHOICE_IDLE}`}
-                              disabled={readOnly || saving}
-                              aria-pressed={selected}
-                              onClick={() => setConcurrency(level)}
-                           >
-                              {level}
-                           </Button>
-                        );
-                     })}
-                  </div>
-               </FormRow>
+                     <FormRow label={t('setConcurrency')} caption={t('setConcurrencyHint')}>
+                        <div className="grid grid-cols-5 gap-2">
+                           {([1, 2, 3, 4, 5] as const).map((level) => {
+                              const selected = concurrency === level;
+                              return (
+                                 <Button
+                                    key={level}
+                                    size="xs"
+                                    variant="secondary"
+                                    className={`${CHOICE_SIZE} ${selected ? CHOICE_SELECTED : CHOICE_IDLE}`}
+                                    disabled={readOnly || saving}
+                                    aria-pressed={selected}
+                                    onClick={() => setConcurrency(level)}
+                                 >
+                                    {level}
+                                 </Button>
+                              );
+                           })}
+                        </div>
+                     </FormRow>
+                  </>
+               ) : null}
 
                <FormRow label={t('setAccess')} caption={t('setAccessHint')}>
                   <div className="flex flex-wrap gap-2">

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, afterEach, before, describe, test } from 'node:test';
 import { nullRunMemory } from '../agentcore/memory.ts';
-import { ScriptedModel, say, type ScriptedTurn } from '../agents/runtime/scripted-model.ts';
+import { ScriptedModel, call, say, type ScriptedTurn } from '../agents/runtime/scripted-model.ts';
 import { inProcessTransport } from '../agents/runtime/container/in-process-transport.ts';
 import { SessionRegistry } from '../agents/runtime/container/sessions.ts';
 import { closeDatabase, openDatabase, type Sql } from '../db/pool.ts';
@@ -12,7 +12,7 @@ import { GitHubClient } from '../integrations/github.ts';
 import { enqueueTask } from '../runs/queue.ts';
 import { EnvelopeBuilder } from './envelope-builder.ts';
 import type { LifecycleEvent } from './lifecycle.ts';
-import { RuntimeTaskExecutor, emptyRepositoryRun, type UsageRecorder } from './task-executor.ts';
+import { AvailabilityCache, OutputCoalescer, RuntimeTaskExecutor, availabilityKeyFor, emptyRepositoryRun, type UsageRecorder } from './task-executor.ts';
 import { cleanupFixture, createIssue, seedFixture, type Fixture } from './test-fixture.ts';
 import { RunNotResumable, type RuntimeTarget, type RuntimeTransport } from './transport.ts';
 import { Detached } from '../runs/dispatcher.ts';
@@ -31,6 +31,27 @@ function scripted(events: LifecycleEvent[], stopped: string[] = []): RuntimeTran
    };
 }
 
+/** The sealed token an API runtime's run is sent with; never a real one. */
+const API_TOKEN = { type: 'api_key' as const, token: 'sk-ant-test', accountId: null, accountName: null };
+
+/**
+ * Moves the fixture onto an API-token runtime. A subscription CLI (the
+ * fixture's Claude) runs on this workstation, never through the transport;
+ * an API-token runtime is the work that runs on the compute host, which is
+ * what these tests drive.
+ */
+async function onComputeHost(sql: Sql, fixture: Fixture): Promise<void> {
+   await sql`
+      UPDATE ai_runtime_connections SET runtime_key = 'anthropic', auth_method = 'api_token'
+       WHERE workspace_id = ${fixture.workspaceId}`;
+   await sql`
+      UPDATE workspace_tier_models
+         SET berry_max = ARRAY['anthropic/claude-test'], berry_xhigh = ARRAY['anthropic/claude-test'],
+             berry_high = ARRAY['anthropic/claude-test'], berry_mid = ARRAY['anthropic/claude-test'],
+             berry_low = ARRAY['anthropic/claude-test']
+       WHERE workspace_id = ${fixture.workspaceId}`;
+}
+
 describe('runtime task executor', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not set' }, () => {
    let sql: Sql;
    let fixture: Fixture | null = null;
@@ -40,6 +61,7 @@ describe('runtime task executor', { skip: url ? false : 'BERRY_TEST_DATABASE_URL
    before(async () => {
       sql = openDatabase({ url: url! });
       fixture = await seedFixture(sql, 'executor');
+      await onComputeHost(sql, fixture);
    });
    afterEach(async () => {
       usage.length = 0;
@@ -54,6 +76,7 @@ describe('runtime task executor', { skip: url ? false : 'BERRY_TEST_DATABASE_URL
       new EnvelopeBuilder({
          sql, publicUrl: 'https://berry.test', defaultModel: 'scripted', memory: nullRunMemory(), sealer: null,
          github: (token) => new GitHubClient({ token }),
+         runtimeCredential: async () => API_TOKEN,
       });
    const executor = (transport: RuntimeTransport) =>
       new RuntimeTaskExecutor({ sql, transport, builder: builder(), defaultTarget: TARGET, recordUsage, memory: nullRunMemory() });
@@ -70,7 +93,8 @@ describe('runtime task executor', { skip: url ? false : 'BERRY_TEST_DATABASE_URL
       const { runId, issueId } = await issueTask();
       const transport = inProcessTransport({
          registry: new SessionRegistry(),
-         modelFactory: () => new ScriptedModel([say('The fix is in.')] as ScriptedTurn[]),
+         // A task run must show work: one completed tool call, then the report.
+         modelFactory: () => new ScriptedModel([call('run_command', { command: 'true' }), say('The fix is in.')] as ScriptedTurn[]),
          region: 'us-east-1',
          workRoot: mkdtempSync(join(tmpdir(), 'berry-exec-')),
          loadTools: async () => [],
@@ -84,8 +108,9 @@ describe('runtime task executor', { skip: url ? false : 'BERRY_TEST_DATABASE_URL
       assert.match(run!.runtime_session_id as string, /^berry-[0-9a-f]{64}$/);
       const types = (await sql`SELECT event_type FROM run_events WHERE run_id = ${runId} ORDER BY sequence`).map((r) => r.event_type);
       assert.ok(types.includes('run.started') && types.includes('run.output.delta') && types.includes('run.completed'));
-      assert.equal(usage.length, 1);
-      assert.equal(usage[0]!.agentId, fixture!.agentId);
+      // Usage is recorded per model call: the tool call's turn and the report's.
+      assert.equal(usage.length, 2);
+      assert.ok(usage.every((entry) => entry.agentId === fixture!.agentId));
       const [issue] = await sql`SELECT status, active_run_id FROM issues WHERE id = ${issueId}`;
       assert.deepEqual({ ...issue }, { status: 'in_review', active_run_id: null });
       const tokens = await sql`SELECT revoked_at FROM task_tokens WHERE run_id = ${runId}`;
@@ -294,10 +319,19 @@ describe('runtime task executor', { skip: url ? false : 'BERRY_TEST_DATABASE_URL
       assert.ok(kept.every((entry) => !Number.isNaN(Date.parse(entry.at))));
    });
 
-   test('an agent task keeps no exchange', async () => {
+   test('an agent task keeps its envelope and the shape of its stream, not its output deltas', async () => {
       const { runId } = await issueTask();
-      await executor(scripted([{ type: 'task.failed', failure: { code: 'X', message: 'no', retryable: false } }])).execute(runId);
-      assert.equal((await sql`SELECT 1 FROM run_exchanges WHERE run_id = ${runId}`).length, 0);
+      await executor(scripted([
+         { type: 'task.started' },
+         { type: 'task.message', message: { kind: 'output', channel: 'assistant', text: 'thinking aloud' } },
+         { type: 'task.failed', failure: { code: 'X', message: 'no', retryable: false } },
+      ])).execute(runId);
+      const [row] = await sql`SELECT payload, events FROM run_exchanges WHERE run_id = ${runId}`;
+      assert.ok(row, 'the envelope is kept for the Logs page');
+      assert.equal((row.payload as { berry: { token: string } }).berry.token, '[redacted]');
+      // The run's own transcript holds the text; the log keeps only the shape.
+      const kept = row.events as Array<{ event: { type: string } }>;
+      assert.deepEqual(kept.map((entry) => entry.event.type), ['task.started', 'task.failed']);
    });
 });
 
@@ -325,5 +359,95 @@ describe('empty repository run', () => {
       assert.equal(emptyRepositoryRun({ repository: true, summary: null, delivery: { ...delivery, committed: true, commit: 'def' }, pullRequest: null }), false);
       assert.equal(emptyRepositoryRun({ repository: true, summary: null, delivery, pullRequest: 12 }), false);
       assert.equal(emptyRepositoryRun({ repository: false, summary: null, delivery: null, pullRequest: null }), false);
+   });
+});
+
+describe('adapter availability cache', () => {
+   const target: RuntimeTarget = { id: 'rt-1', driver: 'http', arn: null, qualifier: 'DEFAULT', region: null, endpointUrl: 'http://runtime:8080' };
+
+   test('a yes is believed for its TTL, then asked again', () => {
+      let now = 0;
+      const cache = new AvailabilityCache({ ttlMs: 1_000, clock: () => now });
+      const key = availabilityKeyFor(target, 'claude');
+      assert.equal(cache.has(key), false);
+      cache.remember(key);
+      now = 999;
+      assert.equal(cache.has(key), true);
+      now = 1_000;
+      assert.equal(cache.has(key), false);
+   });
+
+   test('keys are per host and runtime, and a forgotten key is asked again', () => {
+      const cache = new AvailabilityCache();
+      cache.remember(availabilityKeyFor(target, 'claude'));
+      assert.equal(cache.has(availabilityKeyFor(target, 'codex')), false);
+      assert.equal(cache.has(availabilityKeyFor({ ...target, endpointUrl: 'http://other:8080' }, 'claude')), false);
+      assert.equal(cache.has(availabilityKeyFor(null, 'claude')), false);
+      cache.forget(availabilityKeyFor(target, 'claude'));
+      assert.equal(cache.has(availabilityKeyFor(target, 'claude')), false);
+   });
+
+   test('the cache is bounded, oldest out first', () => {
+      const cache = new AvailabilityCache({ max: 2 });
+      cache.remember('a');
+      cache.remember('b');
+      cache.remember('c');
+      assert.equal(cache.has('a'), false);
+      assert.equal(cache.has('b'), true);
+      assert.equal(cache.has('c'), true);
+   });
+});
+
+describe('output coalescing', () => {
+   test('deltas are written as one, in order, and the cursor moves once per delta after the write', async () => {
+      const log: string[] = [];
+      const output = new OutputCoalescer({
+         write: async (channel, text) => {
+            log.push(`${channel}:${text}`);
+         },
+         advance: async () => {
+            log.push('advance');
+         },
+         flushMs: 60_000,
+      });
+      await output.add('assistant', 'Hel');
+      await output.add('assistant', 'lo');
+      assert.deepEqual(log, []);
+      await output.add('other', '!');
+      assert.deepEqual(log, ['assistant:Hello', 'advance', 'advance']);
+      await output.flush();
+      assert.deepEqual(log, ['assistant:Hello', 'advance', 'advance', 'other:!', 'advance']);
+      output.close();
+   });
+
+   test('a size threshold or the timer writes held output without another frame', async () => {
+      const writes: string[] = [];
+      const output = new OutputCoalescer({
+         write: async (_channel, text) => {
+            writes.push(text);
+         },
+         advance: async () => undefined,
+         flushMs: 20,
+         flushBytes: 8,
+      });
+      await output.add('assistant', '12345678');
+      assert.deepEqual(writes, ['12345678']);
+      await output.add('assistant', 'tail');
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      assert.deepEqual(writes, ['12345678', 'tail']);
+      output.close();
+   });
+
+   test('a failed write surfaces on the next flush', async () => {
+      const output = new OutputCoalescer({
+         write: async () => {
+            throw new Error('database gone');
+         },
+         advance: async () => undefined,
+         flushMs: 60_000,
+      });
+      await output.add('assistant', 'x');
+      await assert.rejects(output.flush(), /database gone/);
+      output.close();
    });
 });

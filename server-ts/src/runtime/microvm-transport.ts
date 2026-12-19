@@ -349,6 +349,9 @@ export function microvmTransport(options: {
    /** `/ping` until the runtime answers; a fresh VM restores its snapshot first. */
    const ready = async (session: MicrovmSession, runtimeSessionId: string): Promise<void> => {
       const deadline = clock() + readyTimeoutMs;
+      // Quick at first, since a warm or restored VM answers within a second,
+      // then backing off to the old two-second beat for a slow cold start.
+      let wait = 250;
       for (;;) {
          const ok = await doFetch(`${base(session.endpoint)}/ping`, {
             headers: await proxyHeaders(session, runtimeSessionId),
@@ -361,7 +364,8 @@ export function microvmTransport(options: {
          if (clock() >= deadline) {
             throw new RuntimeUnavailable(`MicroVM ${session.microvmId} did not answer within ${readyTimeoutMs} ms`);
          }
-         await sleep(2_000);
+         await sleep(wait);
+         wait = Math.min(wait * 2, 2_000);
       }
    };
 

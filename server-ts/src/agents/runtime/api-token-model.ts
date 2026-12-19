@@ -12,7 +12,7 @@ import {
    type StreamOptions,
    type ToolSpec,
 } from '@strands-agents/sdk';
-import { LMSTUDIO_NO_TOKEN, type TaskEnvelope } from '../../runtime/envelope.ts';
+import { AWS_REGION_PATTERN, LMSTUDIO_NO_TOKEN, type TaskEnvelope } from '../../runtime/envelope.ts';
 import { ensureLmStudioContext, lmStudioErrorMessage } from './lmstudio-load.ts';
 import type { ModelFactory } from './model.ts';
 
@@ -24,9 +24,19 @@ import type { ModelFactory } from './model.ts';
  * query string, and never copied into an error.
  */
 
-const TIMEOUT_MS = 120_000;
+/**
+ * One whole reply, not streamed. A 32k-token answer from a large model takes
+ * several minutes to write, and the old two-minute budget cut those off and
+ * failed the run as unreachable. Ten minutes covers the default output
+ * ceiling; a timeout is retried (it is transient), not recorded as final.
+ */
+const TIMEOUT_MS = 600_000;
 /** A local model on a laptop can take minutes for one long tool-calling turn. */
 const LOCAL_TIMEOUT_MS = 600_000;
+/** Output ceiling when the agent sets none. Bedrock's own default is far lower and cut replies short. */
+const DEFAULT_MAX_TOKENS = 32_000;
+/** Stands in for an empty tool result: Bedrock and Anthropic refuse a blank text block. */
+const EMPTY_RESULT = '(no output)';
 
 type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
 
@@ -36,18 +46,34 @@ export interface ApiTokenModelOptions {
    token: string;
    /** A self-hosted server's `/v1` base URL. Required for LM Studio. */
    baseUrl?: string | undefined;
+   /** The AWS Region a Bedrock key calls. Required for Amazon Bedrock. */
+   region?: string | undefined;
    maxTokens?: number | undefined;
    temperature?: number | undefined;
    fetchImpl?: FetchLike;
 }
 
+/**
+ * HTTP statuses that say "not now" rather than "not this": a throttle, a
+ * timeout, an overloaded or failing provider (Anthropic's 529 included). A
+ * model call has no side effects, so asking again is safe.
+ */
+const TRANSIENT_STATUSES = new Set([408, 429, 500, 502, 503, 504, 529]);
+
 export class ApiTokenCallError extends Error {
    override readonly name = 'ApiTokenCallError';
    readonly status: number | null;
+   /** Read by `isTransient` in failure.ts: retrying could plausibly work. */
+   readonly transient: boolean;
 
-   constructor(message: string, status: number | null = null) {
-      super(message);
+   constructor(
+      message: string,
+      status: number | null = null,
+      options: { cause?: unknown; transient?: boolean } = {}
+   ) {
+      super(message, options.cause === undefined ? undefined : { cause: options.cause });
       this.status = status;
+      this.transient = options.transient ?? (status !== null && TRANSIENT_STATUSES.has(status));
    }
 }
 
@@ -72,6 +98,7 @@ export function apiTokenModelFactory(
          model,
          token: runtime.credential.token,
          baseUrl: runtime.credential.baseUrl,
+         region: runtime.credential.region,
          maxTokens: spec.maxTokens,
          temperature: spec.temperature,
          fetchImpl,
@@ -84,6 +111,7 @@ export class ApiTokenModel extends Model<BaseModelConfig> {
    readonly #model: string;
    readonly #token: string;
    readonly #baseUrl: string | undefined;
+   readonly #region: string | undefined;
    readonly #maxTokens: number | undefined;
    readonly #temperature: number | undefined;
    readonly #fetch: FetchLike;
@@ -94,6 +122,7 @@ export class ApiTokenModel extends Model<BaseModelConfig> {
       this.#model = options.model;
       this.#token = options.token;
       this.#baseUrl = options.baseUrl;
+      this.#region = options.region;
       this.#maxTokens = options.maxTokens;
       this.#temperature = options.temperature;
       this.#fetch = options.fetchImpl ?? fetch;
@@ -116,6 +145,7 @@ export class ApiTokenModel extends Model<BaseModelConfig> {
             model: this.#model,
             token: this.#token,
             baseUrl: this.#baseUrl,
+            region: this.#region,
             maxTokens: this.#maxTokens,
             temperature: this.#temperature,
             fetchImpl: this.#fetch,
@@ -130,13 +160,20 @@ export class ApiTokenModel extends Model<BaseModelConfig> {
 interface ProviderReply {
    text: string;
    tools: Array<{ id: string; name: string; input: Record<string, unknown> }>;
-   usage: { inputTokens: number; outputTokens: number; cacheReadInputTokens?: number };
+   usage: {
+      inputTokens: number;
+      outputTokens: number;
+      cacheReadInputTokens?: number;
+      cacheWriteInputTokens?: number;
+   };
    blocked: boolean;
+   /** The reply stopped at its output ceiling, not because the model finished. */
+   truncated?: boolean;
 }
 
 async function invokeProvider(
    options: Required<Pick<ApiTokenModelOptions, 'runtimeId' | 'model' | 'token' | 'fetchImpl'>> &
-      Pick<ApiTokenModelOptions, 'baseUrl' | 'maxTokens' | 'temperature'>,
+      Pick<ApiTokenModelOptions, 'baseUrl' | 'region' | 'maxTokens' | 'temperature'>,
    messages: Message[],
    stream?: StreamOptions
 ): Promise<ProviderReply> {
@@ -163,10 +200,17 @@ async function invokeProvider(
       });
    } catch (error) {
       if (stream?.cancelSignal?.aborted) throw error;
+      // The cause stays on the error (undici's system code, the timeout's
+      // name) so the failure reads as a network fault and is retried.
+      const timedOut = timeout.aborted || (error as { name?: unknown })?.name === 'TimeoutError';
       throw new ApiTokenCallError(
          options.runtimeId === 'lmstudio'
             ? 'LM Studio could not be reached from the compute host. Check that its server is running at the connected address.'
-            : 'The model provider could not be reached.'
+            : timedOut
+              ? 'The model provider did not answer in time.'
+              : 'The model provider could not be reached.',
+         null,
+         { cause: error, transient: true }
       );
    }
    if (response.status === 401 || response.status === 403) {
@@ -180,8 +224,14 @@ async function invokeProvider(
    let body: unknown;
    try {
       body = await response.json();
-   } catch {
-      throw new ApiTokenCallError('The model provider returned an unreadable reply.', response.status);
+   } catch (error) {
+      if (stream?.cancelSignal?.aborted) throw error;
+      // A gateway's HTML error page, or a body cut off mid-read: transient
+      // when the status says so, or when the read itself failed on a 200.
+      throw new ApiTokenCallError('The model provider returned an unreadable reply.', response.status, {
+         cause: error,
+         transient: response.ok || TRANSIENT_STATUSES.has(response.status),
+      });
    }
    if (!response.ok) {
       if (options.runtimeId === 'lmstudio') {
@@ -204,7 +254,7 @@ async function invokeProvider(
 
 export function buildRequest(
    options: Required<Pick<ApiTokenModelOptions, 'runtimeId' | 'model' | 'token'>> &
-      Pick<ApiTokenModelOptions, 'baseUrl' | 'maxTokens' | 'temperature'>,
+      Pick<ApiTokenModelOptions, 'baseUrl' | 'region' | 'maxTokens' | 'temperature'>,
    messages: Message[],
    stream?: StreamOptions
 ): { url: string; headers: Record<string, string>; body: Record<string, unknown> } {
@@ -228,6 +278,8 @@ export function buildRequest(
       }
       case 'anthropic':
          return anthropicRequest(options, messages, stream);
+      case 'bedrock':
+         return bedrockRequest(options, messages, stream);
       default:
          throw new ApiTokenCallError('That runtime does not take an API token.');
    }
@@ -244,6 +296,8 @@ export function readReply(runtimeId: string, body: unknown): ProviderReply {
          return readOpenAi(body);
       case 'anthropic':
          return readAnthropic(body);
+      case 'bedrock':
+         return readBedrock(body);
       default:
          throw new ApiTokenCallError('That runtime does not take an API token.');
    }
@@ -336,16 +390,26 @@ function anthropicRequest(
    messages: Message[],
    stream?: StreamOptions
 ): { url: string; headers: Record<string, string>; body: Record<string, unknown> } {
-   const tools = (stream?.toolSpecs ?? []).map((spec) => ({
+   const tools: Array<Record<string, unknown>> = (stream?.toolSpecs ?? []).map((spec) => ({
       name: spec.name,
       description: spec.description,
       input_schema: spec.inputSchema ?? { type: 'object', properties: {} },
    }));
+   // Prompt caching: three breakpoints (Anthropic allows four), each caching
+   // everything before it. The system prompt and the tools are the same every
+   // turn; the end of the conversation is what the next turn starts from.
+   const system = systemText(stream?.systemPrompt);
+   const lastTool = tools.at(-1);
+   if (lastTool) lastTool.cache_control = EPHEMERAL;
+   const conversation = anthropicMessages(messages);
+   // Anthropic refuses a breakpoint on an empty text block or on thinking.
+   const lastBlock = conversation.at(-1)?.content.at(-1) as Record<string, unknown> | undefined;
+   if (lastBlock && cacheable(lastBlock)) lastBlock.cache_control = EPHEMERAL;
    const body: Record<string, unknown> = {
       model: options.model,
-      max_tokens: options.maxTokens ?? 32_000,
-      messages: anthropicMessages(messages),
-      ...(systemText(stream?.systemPrompt) ? { system: systemText(stream?.systemPrompt) } : {}),
+      max_tokens: options.maxTokens ?? DEFAULT_MAX_TOKENS,
+      messages: conversation,
+      ...(system ? { system: [{ type: 'text', text: system, cache_control: EPHEMERAL }] } : {}),
       ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
       ...(tools.length > 0 ? { tools } : {}),
       ...anthropicToolChoice(stream),
@@ -355,6 +419,150 @@ function anthropicRequest(
       headers: { 'x-api-key': options.token, 'anthropic-version': '2023-06-01' },
       body,
    };
+}
+
+const EPHEMERAL = { type: 'ephemeral' } as const;
+
+function cacheable(block: Record<string, unknown>): boolean {
+   if (block.type === 'text') return typeof block.text === 'string' && block.text.trim() !== '';
+   return block.type === 'tool_use' || block.type === 'tool_result' || block.type === 'image';
+}
+const CACHE_POINT = { cachePoint: { type: 'default' } } as const;
+
+/**
+ * Which Bedrock models take cache points, and where. Claude caches the
+ * system prompt, the tools and the messages; Nova the system prompt and the
+ * messages. Any other model refuses a request that carries one.
+ */
+function bedrockCaching(model: string): { system: boolean; tools: boolean; messages: boolean } {
+   // Only Claude 3.5 Haiku, 3.7 Sonnet and Claude 4 or later take cache
+   // points; older Claude models refuse a request that carries one.
+   if (/anthropic\.claude-(?:3-5-haiku|3-7-|(?:opus|sonnet|haiku)-[4-9]|[4-9])/i.test(model)) return { system: true, tools: true, messages: true };
+   if (/amazon\.nova/i.test(model)) return { system: true, tools: false, messages: true };
+   return { system: false, tools: false, messages: false };
+}
+
+/**
+ * Bedrock's Converse API, with the key as a bearer token. Strands' messages
+ * are Converse's own shape, so blocks pass through with only the fields
+ * Converse takes.
+ */
+function bedrockRequest(
+   options: Required<Pick<ApiTokenModelOptions, 'model' | 'token'>> &
+      Pick<ApiTokenModelOptions, 'region' | 'maxTokens' | 'temperature'>,
+   messages: Message[],
+   stream?: StreamOptions
+): { url: string; headers: Record<string, string>; body: Record<string, unknown> } {
+   const region = options.region ?? '';
+   if (!AWS_REGION_PATTERN.test(region)) {
+      throw new ApiTokenCallError('Reconnect Amazon Bedrock with the AWS Region its key is for.');
+   }
+   const caching = bedrockCaching(options.model);
+   const offered = stream?.toolSpecs ?? [];
+   const tools: Array<Record<string, unknown>> = offered.map((spec) => ({
+      toolSpec: {
+         name: spec.name,
+         description: spec.description,
+         inputSchema: { json: spec.inputSchema ?? { type: 'object', properties: {} } },
+      },
+   }));
+   // Converse refuses a conversation holding toolUse or toolResult blocks
+   // unless the request has a toolConfig, and a toolConfig needs a tool. A
+   // turn offered none (a forced summary, a structured answer after tool
+   // work) declares the tools the history used, so the history stays valid.
+   if (tools.length === 0) {
+      for (const name of historyToolNames(messages)) {
+         tools.push({
+            toolSpec: {
+               name,
+               description: 'A tool used earlier in this conversation.',
+               inputSchema: { json: { type: 'object', properties: {} } },
+            },
+         });
+      }
+   }
+   if (caching.tools && offered.length > 0) tools.push(CACHE_POINT);
+   const inference: Record<string, unknown> = { maxTokens: options.maxTokens ?? DEFAULT_MAX_TOKENS };
+   if (options.temperature !== undefined) inference.temperature = options.temperature;
+   const system = systemText(stream?.systemPrompt);
+   const conversation = bedrockMessages(messages);
+   if (caching.messages) conversation.at(-1)?.content.push(CACHE_POINT);
+   const body: Record<string, unknown> = {
+      messages: conversation,
+      ...(system ? { system: caching.system ? [{ text: system }, CACHE_POINT] : [{ text: system }] } : {}),
+      inferenceConfig: inference,
+      ...(tools.length > 0
+         ? { toolConfig: { tools, ...(offered.length > 0 ? bedrockToolChoice(stream) : {}) } }
+         : {}),
+   };
+   return {
+      url: `https://bedrock-runtime.${region}.amazonaws.com/model/${encodeURIComponent(options.model)}/converse`,
+      headers: bearer(options.token),
+      body,
+   };
+}
+
+function bedrockMessages(messages: Message[]): Array<{ role: string; content: Array<Record<string, unknown>> }> {
+   const out: Array<{ role: string; content: Array<Record<string, unknown>> }> = [];
+   for (const message of messages) {
+      const data = message.toJSON();
+      const content: Array<Record<string, unknown>> = [];
+      for (const block of data.content) {
+         if ('text' in block && typeof block.text === 'string' && block.text.trim() !== '') {
+            content.push({ text: block.text });
+         }
+         if ('toolUse' in block && block.toolUse) {
+            content.push({
+               toolUse: {
+                  toolUseId: block.toolUse.toolUseId,
+                  name: block.toolUse.name,
+                  input: asObject(block.toolUse.input),
+               },
+            });
+         }
+         if ('toolResult' in block && block.toolResult) {
+            const images = imagesOf(block.toolResult.content);
+            const text = toolResultText(block.toolResult.content, images.length > 0);
+            content.push({
+               toolResult: {
+                  toolUseId: block.toolResult.toolUseId,
+                  content: [
+                     ...(text === '' ? [] : [{ text }]),
+                     ...images.map((image) => ({ image: { format: image.format, source: { bytes: image.bytes } } })),
+                  ],
+                  status: block.toolResult.status === 'error' ? 'error' : 'success',
+               },
+            });
+         }
+         const image = imageOf(block);
+         if (image) content.push({ image: { format: image.format, source: { bytes: image.bytes } } });
+      }
+      if (content.length === 0) continue;
+      const role = data.role === 'assistant' ? 'assistant' : 'user';
+      const last = out.at(-1);
+      if (last && last.role === role) last.content.push(...content);
+      else out.push({ role, content });
+   }
+   return out;
+}
+
+/** Every tool the conversation called, in order, once each. */
+function historyToolNames(messages: Message[]): string[] {
+   const names = new Set<string>();
+   for (const message of messages) {
+      for (const block of message.toJSON().content) {
+         if ('toolUse' in block && block.toolUse && block.toolUse.name) names.add(block.toolUse.name);
+      }
+   }
+   return [...names];
+}
+
+function bedrockToolChoice(stream?: StreamOptions): Record<string, unknown> {
+   const choice = stream?.toolChoice;
+   if (!choice) return {};
+   if ('any' in choice) return { toolChoice: { any: {} } };
+   if ('tool' in choice) return { toolChoice: { tool: { name: choice.tool.name } } };
+   return { toolChoice: { auto: {} } };
 }
 
 function geminiContents(messages: Message[]): Array<{ role: string; parts: Record<string, unknown>[] }> {
@@ -477,13 +685,13 @@ function responsesInput(messages: Message[]): Array<Record<string, unknown>> {
    return out;
 }
 
-function anthropicMessages(messages: Message[]): Array<Record<string, unknown>> {
-   const out: Array<Record<string, unknown>> = [];
+function anthropicMessages(messages: Message[]): Array<{ role: string; content: Array<Record<string, unknown>> }> {
+   const out: Array<{ role: string; content: Array<Record<string, unknown>> }> = [];
    for (const message of messages) {
       const data = message.toJSON();
       const content: Array<Record<string, unknown>> = [];
       for (const block of data.content) {
-         if ('text' in block && typeof block.text === 'string' && block.text !== '') {
+         if ('text' in block && typeof block.text === 'string' && block.text.trim() !== '') {
             content.push({ type: 'text', text: block.text });
          }
          if ('toolUse' in block && block.toolUse) {
@@ -495,24 +703,57 @@ function anthropicMessages(messages: Message[]): Array<Record<string, unknown>> 
             });
          }
          if ('toolResult' in block && block.toolResult) {
+            const images = imagesOf(block.toolResult.content);
+            const text = toolResultText(block.toolResult.content, images.length > 0);
             content.push({
                type: 'tool_result',
                tool_use_id: block.toolResult.toolUseId,
-               content: toolResultText(block.toolResult.content),
+               content:
+                  images.length === 0
+                     ? text
+                     : [...(text === '' ? [] : [{ type: 'text', text }]), ...images.map(anthropicImage)],
                ...(block.toolResult.status === 'error' ? { is_error: true } : {}),
             });
          }
+         const image = imageOf(block);
+         if (image) content.push(anthropicImage(image));
       }
       if (content.length === 0) continue;
       const role = data.role === 'assistant' ? 'assistant' : 'user';
       const last = out.at(-1);
-      if (last && last.role === role && Array.isArray(last.content)) {
+      if (last && last.role === role) {
          last.content.push(...content);
       } else {
          out.push({ role, content });
       }
    }
    return out;
+}
+
+interface InlineImage {
+   format: string;
+   /** Base64, as Strands serializes image bytes. */
+   bytes: string;
+}
+
+const IMAGE_FORMATS: Record<string, string> = { png: 'png', jpeg: 'jpeg', jpg: 'jpeg', gif: 'gif', webp: 'webp' };
+
+/** An image block carried inline. A URL or S3 image is left out: neither API here fetches one for us. */
+function imageOf(block: unknown): InlineImage | null {
+   const image = asRecord(asRecord(block)?.image);
+   const format = IMAGE_FORMATS[String(image?.format ?? '').toLowerCase()];
+   const bytes = asRecord(image?.source)?.bytes;
+   if (!format || typeof bytes !== 'string' || bytes === '') return null;
+   return { format, bytes };
+}
+
+function imagesOf(content: unknown): InlineImage[] {
+   if (!Array.isArray(content)) return [];
+   return content.map(imageOf).filter((image): image is InlineImage => image !== null);
+}
+
+function anthropicImage(image: InlineImage): Record<string, unknown> {
+   return { type: 'image', source: { type: 'base64', media_type: `image/${image.format}`, data: image.bytes } };
 }
 
 function geminiTools(specs: ToolSpec[] | undefined): Array<{ functionDeclarations: Record<string, unknown>[] }> | null {
@@ -603,13 +844,15 @@ function readGemini(body: unknown): ProviderReply {
             : {}),
       },
       blocked: finish === 'SAFETY' || finish === 'BLOCKLIST' || finish === 'PROHIBITED_CONTENT',
+      truncated: finish === 'MAX_TOKENS',
    };
 }
 
 function readOpenAi(body: unknown): ProviderReply {
    const root = asRecord(body);
    const usage = asRecord(root?.usage);
-   const message = asRecord(asRecord(firstRecord(root?.choices))?.message);
+   const choice = asRecord(firstRecord(root?.choices));
+   const message = asRecord(choice?.message);
    const tools: ProviderReply['tools'] = [];
    for (const call of arrayOf(message?.tool_calls)) {
       const fn = asRecord(call.function);
@@ -632,6 +875,7 @@ function readOpenAi(body: unknown): ProviderReply {
             : {}),
       },
       blocked: false,
+      truncated: text(choice?.finish_reason) === 'length',
    };
 }
 
@@ -673,6 +917,7 @@ function readOpenAiResponses(body: unknown): ProviderReply {
          ...(cached > 0 ? { cacheReadInputTokens: cached } : {}),
       },
       blocked: (refused && texts.length === 0 && tools.length === 0) || incomplete === 'content_filter',
+      truncated: incomplete === 'max_output_tokens',
    };
 }
 
@@ -705,8 +950,49 @@ function readAnthropic(body: unknown): ProviderReply {
          ...(number(usage?.cache_read_input_tokens) > 0
             ? { cacheReadInputTokens: number(usage?.cache_read_input_tokens) }
             : {}),
+         ...(number(usage?.cache_creation_input_tokens) > 0
+            ? { cacheWriteInputTokens: number(usage?.cache_creation_input_tokens) }
+            : {}),
       },
       blocked: text(root?.stop_reason) === 'refusal',
+      truncated: text(root?.stop_reason) === 'max_tokens',
+   };
+}
+
+function readBedrock(body: unknown): ProviderReply {
+   const root = asRecord(body);
+   const usage = asRecord(root?.usage);
+   const message = asRecord(asRecord(root?.output)?.message);
+   const tools: ProviderReply['tools'] = [];
+   const texts: string[] = [];
+   for (const block of arrayOf(message?.content)) {
+      const value = text(block.text);
+      if (value) texts.push(value);
+      const use = asRecord(block.toolUse);
+      const name = text(use?.name);
+      if (!use || !name) continue;
+      tools.push({
+         id: text(use.toolUseId) ?? `call_${tools.length + 1}`,
+         name,
+         input: asObject(use.input),
+      });
+   }
+   const stop = text(root?.stopReason);
+   return {
+      text: texts.join(''),
+      tools,
+      usage: {
+         inputTokens: number(usage?.inputTokens),
+         outputTokens: number(usage?.outputTokens),
+         ...(number(usage?.cacheReadInputTokens) > 0
+            ? { cacheReadInputTokens: number(usage?.cacheReadInputTokens) }
+            : {}),
+         ...(number(usage?.cacheWriteInputTokens) > 0
+            ? { cacheWriteInputTokens: number(usage?.cacheWriteInputTokens) }
+            : {}),
+      },
+      blocked: stop === 'guardrail_intervened' || stop === 'content_filtered',
+      truncated: stop === 'max_tokens',
    };
 }
 
@@ -734,9 +1020,12 @@ async function* emitReply(reply: ProviderReply): AsyncIterable<ModelStreamEvent>
       });
       yield new ModelContentBlockStopEvent({ type: 'modelContentBlockStopEvent' });
    }
+   // A reply cut at its output ceiling says so. Strands turns `maxTokens`
+   // into a MaxTokensError rather than running a tool call whose input was
+   // cut off mid-argument, or taking half an answer as the whole one.
    yield new ModelMessageStopEvent({
       type: 'modelMessageStopEvent',
-      stopReason: reply.tools.length > 0 ? 'toolUse' : 'endTurn',
+      stopReason: reply.truncated ? 'maxTokens' : reply.tools.length > 0 ? 'toolUse' : 'endTurn',
    });
    yield new ModelMetadataEvent({
       type: 'modelMetadataEvent',
@@ -746,6 +1035,9 @@ async function* emitReply(reply: ProviderReply): AsyncIterable<ModelStreamEvent>
          totalTokens: reply.usage.inputTokens + reply.usage.outputTokens,
          ...(reply.usage.cacheReadInputTokens
             ? { cacheReadInputTokens: reply.usage.cacheReadInputTokens }
+            : {}),
+         ...(reply.usage.cacheWriteInputTokens
+            ? { cacheWriteInputTokens: reply.usage.cacheWriteInputTokens }
             : {}),
       },
    });
@@ -778,16 +1070,26 @@ function toolNames(messages: Message[]): Map<string, string> {
    return names;
 }
 
-function toolResultText(content: unknown): string {
-   if (!Array.isArray(content)) return content == null ? '' : JSON.stringify(content);
+/**
+ * A tool result's text. Never blank unless an image carries the result:
+ * Bedrock and Anthropic refuse an empty text block, and a command that
+ * printed nothing is still an answer.
+ */
+function toolResultText(content: unknown, hasImage = false): string {
    const parts: string[] = [];
-   for (const item of content) {
-      if (!item || typeof item !== 'object') continue;
-      const row = item as Record<string, unknown>;
-      if (typeof row.text === 'string') parts.push(row.text);
-      else if ('json' in row) parts.push(JSON.stringify(row.json));
+   if (!Array.isArray(content)) {
+      if (content != null) parts.push(JSON.stringify(content));
+   } else {
+      for (const item of content) {
+         if (!item || typeof item !== 'object') continue;
+         const row = item as Record<string, unknown>;
+         if (typeof row.text === 'string') parts.push(row.text);
+         else if ('json' in row) parts.push(JSON.stringify(row.json));
+      }
    }
-   return parts.join('\n');
+   const text = parts.join('\n');
+   if (text.trim() !== '') return text;
+   return hasImage ? '' : EMPTY_RESULT;
 }
 
 function providerMessage(body: unknown): string | null {

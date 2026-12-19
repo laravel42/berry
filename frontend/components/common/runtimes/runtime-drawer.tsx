@@ -79,6 +79,7 @@ export function RuntimeDrawer({
    onClose,
    onConnect,
    onDisconnect,
+   onCheck,
 }: {
    runtime: AiRuntimeDefinition | null;
    state: RuntimeCardState | null;
@@ -86,6 +87,8 @@ export function RuntimeDrawer({
    onClose: () => void;
    onConnect: (runtime: AiRuntimeDefinition) => void;
    onDisconnect: (runtime: AiRuntimeDefinition) => void;
+   /** Runs a real check of a connected runtime; resumes it when paused. */
+   onCheck?: (runtime: AiRuntimeDefinition) => void;
 }) {
    const t = useTranslations('areas.runtimes');
    const td = useTranslations('areas.runtimes.drawer');
@@ -128,6 +131,21 @@ export function RuntimeDrawer({
                         <SheetDescription data-settings-type="caption">
                            {runtime.unavailableReason ?? runtime.description}
                         </SheetDescription>
+                        {runtime.health?.state === 'tripped' ? (
+                           <p data-settings-type="caption" className="text-destructive">
+                              {t('pausedReason', {
+                                 reason: runtime.health.lastFailure?.message ?? '',
+                              })}
+                           </p>
+                        ) : runtime.health?.doctor ? (
+                           <p data-settings-type="caption" className="text-muted-foreground">
+                              {runtime.health.doctor.status === 'passed'
+                                 ? t('checkedOk', { version: runtime.health.version ?? '' })
+                                 : t('checkedFailed', {
+                                      reason: runtime.health.doctor.message ?? '',
+                                   })}
+                           </p>
+                        ) : null}
                      </div>
                   </SheetHeader>
 
@@ -220,6 +238,17 @@ export function RuntimeDrawer({
                      <Button type="button" variant="quiet" size="sm" onClick={onClose}>
                         {td('close')}
                      </Button>
+                     {state === 'connected' && onCheck ? (
+                        <Button
+                           type="button"
+                           variant="quiet"
+                           size="sm"
+                           disabled={busy}
+                           onClick={() => onCheck(runtime)}
+                        >
+                           {busy ? t('checking') : t('checkNow')}
+                        </Button>
+                     ) : null}
                      {state === 'connected' ? (
                         <Button
                            type="button"
@@ -279,6 +308,7 @@ function ConnectionDetails({ runtime }: { runtime: AiRuntimeDefinition }) {
    }
 
    const baseUrl = connection.metadata.baseUrl;
+   const region = connection.metadata.region;
    return (
       <SettingsCard>
          <DetailRows
@@ -293,6 +323,11 @@ function ConnectionDetails({ runtime }: { runtime: AiRuntimeDefinition }) {
                {
                   label: td('serverAddress'),
                   value: typeof baseUrl === 'string' && baseUrl !== '' ? baseUrl : null,
+                  mono: true,
+               },
+               {
+                  label: td('region'),
+                  value: typeof region === 'string' && region !== '' ? region : null,
                   mono: true,
                },
                { label: td('signIn'), value: connection.authMethod },

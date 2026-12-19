@@ -8,38 +8,52 @@
  * object per line on a Unix socket. This process is the only thing between
  * them. It sees tool names, not the CLI login.
  */
-import { connect } from 'node:net';
+import type { Socket } from 'node:net';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
+import { connectToHost, describe, reportBridgeFailure } from './mcp-bridge-socket.ts';
 
 const runningAsBridge = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
 const socketPath = runningAsBridge ? process.argv[2] : undefined;
 if (runningAsBridge && !socketPath) process.exit(1);
 
-const socket = socketPath ? connect(socketPath) : null;
-socket?.on('error', () => process.exit(1));
+// Frames that arrive before the socket is up wait in `incoming`: pump() does
+// not run until the connection resolves. A socket that cannot be reached, or
+// closes while the CLI still talks, leaves its reason in `<socket>.log`.
+let socket: Socket | null = null;
+let stdinClosed = false;
+const connected: Promise<Socket | null> = socketPath
+   ? connectToHost(socketPath).then(
+        (value) => {
+           socket = value;
+           value.on('error', (cause) => {
+              if (!stdinClosed) reportBridgeFailure(socketPath, `Berry's tool host connection failed: ${describe(cause)}`);
+              process.exit(1);
+           });
+           value.on('close', () => {
+              if (!stdinClosed) reportBridgeFailure(socketPath, "Berry's tool host closed the connection while the CLI was still using it");
+              process.exit(stdinClosed ? 0 : 1);
+           });
+           createInterface({ input: value }).on('line', (line) => {
+              process.stdout.write(encodeResponse(line, framingFor(line, framings)));
+           });
+           return value;
+        },
+        (cause: unknown) => {
+           reportBridgeFailure(socketPath, `could not reach Berry's tool host at ${socketPath}: ${describe(cause)}`);
+           process.exit(1);
+        }
+     )
+   : Promise.resolve(null);
 
-const queued: string[] = [];
-let wait: ((line: string) => void) | null = null;
-if (socket) {
-   createInterface({ input: socket }).on('line', (line) => {
-      if (wait) {
-         const resolve = wait;
-         wait = null;
-         resolve(line);
-         return;
-      }
-      queued.push(line);
-   });
-}
-
-function nextLine(): Promise<string> {
-   const line = queued.shift();
-   if (line !== undefined) return Promise.resolve(line);
-   return new Promise((resolve) => {
-      wait = resolve;
-   });
-}
+/**
+ * The framing each request in flight used, by its JSON-RPC id. Requests go
+ * to Berry as they arrive and answers come back when each is done, in any
+ * order; each answer is written in its own request's framing. This bridge
+ * used to wait for one answer before sending the next request, so a long
+ * test run held every other Berry call behind it.
+ */
+const framings = new Map<string, McpFraming>();
 
 let incoming: Buffer = Buffer.alloc(0);
 let reading = false;
@@ -49,26 +63,33 @@ if (runningAsBridge) {
       incoming = Buffer.concat([incoming, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
       void pump();
    });
+   // The CLI closed our stdin: it is done with Berry's tools.
+   process.stdin.on('end', () => {
+      stdinClosed = true;
+      if (socket) socket.end();
+      else process.exit(0);
+   });
 }
 
 async function pump(): Promise<void> {
    if (reading) return;
    reading = true;
+   await connected;
    try {
       for (;;) {
          const framed = takeFrame(incoming);
          if (framed === null) break;
          incoming = framed.rest;
-         let message: { id?: unknown };
+         let message: { id?: unknown; method?: unknown };
          try {
-            message = JSON.parse(framed.body) as { id?: unknown };
+            message = JSON.parse(framed.body) as { id?: unknown; method?: unknown };
          } catch {
             continue;
          }
+         // A request (it has a method) waits for its answer; a client's own
+         // answer to a server request, or a notification, does not.
+         if (message.id !== undefined && message.method !== undefined) framings.set(JSON.stringify(message.id), framed.framing);
          socket?.write(`${framed.body}\n`);
-         if (message.id === undefined) continue;
-         const response = await nextLine();
-         process.stdout.write(encodeResponse(response, framed.framing));
       }
    } finally {
       reading = false;
@@ -76,6 +97,21 @@ async function pump(): Promise<void> {
 }
 
 export type McpFraming = 'line' | 'content-length';
+
+/** The framing to answer `line` in: its request's, or a JSON line when it answers nothing known. */
+export function framingFor(line: string, framings: Map<string, McpFraming>): McpFraming {
+   let id: unknown;
+   try {
+      id = (JSON.parse(line) as { id?: unknown }).id;
+   } catch {
+      return 'line';
+   }
+   if (id === undefined) return 'line';
+   const key = JSON.stringify(id);
+   const framing = framings.get(key) ?? 'line';
+   framings.delete(key);
+   return framing;
+}
 
 /** One JSON-RPC message, either Content-Length framed or a single JSON line. */
 export function takeFrame(incoming: Buffer): { body: string; framing: McpFraming; rest: Buffer } | null {

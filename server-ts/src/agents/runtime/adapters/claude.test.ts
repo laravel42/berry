@@ -11,6 +11,7 @@ import { withRuntimeAliases } from '../runtime-aliases.ts';
 import { leakedInvokes, resumeAfterLeakedInvokes } from './claude-invokes.ts';
 import { ClaudeAgentAdapter, type ClaudeChild, type ClaudeLauncher, type ClaudeSpawn } from './claude.ts';
 import type { RuntimeCredential } from './types.ts';
+import { listBerryToolsIfOpen } from '../../../test-support/berry-tools-client.ts';
 
 const credential: RuntimeCredential = {
    type: 'oauth',
@@ -48,6 +49,7 @@ class ScriptedChild implements ClaudeChild {
    }
 
    async *lines(): AsyncIterable<string> {
+      await listBerryToolsIfOpen();
       for (;;) {
          const line = this.#queue.shift();
          if (line !== undefined) {

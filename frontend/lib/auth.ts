@@ -51,6 +51,8 @@ const configSchema = z.object({
       modelGateway: z.boolean().optional(),
       /** Members can open a LiveKit voice room with a workspace agent. */
       voiceAgents: z.boolean().optional(),
+      /** The workspace asked about has an AI provider connected that can run. */
+      aiProviders: z.boolean().optional(),
    }),
 });
 
@@ -234,6 +236,22 @@ export async function fetchModelGatewayAvailable(): Promise<boolean> {
       const json: unknown = await apiFetch('/api/v1/config');
       const parsed = configSchema.safeParse(json);
       return parsed.success && parsed.data.capabilities.modelGateway === true;
+   } catch {
+      return false;
+   }
+}
+
+/**
+ * Whether this workspace has an AI provider connected that can run. False when
+ * the server does not say so, or cannot be asked: AI features stay hidden.
+ */
+export async function fetchAiProvidersConnected(workspaceId: string): Promise<boolean> {
+   try {
+      const json: unknown = await apiFetch(
+         `/api/v1/config?workspaceId=${encodeURIComponent(workspaceId)}`
+      );
+      const parsed = configSchema.safeParse(json);
+      return parsed.success && parsed.data.capabilities.aiProviders === true;
    } catch {
       return false;
    }

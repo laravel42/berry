@@ -74,7 +74,10 @@ export function registerAgentTool<S extends z.ZodObject>(name: string, def: Agen
       name,
       description: def.description,
       scope: def.scope,
-      jsonSchema: z.toJSONSchema(def.inputSchema) as Record<string, unknown>,
+      // The input shape: a field with a default is optional to the caller.
+      // The output shape (the default) listed it as required, and strict
+      // clients refused calls that left it out (list_tasks without status).
+      jsonSchema: z.toJSONSchema(def.inputSchema, { io: 'input' }) as Record<string, unknown>,
       run: async (context, raw) => {
          const parsed = def.inputSchema.safeParse(raw ?? {});
          if (!parsed.success) {

@@ -10,7 +10,7 @@ import { classifyKimiText, KimiAcpClient, spawnKimiProcess, type KimiChild, type
 import { acpToolName, hasBerryQualifier, isNativeToolName, ledgerToolName, stripBerryQualifier } from '../runtime-aliases.ts';
 import { logRuntimePrompt } from '../prompt-log.ts';
 import { runtimeTurnNoteFor } from '../tool-note.ts';
-import { BerryMcpHost } from './kiro-mcp.ts';
+import { startBerryTools, type BridgeLaunch } from './kiro-mcp.ts';
 import {
    RuntimeAdapterError,
    type AgentProcessAdapter,
@@ -39,7 +39,6 @@ const DEFAULT_DEADLINE_MS = 2 * 60 * 60 * 1000;
 /** Boardless chat has no checkout; two hours of silence is a stuck CLI, not a long task. */
 const CHAT_PROMPT_MS = 90_000;
 const HANDSHAKE_MS = 20_000;
-const BRIDGE = fileURLToPath(new URL('./kiro-mcp-bridge.ts', import.meta.url));
 
 export interface KimiAdapterOptions {
    command?: string;
@@ -218,8 +217,15 @@ export class KimiAgentAdapter implements AgentProcessAdapter {
          onPermission: (params: unknown) => selectKimiPermission(params, allowed),
       };
       const socketPath = kimiMcpSocketPath();
-      const host = new BerryMcpHost(socketPath, input.tools, input.workingDirectory, input.signal);
-      await host.listen();
+      const host = await startBerryTools({
+         runtimeName: 'Kimi CLI',
+         bridge: 'line',
+         socketPath,
+         tools: input.tools,
+         workingDirectory: input.workingDirectory,
+         signal: input.signal,
+         heartbeat: () => input.emit({ type: 'task.progress' }),
+      });
       const client = await this.#open(input.workingDirectory, handlers);
       let sessionId = '';
       let timedOut = false;
@@ -230,7 +236,8 @@ export class KimiAgentAdapter implements AgentProcessAdapter {
       let deadline: ReturnType<typeof setTimeout> | null = null;
       try {
          await client.request('initialize', initializeParams(), HANDSHAKE_MS);
-         const mcpServers = [berryMcpServer(socketPath)];
+         host.superviseConnection('Kimi CLI', abort);
+         const mcpServers = [berryMcpServer(host.launch)];
          const saved = await readSessionId(input.stateDirectory);
          const loaded = saved
             ? await client
@@ -277,6 +284,7 @@ export class KimiAgentAdapter implements AgentProcessAdapter {
          );
          const reported = kimiUsageEvent(result, model) ?? pendingUsage;
          if (reported) input.emit(reported);
+         host.throwIfToolsUnreachable();
          if (input.signal.aborted) {
             throw new RuntimeAdapterError('RUNTIME_CANCELLED', 'The Kimi run was cancelled.', false);
          }
@@ -294,8 +302,10 @@ export class KimiAgentAdapter implements AgentProcessAdapter {
                false
             );
          }
+         host.assertToolsReached();
          return { text: textOf(normalization), sessionId };
       } catch (cause) {
+         host.throwIfToolsUnreachable();
          if (timedOut) {
             throw new RuntimeAdapterError(
                'RUNTIME_LIMIT_REACHED',
@@ -402,11 +412,10 @@ function initializeParams(): unknown {
    };
 }
 
-function berryMcpServer(socketPath: string): unknown {
+function berryMcpServer(launch: BridgeLaunch): unknown {
    return {
       name: 'berry',
-      command: process.execPath,
-      args: ['--experimental-strip-types', BRIDGE, socketPath],
+      ...launch,
       env: [],
    };
 }

@@ -6,6 +6,7 @@ import { useTranslations } from 'next-intl';
 import { Sparkles } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
+import { useAiAvailable } from '@/hooks/use-ai-available';
 import { formatCombo } from '@/lib/shortcuts';
 import { cn } from '@/lib/utils';
 import { useShellStore } from '@/store/shell-store';
@@ -41,6 +42,9 @@ export function ShellChatButton() {
       setHint(combo ? formatCombo(combo) : null);
    }, [combo]);
 
+   // Berry has no model of its own: with no AI provider connected there is
+   // nothing to chat with, so the launcher is not drawn.
+   const aiAvailable = useAiAvailable();
    const onChatPage = pathname.includes('/chat');
    const open = floatingEnabled && chatWindow !== 'closed';
    const label = open
@@ -53,6 +57,8 @@ export function ShellChatButton() {
       : hint
         ? t('chat.shortcutHint', { keys: hint })
         : label;
+
+   if (aiAvailable !== true) return null;
 
    return (
       <span

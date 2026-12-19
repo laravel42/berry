@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, afterEach, before, describe, test } from 'node:test';
@@ -178,6 +179,8 @@ describe('task queue', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not set
          executor: { execute: async (id) => void executed.push(id) },
       });
       await dispatcher.tick();
+      // The executor is called just after the tick returns.
+      for (let wait = 0; wait < 40 && executed.length === 0; wait += 1) await new Promise((resolve) => setTimeout(resolve, 25));
       assert.equal(executed[0], high.runId);
       assert.equal(executed.includes(low.runId), false);
    });
@@ -234,9 +237,17 @@ describe('task queue', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not set
             sql, logger: quiet, workspaceIds: [f.workspaceId], concurrency: 5, ...MANUAL,
             executor: { execute: async (id) => void executed.push(id) },
          });
+         // Both are idle candidates for a limit-1 runtime; only one may be
+         // claimed. The executor is called just after the tick, and an earlier
+         // test's run may hold the slot for a moment, so wait for the one.
+         const claimed = () => executed.filter((id) => id === first.runId || id === second.runId).length;
          await dispatcher.tick();
-         // Both are idle candidates for a limit-1 runtime; only one may be claimed.
-         assert.equal(executed.filter((id) => id === first.runId || id === second.runId).length, 1);
+         for (let round = 0; round < 40 && claimed() === 0; round += 1) {
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            await dispatcher.tick();
+         }
+         await new Promise((resolve) => setTimeout(resolve, 50));
+         assert.equal(claimed(), 1);
       } finally {
          await sql`UPDATE agents SET runtime_id = NULL WHERE id = ${f.agentId}`;
       }
@@ -262,12 +273,18 @@ describe('task queue', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not set
             sql, logger: quiet, workspaceIds: [f.workspaceId], concurrency: 5, ...MANUAL,
             executor: { execute: async (id) => void executed.push(id) },
          });
+         // A tick starts the run without waiting for the executor to be
+         // called, so under a loaded suite the call can land a moment later.
          await dispatcher.tick();
+         for (let wait = 0; wait < 40 && !executed.includes(first.runId); wait += 1) await new Promise((r) => setTimeout(r, 25));
          assert.equal(executed.includes(first.runId), true);
          assert.equal(executed.includes(second.runId), false, 'the second task waits for the first');
 
          await sql`UPDATE runs SET status = 'succeeded', completed_at = now() WHERE id = ${first.runId}`;
-         await dispatcher.tick();
+         for (let wait = 0; wait < 40 && !executed.includes(second.runId); wait += 1) {
+            await dispatcher.tick();
+            await new Promise((r) => setTimeout(r, 25));
+         }
          assert.equal(executed.includes(second.runId), true, 'the second task runs once the first has ended');
       } finally {
          await sql`DELETE FROM runs WHERE chat_session_id = ${sessionId}`;

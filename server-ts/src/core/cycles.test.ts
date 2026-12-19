@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
 import { closeDatabase, openDatabase, type Sql } from '../db/pool.ts';
 import { CycleRepository } from './cycles.ts';
-import { Forbidden, NotFound } from '../identity/errors.ts';
+import { NotFound } from '../identity/errors.ts';
 import { deleteWorkspaceBoards } from '../test-support/boards.ts';
 import { deleteWorkspaceAgents } from '../test-support/protected-agents.ts';
 import { progressPercent } from './milestones.ts';
@@ -131,9 +131,11 @@ describe('cycles', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not set' },
    });
 
    test('authorize refuses outsiders', async () => {
+      // A non-member is told the workspace does not exist, not that it is
+      // off limits: the answer must not confirm it is there.
       await assert.rejects(
          () => cycles.authorizeWorkspace(fixture.otherId, fixture.workspaceId, 'product.read'),
-         Forbidden
+         NotFound
       );
    });
 });

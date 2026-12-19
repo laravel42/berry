@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 // The Loop routes on /api/v1/autopilots, end to end through sessions, tokens
 // and the workspace gate: creation defaults, event triggers and their
 // validation, templates, drafting, run history, run controls, and that none

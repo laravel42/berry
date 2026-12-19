@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import { z } from 'zod';
@@ -27,6 +28,19 @@ describe('runCompletion', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not 
    before(async () => {
       sql = openDatabase({ url: url! });
       fixture = await seedFixture(sql, 'completion');
+      // A completion runs on the runtime its tier places. A subscription CLI
+      // (the fixture's Claude) runs on this workstation, never through the
+      // transport; an API-token runtime runs on the compute host, which is
+      // the path this suite drives.
+      await sql`
+         UPDATE ai_runtime_connections SET runtime_key = 'anthropic', auth_method = 'api_token'
+          WHERE workspace_id = ${fixture.workspaceId}`;
+      await sql`
+         UPDATE workspace_tier_models
+            SET berry_max = ARRAY['anthropic/claude-test'], berry_xhigh = ARRAY['anthropic/claude-test'],
+                berry_high = ARRAY['anthropic/claude-test'], berry_mid = ARRAY['anthropic/claude-test'],
+                berry_low = ARRAY['anthropic/claude-test']
+          WHERE workspace_id = ${fixture.workspaceId}`;
       const transport: RuntimeTransport = {
          async *invoke({ envelope }) {
             systems.push(envelope.completion?.system ?? '');
@@ -41,6 +55,7 @@ describe('runCompletion', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not 
          builder: new EnvelopeBuilder({
             sql, publicUrl: 'https://berry.test', defaultModel: 'm', memory: nullRunMemory(), sealer: null,
             github: (token) => new GitHubClient({ token }),
+            runtimeCredential: async () => ({ type: 'api_key', token: 'sk-ant-test', accountId: null, accountName: null }),
          }),
          defaultTarget: { id: null, driver: 'http', arn: null, qualifier: 'DEFAULT', region: null, endpointUrl: 'http://t' },
          recordUsage: async () => {},

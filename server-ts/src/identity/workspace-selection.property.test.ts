@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 // Feature: auth-and-tenant-isolation, Property 12: Workspace selection follows
 // previous-if-valid-else-earliest and select requires membership.
 import assert from 'node:assert/strict';
@@ -11,6 +12,7 @@ import { NotFound } from './errors.ts';
 import { IdentityRepository } from './repository.ts';
 import { WorkspaceRepository } from './workspaces.ts';
 import { deleteWorkspaceAgents } from '../test-support/protected-agents.ts';
+import { propertyRuns } from '../test-support/property-runs.ts';
 
 /**
  * Database-backed property test, gated the way the rest of the server suite
@@ -59,7 +61,7 @@ const url = process.env.BERRY_TEST_DATABASE_URL;
 // Each iteration seeds several workspaces/memberships and runs real bootstrap,
 // select, and create calls, so hold the run at the ≥100 floor the property
 // suite requires.
-const RUNS = 100;
+const RUNS = propertyRuns();
 
 /** The state a stored `last_workspace_id` can be in for an iteration. */
 const STORED_KINDS = ['valid', 'stale', 'null'] as const;

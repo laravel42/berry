@@ -19,7 +19,14 @@ export interface Fixture {
    orchestratorId: string;
 }
 
-export async function seedFixture(sql: Sql, label: string): Promise<Fixture> {
+/**
+ * `aiRuntime` (on by default) connects a Claude subscription for the owner:
+ * admitting a run needs an AI provider connected for the workspace (ADR-0019),
+ * so without one every test that queues a run is refused with
+ * AI_RUNTIME_NOT_CONNECTED. Every tier places that runtime, for completions.
+ * Off for a test that connects its own.
+ */
+export async function seedFixture(sql: Sql, label: string, options: { aiRuntime?: boolean } = {}): Promise<Fixture> {
    const suffix = randomUUID().slice(0, 8);
    const [user] = await sql`
       INSERT INTO users (id, email, name)
@@ -47,6 +54,17 @@ export async function seedFixture(sql: Sql, label: string): Promise<Fixture> {
       RETURNING id`;
    const [orchestrator] = await sql`
       SELECT id FROM agents WHERE workspace_id = ${workspaceId} AND protected`;
+   if (options.aiRuntime !== false) {
+      await sql`
+         INSERT INTO ai_runtime_connections (id, workspace_id, user_id, runtime_key, auth_method, status)
+         VALUES (${randomUUID()}, ${workspaceId}, ${userId}, 'claude', 'workstation', 'connected')`;
+      // Completions pick their runtime from the agent's tier, never the newest connection.
+      await sql`
+         INSERT INTO workspace_tier_models (workspace_id, berry_max, berry_xhigh, berry_high, berry_mid, berry_low)
+         VALUES (${workspaceId}, ARRAY['claude/default'], ARRAY['claude/default'], ARRAY['claude/default'],
+                 ARRAY['claude/default'], ARRAY['claude/default'])
+         ON CONFLICT (workspace_id) DO NOTHING`;
+   }
    return {
       workspaceId,
       boardId,
@@ -77,6 +95,7 @@ export async function cleanupFixture(sql: Sql, fixture: Fixture | null): Promise
    await sql`DELETE FROM issues WHERE board_id = ${fixture.boardId}`;
    await deleteWorkspaceAgents(sql, [fixture.workspaceId]);
    await sql`DELETE FROM agent_runtimes WHERE workspace_id = ${fixture.workspaceId}`;
+   await sql`DELETE FROM ai_runtime_connections WHERE workspace_id = ${fixture.workspaceId}`;
    await sql`DELETE FROM boards WHERE workspace_id = ${fixture.workspaceId}`;
    await sql`DELETE FROM workspace_memberships WHERE workspace_id = ${fixture.workspaceId}`;
    await sql`DELETE FROM workspaces WHERE id = ${fixture.workspaceId}`;

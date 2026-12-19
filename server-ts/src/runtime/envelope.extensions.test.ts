@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
@@ -10,7 +11,7 @@ import { sealerFromKey } from '../integrations/sealing.ts';
 import { McpServerRepository } from '../mcp/repository.ts';
 import { enqueueTask } from '../runs/queue.ts';
 import { SkillRepository } from '../skills/repository.ts';
-import { taskEnvelopeSchema, type McpServerRef, type SkillRef } from './envelope.ts';
+import { CLAUDE_CLI_LOGIN, taskEnvelopeSchema, type McpServerRef, type SkillRef } from './envelope.ts';
 import { EnvelopeBuilder, loadTask } from './envelope-builder.ts';
 import { cleanupFixture, createIssue, seedFixture, type Fixture } from './test-fixture.ts';
 
@@ -41,6 +42,8 @@ describe('the envelope carries the agent’s extensions', { skip: url ? false : 
          memory: nullRunMemory(),
          sealer: null,
          github: (token) => new GitHubClient({ token }),
+         // The fixture's Claude connection runs on the workstation's own login.
+         runtimeCredential: async () => ({ type: 'oauth', token: CLAUDE_CLI_LOGIN, accountId: null, accountName: null }),
          extensions: { skills, mcp, profile: new AgentProfileRepository({ sql, sealer }), gateway: null },
          onSkipped: (names) => skipped.push(names),
       });
