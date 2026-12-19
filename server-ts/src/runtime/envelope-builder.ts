@@ -28,6 +28,7 @@ import { catalogRole } from '../organization/catalog.ts';
 import type { RoleKey } from '../organization/contract.ts';
 import type { Tier } from '../agents/model-tiers.ts';
 import { COMPACT_THRESHOLD_TOKENS } from '../agents/runtime/adapter-tuning.ts';
+import { lessonsForRepository } from '../runs/learning.ts';
 import { invokedSkillNames, requiredSkillsContract } from '../skills/invoke.ts';
 import { findAiRuntime, type AiRuntimeId } from './ai-runtime-catalog.ts';
 import type { RuntimeCredential } from '../agents/runtime/adapters/types.ts';
@@ -484,6 +485,11 @@ export class EnvelopeBuilder {
       ]);
       const priorWork = priorWorkPrompt(recalled, transcript);
       const { repo, delivery, empty, checkout, workGone } = checkedOut;
+      // What earlier runs on this repository had to find out (runs/learning.ts):
+      // a pattern two runs hit, carried into this run's prompt.
+      const lessons = repo && !repo.readOnly
+         ? await lessonsForRepository(this.#deps.sql, task.workspaceId, repo.fullName).catch(() => [] as string[])
+         : [];
       const note = dependencyNote(dependencies, checkout ?? null);
       const handed = dependencyHandoffs(handoffs);
       // A person's comment written after the last run is already the review
@@ -517,6 +523,7 @@ export class EnvelopeBuilder {
                   ...(repo?.readOnly ? { repositoryReadOnly: true } : {}),
                   ...(empty ? { repositoryEmpty: true } : {}),
                   ...(workGone ? { earlierWorkGone: true } : {}),
+                  ...(lessons.length > 0 ? { repositoryLessons: lessons } : {}),
                   skills: (extensions?.skills ?? []).map((skill) => ({ name: skill.name, description: skillDescription(skill) })),
                   ...(attached.plugins.length > 0 ? { plugins: attached.plugins } : {}),
                   ...(repo?.merge

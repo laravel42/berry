@@ -168,3 +168,9 @@ test('a run whose earlier branch is gone is told the work is gone and to start f
    assert.match(message, /earlier conversation was dropped/);
    assert.doesNotMatch(buildMessage(base), /branch no longer exists/);
 });
+
+test('lessons from earlier runs on the repository are listed for the agent, and nothing when there are none', () => {
+   const message = buildMessage({ ...base, repositoryLessons: ['Run commands unpiped.', 'Run only the tests you changed.'] });
+   assert.match(message, /Lessons from earlier runs on this repository:\n- Run commands unpiped\.\n- Run only the tests you changed\./);
+   assert.doesNotMatch(buildMessage(base), /Lessons from earlier runs/);
+});

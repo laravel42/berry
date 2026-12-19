@@ -32,12 +32,22 @@ export interface RunningRunRow {
  * testable without a database: a run with no event newer than `silentMs`
  * (its started_at when it never emitted one) is silent.
  */
-export function stalledRuns(rows: readonly RunningRunRow[], now: Date, silentMs = OBSERVER_SILENT_MS): RunningRunRow[] {
+export function stalledRuns(
+   rows: readonly RunningRunRow[],
+   now: Date,
+   silentMs = OBSERVER_SILENT_MS,
+   watchingSince: Date | null = null
+): RunningRunRow[] {
    const cutoff = now.getTime() - silentMs;
+   // Silence is only counted from when this process started watching: while
+   // the server was down nothing could record a run's events, so a run that
+   // looks silent across a restart may be working fine (a detached run's
+   // events wait in its file until the next server follows it).
+   const since = watchingSince ? watchingSince.getTime() : -Infinity;
    return rows.filter((row) => {
       const last = row.last_event_at ?? row.started_at;
       if (!last) return false;
-      const at = new Date(last).getTime();
+      const at = Math.max(new Date(last).getTime(), since);
       return Number.isFinite(at) && at < cutoff;
    });
 }
@@ -59,12 +69,15 @@ export class RunObserver {
    readonly #deps: ObserverDeps;
    readonly #silentMs: number;
    readonly #now: () => Date;
+   /** When this process began watching; silence before it is not counted. */
+   readonly #since: Date;
    #timer: ReturnType<typeof setInterval> | null = null;
 
    constructor(deps: ObserverDeps) {
       this.#deps = deps;
       this.#silentMs = deps.silentMs ?? OBSERVER_SILENT_MS;
       this.#now = deps.now ?? (() => new Date());
+      this.#since = this.#now();
    }
 
    start(intervalMs = OBSERVER_INTERVAL_MS): () => void {
@@ -82,10 +95,15 @@ export class RunObserver {
    /** One look: find silent runs, cancel them, queue fresh restarts, log the action. */
    async tick(): Promise<void> {
       const now = this.#now();
+      // Companion (VS Code) runs only: the dispatcher's sweep already reaps
+      // every other silent run and retries it, and two watchers acting on the
+      // same run raced each other.
       const rows = await this.#deps.sql<RunningRunRow[]>`
-         SELECT id, issue_id, workspace_id, requested_by, last_event_at, started_at FROM runs
-          WHERE status = 'running' AND kind = 'agent' AND issue_id IS NOT NULL`;
-      const stalled = stalledRuns(rows, now, this.#silentMs);
+         SELECT r.id, r.issue_id, r.workspace_id, r.requested_by, r.last_event_at, r.started_at
+           FROM runs r
+           JOIN ai_runtime_connections c ON c.id = r.ai_runtime_connection_id AND c.metadata ? 'companionId'
+          WHERE r.status = 'running' AND r.kind = 'agent' AND r.issue_id IS NOT NULL`;
+      const stalled = stalledRuns(rows, now, this.#silentMs, this.#since);
       for (const run of stalled) {
          await this.#act(run, now).catch((error: unknown) =>
             this.#deps.logger?.error('run observer could not act on a stalled run', {
@@ -105,7 +123,14 @@ export class RunObserver {
             silentForMs: now.getTime() - new Date(run.last_event_at ?? run.started_at ?? nowIso).getTime(),
          })}, ${nowIso})`;
       await this.#deps.markCancelled(run.id);
-      const outcome = await restartTask(sql, { issueId: run.issue_id as string, requestedBy: (run.requested_by as string | null) ?? '' });
+      // A run nobody asked for (auto-dispatch, a loop) restarts with no
+      // requester rather than failing on an empty id after the cancel.
+      const outcome = await restartTask(sql, { issueId: run.issue_id as string, requestedBy: run.requested_by ?? null });
+      if (!outcome.restarted) {
+         await sql`
+            INSERT INTO learning_actions (workspace_id, run_id, kind, detail, created_at)
+            VALUES (${run.workspace_id}, ${run.id}, 'stall_not_restarted', ${sql.json({ reason: outcome.reason })}, ${nowIso})`;
+      }
       this.#deps.logger?.info('run observer restarted a stalled run', {
          runId: run.id,
          restarted: outcome.restarted,

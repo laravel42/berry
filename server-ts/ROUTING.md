@@ -61,6 +61,7 @@ Integrations, plugins and usage:
 - `/api/v1/plugins` — includes sessionless `GET /api/v1/plugins/oauth/callback`
 - `/api/v1/usage`, `/api/v1/dashboard`
 - `/api/v1/logs` — every model call (`kind: 'completion'` runs): system prompt, JSON schema, prompt and response
+- `/api/v1/learning` — what finished runs taught, per workspace: per-model outcomes and costs, each run's waste patterns with evidence, the lessons repositories keep (and whether runs get them), the observer's actions; `PATCH /:workspaceId/lessons` dismisses or restores a lesson
 
 Realtime:
 

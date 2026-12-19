@@ -9,7 +9,6 @@ import type { TaskResult, ToolDetail } from '../runtime/lifecycle.ts';
 import { notifyRunTerminal } from './terminal-hooks.ts';
 import { holdsTask } from './held.ts';
 import { recordRuntimeOutcome } from './runtime-health.ts';
-import { recordRunLearning } from './learning.ts';
 
 /**
  * The run ledger.
@@ -569,7 +568,6 @@ export class RunLedger {
                    updated_at = ${now}
              WHERE id = ${params.runId}`;
          await recordRuntimeOutcome(tx, params.runId, { kind: 'succeeded' }, now);
-         await recordRunLearning(tx, params.runId, now).catch(() => undefined);
 
          // Guarded on active_run_id so a run that is no longer the issue's
          // active one cannot move a task someone else already moved. Blocked
@@ -655,7 +653,6 @@ export class RunLedger {
                    updated_at = ${now}
              WHERE id = ${params.runId}`;
          await recordRuntimeOutcome(tx, params.runId, { kind: 'failed', code: params.failure.code, message: params.failure.message }, now);
-         await recordRunLearning(tx, params.runId, now).catch(() => undefined);
          // A task this run had moved to in_progress goes back to todo: nobody
          // is working it now, and the board must not say otherwise. One that
          // failed before its agent started, for a reason running it again will

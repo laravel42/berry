@@ -88,6 +88,11 @@ export interface PromptContext extends Dispatch {
     */
    earlierWorkGone?: boolean;
    /**
+    * What earlier runs on this repository had to find out, as short
+    * instructions (runs/learning.ts): patterns at least two runs hit.
+    */
+   repositoryLessons?: string[];
+   /**
     * The skills this agent carries, by name and what each is for. They are
     * written into the workspace at `.berry/skills/<name>/SKILL.md` and served
     * by `read_skill`; without being named here the agent never knew it had them.
@@ -177,6 +182,9 @@ export function buildMessage(dispatch: PromptContext): string {
       instructions = `\n\nRun instructions:\n${fenced('run_instructions', kept.text)}${kept.note}`;
    }
    if (dispatch.earlierWorkGone) instructions += workGone;
+   if (dispatch.repositoryLessons && dispatch.repositoryLessons.length > 0) {
+      instructions += `\n\nLessons from earlier runs on this repository:\n${dispatch.repositoryLessons.map((lesson) => `- ${lesson}`).join('\n')}`;
+   }
    const review = dispatch.reviewFeedback ? reviewSection(dispatch.reviewFeedback) : '';
    const repository = dispatch.repository ? `\n\nRepository: ${dispatch.repository}` : '';
    const skills = dispatch.skills && dispatch.skills.length > 0 ? `\n\n${skillsContract(dispatch.skills)}` : '';

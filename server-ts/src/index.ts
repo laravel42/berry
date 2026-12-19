@@ -124,6 +124,7 @@ import { registerChatReplies } from './conversations/chat-tasks.ts';
 import { AgentCoreIdentity } from './agentcore/identity.ts';
 import { agentMounts } from './mounts/agents.ts';
 import { logsMounts } from './mounts/logs.ts';
+import { learningMounts } from './mounts/learning.ts';
 import { usageMounts } from './mounts/usage.ts';
 import { configureUsagePricing, recordTaskUsage } from './usage/record.ts';
 import { eventMounts } from './mounts/events.ts';
@@ -172,6 +173,7 @@ import { AgentRepository } from './agents/repository.ts';
 import type { ModelSource } from './agents/catalog.ts';
 import { createLogger } from './observability/log.ts';
 import { linkDeliveredPullRequests } from './scm/delivered-pull-requests.ts';
+import { learnFromFinishedRuns } from './runs/learning.ts';
 import { startRuntimeDoctorMonitor } from './runtime/runtime-doctor.ts';
 import { AgentCoreRunMemory, nullRunMemory } from './agentcore/memory.ts';
 import { registerMilestoneTool } from './runtime/agent-tools/milestone-tool.ts';
@@ -531,6 +533,10 @@ linkDeliveredPullRequests({
    events: githubEvents,
    log: logger,
 });
+// What each finished agent run teaches (its shape, waste patterns, the
+// lessons its repository's next runs start with), after the run's terminal
+// commit so it can never fail the run (runs/learning.ts).
+learnFromFinishedRuns({ sql, onError: (runId, error) => logger.error('could not record what a run taught', { runId, error: error instanceof Error ? error.message : String(error) }) });
 
 /**
  * The one completion client the single-call callers share. Each call is a
@@ -1626,6 +1632,7 @@ registry.registerAll(
 registry.registerAll(gitlabMounts({ sessions, sql, settings: gitlabSettings }));
 registry.registerAll(usageMounts({ sessions, sql }));
 registry.registerAll(logsMounts({ sessions, sql }));
+registry.registerAll(learningMounts({ sessions, sql }));
 registry.registerAll(
    eventMounts({ sessions, replay: new ReplayRepository(sql), boards, broadcaster })
 );

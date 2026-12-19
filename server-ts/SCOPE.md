@@ -28,7 +28,7 @@ Every prefix `src/index.ts` registers today:
 /api/v1/gitlab
 /api/v1/milestones         /api/v1/inbox         /api/v1/integrations  /api/v1/invitations
 /api/v1/issues        /api/v1/join-links    /api/v1/logs          /api/v1/mcp-servers
-/api/v1/me
+/api/v1/learning      /api/v1/me
 /api/v1/organization  /api/v1/pins          /api/v1/plugins
 /api/v1/projects      /api/v1/reviews       /api/v1/runs          /api/v1/runtimes
 /api/v1/search        /api/v1/skills        /api/v1/tokens        /api/v1/usage

@@ -437,7 +437,7 @@ export type RestartOutcome =
  */
 export async function restartTask(
    sql: Sql,
-   input: { issueId: string; requestedBy: string }
+   input: { issueId: string; requestedBy: string | null }
 ): Promise<RestartOutcome> {
    const [issue] = await sql`
       SELECT i.status::text AS issue_status, i.assignee_type, i.assignee_id, i.deleted_at,
@@ -485,8 +485,7 @@ export async function restartTask(
                  origin: { runId: run.id as string, fresh: true },
               }
             : {}),
-         requestedBy: input.requestedBy,
-         runtimeAuthorizedBy: input.requestedBy,
+         ...(input.requestedBy ? { requestedBy: input.requestedBy, runtimeAuthorizedBy: input.requestedBy } : {}),
       });
       return { restarted: true, runId: queued.runId };
    } catch (error) {
