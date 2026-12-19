@@ -274,7 +274,7 @@ export class ClaudeAgentAdapter implements AgentProcessAdapter {
          logRuntimePrompt(input.emit, 'system', input.envelope.agent.instructions);
          for (let round = 0; round < MAX_LEAKED_TOOL_ROUNDS; round++) {
             logRuntimePrompt(input.emit, 'user', stdin);
-            const turn = await this.#turn(input, args, model ?? 'claude', stdin, resumeId);
+            const turn = await this.#turn(input, args, model ?? 'claude', stdin, resumeId, host);
             const invokes = leakedInvokes(turn.text);
             if (invokes.length === 0) {
                if (turn.text !== '') {
@@ -312,7 +312,8 @@ export class ClaudeAgentAdapter implements AgentProcessAdapter {
       args: string[],
       model: string,
       stdin: string,
-      resume: string | null
+      resume: string | null,
+      host: BerryMcpHost
    ): Promise<{ text: string; sessionId: string }> {
       const turnArgs = resume ? [...args, '--resume', resume] : args;
       const child = this.#launch({
@@ -324,6 +325,9 @@ export class ClaudeAgentAdapter implements AgentProcessAdapter {
       });
       const tracked = resume ?? input.envelope.runId;
       this.#active.set(tracked, child);
+      // Each round is a new process; the first one to list Berry's tools
+      // settles it for the run.
+      if (!host.toolsListed) host.superviseConnection('Claude Code', () => child.kill());
       let text = '';
       let sessionId = resume ?? '';
       const stop = () => child.kill();
@@ -340,6 +344,7 @@ export class ClaudeAgentAdapter implements AgentProcessAdapter {
             if (parsed.failure) throw new RuntimeAdapterError(parsed.failure.code, parsed.failure.message, parsed.failure.retryable);
          }
          const exit = await child.exited;
+         host.throwIfToolsUnreachable();
          if (input.signal.aborted) {
             throw new RuntimeAdapterError('RUNTIME_CANCELLED', 'The Claude CLI was stopped.', false);
          }

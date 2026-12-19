@@ -8,30 +8,52 @@
  * object per line on a Unix socket. This process is the only thing between
  * them. It sees tool names, not the CLI login.
  */
-import { connect } from 'node:net';
+import type { Socket } from 'node:net';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
+import { connectToHost, describe, reportBridgeFailure } from './mcp-bridge-socket.ts';
 
 const runningAsBridge = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
 const socketPath = runningAsBridge ? process.argv[2] : undefined;
 if (runningAsBridge && !socketPath) process.exit(1);
 
-const socket = socketPath ? connect(socketPath) : null;
-socket?.on('error', () => process.exit(1));
+// Frames that arrive before the socket is up wait in `incoming`: pump() does
+// not run until the connection resolves. A socket that cannot be reached, or
+// closes while the CLI still talks, leaves its reason in `<socket>.log`.
+let socket: Socket | null = null;
+let stdinClosed = false;
+const connected: Promise<Socket | null> = socketPath
+   ? connectToHost(socketPath).then(
+        (value) => {
+           socket = value;
+           value.on('error', (cause) => {
+              if (!stdinClosed) reportBridgeFailure(socketPath, `Berry's tool host connection failed: ${describe(cause)}`);
+              process.exit(1);
+           });
+           value.on('close', () => {
+              if (!stdinClosed) reportBridgeFailure(socketPath, "Berry's tool host closed the connection while the CLI was still using it");
+              process.exit(stdinClosed ? 0 : 1);
+           });
+           createInterface({ input: value }).on('line', (line) => {
+              if (wait) {
+                 const resolve = wait;
+                 wait = null;
+                 resolve(line);
+                 return;
+              }
+              queued.push(line);
+           });
+           return value;
+        },
+        (cause: unknown) => {
+           reportBridgeFailure(socketPath, `could not reach Berry's tool host at ${socketPath}: ${describe(cause)}`);
+           process.exit(1);
+        }
+     )
+   : Promise.resolve(null);
 
 const queued: string[] = [];
 let wait: ((line: string) => void) | null = null;
-if (socket) {
-   createInterface({ input: socket }).on('line', (line) => {
-      if (wait) {
-         const resolve = wait;
-         wait = null;
-         resolve(line);
-         return;
-      }
-      queued.push(line);
-   });
-}
 
 function nextLine(): Promise<string> {
    const line = queued.shift();
@@ -49,11 +71,18 @@ if (runningAsBridge) {
       incoming = Buffer.concat([incoming, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
       void pump();
    });
+   // The CLI closed our stdin: it is done with Berry's tools.
+   process.stdin.on('end', () => {
+      stdinClosed = true;
+      if (socket) socket.end();
+      else process.exit(0);
+   });
 }
 
 async function pump(): Promise<void> {
    if (reading) return;
    reading = true;
+   await connected;
    try {
       for (;;) {
          const framed = takeFrame(incoming);

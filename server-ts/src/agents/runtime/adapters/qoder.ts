@@ -267,6 +267,7 @@ export class QoderAgentAdapter implements AgentProcessAdapter {
       let deadline: ReturnType<typeof setTimeout> | null = null;
       try {
          await client.request('initialize', initializeParams(), HANDSHAKE_MS);
+         host.superviseConnection('Qoder CLI', abort);
          const mcpServers = [berryMcpServer(socketPath)];
          const pinModel = runtime.model !== 'default';
          const session = await client.request(
@@ -305,6 +306,7 @@ export class QoderAgentAdapter implements AgentProcessAdapter {
          );
          const reported = qoderUsageEvent(result, runtime.model) ?? pendingUsage;
          if (reported) input.emit(reported);
+         host.throwIfToolsUnreachable();
          if (input.signal.aborted) {
             throw new RuntimeAdapterError('RUNTIME_CANCELLED', 'The Qoder run was cancelled.', false);
          }
@@ -324,6 +326,7 @@ export class QoderAgentAdapter implements AgentProcessAdapter {
          }
          return { text: textOf(normalization), sessionId };
       } catch (cause) {
+         host.throwIfToolsUnreachable();
          if (timedOut) {
             throw new RuntimeAdapterError(
                'RUNTIME_LIMIT_REACHED',

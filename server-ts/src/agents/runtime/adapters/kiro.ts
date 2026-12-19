@@ -252,6 +252,7 @@ export class KiroAgentAdapter implements AgentProcessAdapter {
       let deadline: ReturnType<typeof setTimeout> | null = null;
       try {
          await client.request('initialize', initializeParams(), HANDSHAKE_MS);
+         host.superviseConnection('Kiro CLI', abort);
          const mcpServers = [berryMcpServer(socketPath)];
          const saved = await readSessionId(input.stateDirectory);
          const loaded = saved
@@ -316,6 +317,7 @@ export class KiroAgentAdapter implements AgentProcessAdapter {
          );
          const reported = kiroUsageEvent(result, runtime.model) ?? pendingUsage;
          if (reported) input.emit(reported);
+         host.throwIfToolsUnreachable();
          if (input.signal.aborted) {
             throw new RuntimeAdapterError('RUNTIME_CANCELLED', 'The Kiro run was cancelled.', false);
          }
@@ -335,6 +337,7 @@ export class KiroAgentAdapter implements AgentProcessAdapter {
          }
          return { text: textOf(normalization), sessionId };
       } catch (cause) {
+         host.throwIfToolsUnreachable();
          if (timedOut) {
             throw new RuntimeAdapterError(
                'RUNTIME_LIMIT_REACHED',

@@ -321,6 +321,7 @@ export class GrokAgentAdapter implements AgentProcessAdapter {
       });
       const tracked = resume ?? input.envelope.runId;
       this.#active.set(tracked, child);
+      host.superviseConnection('Grok CLI', () => child.kill());
       let text = '';
       let sessionId = resume ?? '';
       const stop = () => child.kill();
@@ -339,6 +340,7 @@ export class GrokAgentAdapter implements AgentProcessAdapter {
             if (parsed.failure) throw new RuntimeAdapterError(parsed.failure.code, parsed.failure.message, parsed.failure.retryable);
          }
          const exit = await child.exited;
+         host.throwIfToolsUnreachable();
          if (input.signal.aborted) {
             throw new RuntimeAdapterError('RUNTIME_CANCELLED', 'The Grok CLI was stopped.', false);
          }

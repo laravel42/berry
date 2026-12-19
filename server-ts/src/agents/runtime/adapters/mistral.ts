@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -106,9 +106,24 @@ const MISTRAL_FORBIDDEN_RUNNING = new Set([
    // a Berry delegation instead of losing the run.
 ]);
 
-/** Whether a tool Vibe reports running is one of its own forbidden built-ins. */
+/**
+ * Whether a tool Vibe reports running is one of its own forbidden built-ins.
+ * Vibe 3 groups its built-ins (`file_system.bash`, `process.start`), and a
+ * later release may regroup them, so both the whole name and its last part
+ * are checked. Berry's own tools (`mcp_berry.write_file`, `berry_bash`) are
+ * never forbidden, whatever they are called.
+ */
 export function mistralForbiddenTool(toolName: string): boolean {
-   return MISTRAL_FORBIDDEN_RUNNING.has(toolName.trim().toLowerCase().replaceAll('.', '_'));
+   const name = toolName.trim().toLowerCase();
+   if (isBerryToolName(name)) return false;
+   const whole = name.replaceAll('.', '_');
+   const last = name.split('.').pop() ?? name;
+   return MISTRAL_FORBIDDEN_RUNNING.has(whole) || MISTRAL_FORBIDDEN_RUNNING.has(last);
+}
+
+/** A tool Berry's MCP server serves, in any form Vibe has named it. */
+function isBerryToolName(lowercased: string): boolean {
+   return lowercased.startsWith('mcp_berry') || lowercased.startsWith('berry_') || lowercased.startsWith('berry.');
 }
 
 /**
@@ -120,7 +135,9 @@ export function mistralForbiddenTool(toolName: string): boolean {
 function mistralLedgerName(toolName: string, input?: unknown): string {
    const normalized = toolName.trim().toLowerCase().replaceAll('.', '_');
    if (normalized === 'agents_spawn' || normalized === 'task') return 'delegate_to_agent';
-   return ledgerToolName('mistral', toolName, input);
+   // Vibe 2 names an MCP tool `<server>_<tool>`.
+   const flat = toolName.startsWith('berry_') ? toolName.slice('berry_'.length) : toolName;
+   return ledgerToolName('mistral', flat, input);
 }
 
 /** Vibe's arguments that limit a run to Berry's MCP tools. */
@@ -363,6 +380,10 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
       // a per-run worktree, so a temp file there never reaches a commit.
       const projectVibeDir = join(input.workingDirectory, '.vibe');
       const projectConfigPath = join(projectVibeDir, 'config.toml');
+      // The repository may have its own `.vibe/`. Berry's config replaces its
+      // config.toml for the run only, and the run puts back what was there.
+      const hadVibeDir = await stat(projectVibeDir).then((entry) => entry.isDirectory(), () => false);
+      const priorConfig = await readFile(projectConfigPath).catch(() => null);
       await this.#writeProjectConfig(projectVibeDir, projectConfigPath, socketPath);
       const promptPath = join(input.stateDirectory, 'prompt.txt');
       const prompt = promptFor(input);
@@ -395,8 +416,10 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
       });
       const tracked = resume ?? input.envelope.runId;
       this.#active.set(tracked, child);
+      host.superviseConnection('Mistral Vibe', () => child.kill());
       let text = '';
       let sessionId = resume ?? '';
+      const started = new Set<string>();
       const stop = () => child.kill();
       input.signal.addEventListener('abort', stop, { once: true });
       try {
@@ -408,7 +431,23 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
                text += parsed.text;
                input.emit({ type: 'task.message', message: { kind: 'output', channel: 'assistant', text: parsed.text } });
             }
-            for (const message of parsed.messages) input.emit(message);
+            for (const message of parsed.messages) {
+               const event = message.type === 'task.message' ? message.message : null;
+               if (event?.kind === 'tool.started') {
+                  if (started.has(event.toolCallId)) continue;
+                  started.add(event.toolCallId);
+               }
+               if (event?.kind === 'tool.completed' && !started.has(event.toolCallId)) {
+                  // Vibe reported the call only once it settled: record the
+                  // start first, so the run log names the tool.
+                  started.add(event.toolCallId);
+                  input.emit({
+                     type: 'task.message',
+                     message: { kind: 'tool.started', toolCallId: event.toolCallId, name: parsed.toolName ?? 'unknown' },
+                  });
+               }
+               input.emit(message);
+            }
             if (parsed.usage) input.emit(parsed.usage);
             if (parsed.failure) {
                // Stop the CLI before reporting: a policy stop must not leave it running.
@@ -417,6 +456,7 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
             }
          }
          const exit = await child.exited;
+         host.throwIfToolsUnreachable();
          if (input.signal.aborted) {
             throw new RuntimeAdapterError('RUNTIME_CANCELLED', 'The Vibe CLI was stopped.', false);
          }
@@ -426,8 +466,7 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
       } finally {
          input.signal.removeEventListener('abort', stop);
          this.#active.delete(tracked);
-         await rm(projectConfigPath, { force: true }).catch(() => undefined);
-         await rm(projectVibeDir, { force: true }).catch(() => undefined);
+         await restoreProjectConfig(projectVibeDir, projectConfigPath, hadVibeDir, priorConfig);
          await host.close();
       }
       return { text, sessionId: sessionId || input.envelope.runId };
@@ -491,6 +530,25 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
          protocolVersion: 1,
          principalIsolation: this.#principalIsolation,
       };
+   }
+}
+
+/**
+ * Undoes the per-run `.vibe/config.toml`. A `.vibe/` Berry created goes
+ * entirely, with anything Vibe wrote into it, so none of it is delivered with
+ * the run's commit; a repository's own `.vibe/` keeps its config.toml.
+ */
+async function restoreProjectConfig(dir: string, path: string, hadDir: boolean, prior: Buffer | null): Promise<void> {
+   try {
+      if (!hadDir) {
+         await rm(dir, { recursive: true, force: true });
+      } else if (prior !== null) {
+         await writeFile(path, prior);
+      } else {
+         await rm(path, { force: true });
+      }
+   } catch {
+      // Best effort: the checkout is per run.
    }
 }
 
@@ -576,6 +634,9 @@ function tomlArray(values: string[]): string {
    return `[${values.map(tomlString).join(', ')}]`;
 }
 
+/** Effect states in which Vibe refused or failed a call, so it did not run. */
+const SETTLED_REFUSED = new Set(['failed', 'error', 'rejected', 'denied']);
+
 /** Vibe's default model when the catalog cannot be read. */
 const DEFAULT_MODEL: RuntimeModel = { id: 'default', name: 'Vibe (CLI default)', reasoning: null, tools: true, policy: null };
 
@@ -585,6 +646,12 @@ interface ParsedLine {
    messages: LifecycleEvent[];
    usage: LifecycleEvent | null;
    failure: { code: 'RUNTIME_ERROR' | 'QUOTA_EXHAUSTED' | 'RUNTIME_PROTOCOL'; message: string; retryable: boolean } | null;
+   /**
+    * The ledger name of the tool a settled effect ran. Vibe often reports a
+    * call only once it has finished, so the run uses this to record the start
+    * it never saw; without it the run log lists nameless tool results.
+    */
+   toolName?: string;
 }
 
 /**
@@ -641,7 +708,7 @@ export function readEvent(line: string, model: string): ParsedLine | null {
       // A refused call (an unknown or disabled tool) is reported as failed and
       // is fine. A forbidden built-in that runs or ran means the allowlist
       // did not hold: stop the run.
-      if (toolName && status !== 'failed' && status !== 'error' && status !== 'rejected' && mistralForbiddenTool(toolName)) {
+      if (toolName && !SETTLED_REFUSED.has(status) && mistralForbiddenTool(toolName)) {
          return {
             sessionId, text: '', messages: [], usage: null,
             failure: {
@@ -652,15 +719,16 @@ export function readEvent(line: string, model: string): ParsedLine | null {
          };
       }
       if (toolName && effectId) {
+         const ledgerName = mistralLedgerName(toolName, detail.input);
          if (status === 'completed' || status === 'success' || status === 'succeeded') {
             return {
-               sessionId, text: '', usage: null, failure: null,
+               sessionId, text: '', usage: null, failure: null, toolName: ledgerName,
                messages: [{ type: 'task.message', message: { kind: 'tool.completed', toolCallId: effectId, succeeded: true } }],
             };
          }
-         if (status === 'failed' || status === 'error') {
+         if (status === 'failed' || status === 'error' || status === 'rejected' || status === 'denied') {
             return {
-               sessionId, text: '', usage: null, failure: null,
+               sessionId, text: '', usage: null, failure: null, toolName: ledgerName,
                messages: [{ type: 'task.message', message: { kind: 'tool.completed', toolCallId: effectId, succeeded: false } }],
             };
          }

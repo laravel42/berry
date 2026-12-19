@@ -128,6 +128,16 @@ describe('Mistral Vibe adapter', () => {
       assert.equal(mistralForbiddenTool('agents.spawn'), false);
       assert.equal(mistralForbiddenTool('berry_bash'), false);
       assert.equal(mistralForbiddenTool('mcp_berry.write_file'), false);
+      // Vibe 3 groups its built-ins; the group does not hide them.
+      assert.equal(mistralForbiddenTool('file_system.bash'), true);
+      assert.equal(mistralForbiddenTool('file_system.write_file'), true);
+      assert.equal(mistralForbiddenTool('process.start'), true);
+      assert.equal(mistralForbiddenTool('search_tool_functions'), false);
+      const denied = readEvent(
+         JSON.stringify({ type: 'effect', id: 'e0', detail: { toolName: 'file_system.bash' }, state: { status: 'denied' } }),
+         'devstral'
+      );
+      assert.equal(denied?.failure, null);
       const running = readEvent(
          JSON.stringify({ type: 'effect', id: 'e1', detail: { toolName: 'bash' }, state: { status: 'running' } }),
          'devstral'
@@ -182,5 +192,23 @@ describe('Mistral Vibe adapter', () => {
       } finally {
          await rm(directory, { recursive: true, force: true });
       }
+   });
+});
+
+describe('Mistral Vibe tool names in the run log', () => {
+   test('a settled effect carries the Berry tool it ran', () => {
+      const done = readEvent(
+         JSON.stringify({ type: 'effect', id: 'e9', detail: { toolName: 'mcp_berry.read_task' }, state: { status: 'completed' } }),
+         'devstral'
+      );
+      assert.equal(done?.toolName, 'read_task');
+      assert.deepEqual(done?.messages, [
+         { type: 'task.message', message: { kind: 'tool.completed', toolCallId: 'e9', succeeded: true } },
+      ]);
+      const flat = readEvent(
+         JSON.stringify({ type: 'effect', id: 'e10', detail: { toolName: 'berry_run_command' }, state: { status: 'failed' } }),
+         'devstral'
+      );
+      assert.equal(flat?.toolName, 'run_command');
    });
 });

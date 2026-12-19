@@ -1,9 +1,25 @@
-import { chmod, rm } from 'node:fs/promises';
+import { chmod, readFile, rm } from 'node:fs/promises';
 import { createServer, type Server, type Socket } from 'node:net';
 import { createInterface } from 'node:readline';
 import type { Tool, ToolContext } from '@strands-agents/sdk';
 import { WORKDIR_KEY } from '../command-tool.ts';
 import { LIST_RUN_TOOLS, RunToolDeclaration } from '../run-tools.ts';
+import { bridgeLogPath } from './mcp-bridge-socket.ts';
+import { RuntimeAdapterError } from './types.ts';
+
+/**
+ * How long a CLI may run without listing Berry's tools. Every supported CLI
+ * connects its MCP servers when it starts, in a second or two; this is far
+ * past that, and far short of the half hour an agent without tools spends
+ * failing call after call. `BERRY_MCP_CONNECT_TIMEOUT_MS` overrides it.
+ */
+const DEFAULT_CONNECT_TIMEOUT_MS = 90_000;
+const BRIDGE_LOG_POLL_MS = 500;
+
+function connectTimeout(): number {
+   const configured = Number(process.env.BERRY_MCP_CONNECT_TIMEOUT_MS);
+   return Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_CONNECT_TIMEOUT_MS;
+}
 
 /**
  * The tools this Kiro session may call: Berry's tools, plus Kiro's built-in
@@ -17,6 +33,9 @@ export class BerryMcpHost {
    readonly #signal: AbortSignal;
    readonly #socketPath: string;
    readonly #declaration: RunToolDeclaration;
+   #listed = false;
+   #unreachable: string | null = null;
+   #watch: { timer: NodeJS.Timeout; poll: NodeJS.Timeout } | null = null;
 
    constructor(socketPath: string, tools: Tool[], workingDirectory: string, signal: AbortSignal) {
       this.#socketPath = socketPath;
@@ -53,8 +72,67 @@ export class BerryMcpHost {
    }
 
    async close(): Promise<void> {
+      this.#stopWatching();
       await new Promise<void>((resolve) => this.#server.close(() => resolve()));
       await rm(this.#socketPath, { force: true });
+      await rm(bridgeLogPath(this.#socketPath), { force: true });
+   }
+
+   /** Whether the CLI has listed Berry's tools on this run. */
+   get toolsListed(): boolean {
+      return this.#listed;
+   }
+
+   /**
+    * Watches that the CLI reaches Berry's tools. When its MCP bridge reports
+    * that it could not connect, or the CLI has not listed the tools in time,
+    * the reason is recorded and `stop` ends the CLI: an agent without Berry's
+    * tools cannot do the task, and every CLI otherwise carries on without
+    * them. Call `throwIfToolsUnreachable` once the CLI has stopped.
+    */
+   superviseConnection(runtimeName: string, stop: () => void, timeoutMs = connectTimeout()): void {
+      this.#stopWatching();
+      const give = (reason: string) => {
+         if (this.#listed || this.#unreachable !== null) return;
+         this.#unreachable = reason;
+         this.#stopWatching();
+         stop();
+      };
+      const timer = setTimeout(() => {
+         void this.#bridgeReason().then((reason) =>
+            give(
+               reason ??
+                  `${runtimeName} did not load Berry's tools within ${Math.round(timeoutMs / 1000)}s, so the agent could not work on the task. ` +
+                     `Check that ${runtimeName} can start MCP servers on this workstation, then retry.`
+            )
+         );
+      }, timeoutMs);
+      const poll = setInterval(() => {
+         void this.#bridgeReason().then((reason) => {
+            if (reason) give(`${runtimeName} could not load Berry's tools: ${reason}`);
+         });
+      }, BRIDGE_LOG_POLL_MS);
+      timer.unref();
+      poll.unref();
+      this.#watch = { timer, poll };
+   }
+
+   /** Throws the reason the CLI never reached Berry's tools, if it did not. */
+   throwIfToolsUnreachable(): void {
+      if (this.#unreachable !== null) throw new RuntimeAdapterError('RUNTIME_ERROR', this.#unreachable, true);
+   }
+
+   #stopWatching(): void {
+      if (!this.#watch) return;
+      clearTimeout(this.#watch.timer);
+      clearInterval(this.#watch.poll);
+      this.#watch = null;
+   }
+
+   async #bridgeReason(): Promise<string | null> {
+      const text = await readFile(bridgeLogPath(this.#socketPath), 'utf8').catch(() => '');
+      const last = text.trim().split('\n').pop()?.trim() ?? '';
+      return last === '' ? null : last.slice(0, 500);
    }
 
    async #serve(socket: Socket): Promise<void> {
@@ -94,6 +172,8 @@ export class BerryMcpHost {
          };
       }
       if (message.method === 'tools/list') {
+         this.#listed = true;
+         this.#stopWatching();
          return {
             jsonrpc: '2.0',
             id: message.id,

@@ -106,7 +106,8 @@ export function isNativeToolName(runtimeId: string | null | undefined, name: str
  * qualifier; a name with another server's qualifier is left unchanged.
  */
 export function stripBerryQualifier(name: string): string {
-   for (const prefix of ['mcp__berry__', '@berry/', 'berry__', 'berry/', 'berry.', 'berry:']) {
+   // `mcp_berry.` is Vibe 3's unified harness (`mcp_<server>.<tool>`).
+   for (const prefix of ['mcp__berry__', 'mcp_berry.', 'mcp_berry_', '@berry/', 'berry__', 'berry/', 'berry.', 'berry:']) {
       if (name.startsWith(prefix)) return name.slice(prefix.length);
    }
    return name;

@@ -1,0 +1,146 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { readFile, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { BerryMcpHost } from './kiro-mcp.ts';
+import { bridgeLogPath } from './mcp-bridge-socket.ts';
+import { RuntimeAdapterError } from './types.ts';
+
+const LINE_BRIDGE = fileURLToPath(new URL('./kiro-mcp-bridge.ts', import.meta.url));
+const FRAMED_BRIDGE = fileURLToPath(new URL('./claude-mcp-bridge.ts', import.meta.url));
+
+function socketPath(): string {
+   return join('/tmp', `berry-bridge-test-${randomBytes(6).toString('hex')}.sock`);
+}
+
+/** Runs a bridge, writes one initialize request, and returns its first reply line (or exit). */
+function ask(bridge: string, socket: string): Promise<{ reply: string | null; code: number | null }> {
+   return new Promise((resolve) => {
+      const child = spawn(process.execPath, ['--experimental-strip-types', bridge, socket], { stdio: ['pipe', 'pipe', 'pipe'] });
+      let out = '';
+      let settled = false;
+      const finish = (value: { reply: string | null; code: number | null }) => {
+         if (settled) return;
+         settled = true;
+         child.kill();
+         resolve(value);
+      };
+      child.stdout.on('data', (chunk: Buffer) => {
+         out += chunk.toString('utf8');
+         const newline = out.indexOf('\n');
+         if (newline !== -1) finish({ reply: out.slice(0, newline), code: null });
+      });
+      child.on('exit', (code) => finish({ reply: null, code }));
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } })}\n`);
+   });
+}
+
+describe('MCP bridges', () => {
+   for (const [label, bridge] of [
+      ['line bridge', LINE_BRIDGE],
+      ['framed bridge', FRAMED_BRIDGE],
+   ] as const) {
+      it(`${label}: holds requests until a late socket comes up`, async () => {
+         const path = socketPath();
+         const host = new BerryMcpHost(path, [], process.cwd(), new AbortController().signal);
+         const asked = ask(bridge, path);
+         await new Promise((resolve) => setTimeout(resolve, 400));
+         await host.listen();
+         try {
+            const { reply } = await asked;
+            assert.ok(reply, 'the bridge answered');
+            assert.equal(JSON.parse(reply).result.serverInfo.name, 'berry');
+         } finally {
+            await host.close();
+         }
+      });
+
+      it(`${label}: leaves the reason next to a socket it cannot reach`, async () => {
+         const path = socketPath();
+         try {
+            const { code } = await ask(bridge, path);
+            assert.equal(code, 1);
+            const log = await readFile(bridgeLogPath(path), 'utf8');
+            assert.match(log, /could not reach Berry's tool host/);
+            assert.match(log, /ENOENT/);
+         } finally {
+            await rm(bridgeLogPath(path), { force: true });
+         }
+      });
+   }
+});
+
+describe('BerryMcpHost connection supervision', () => {
+   it('stops the CLI with the bridge reason when the bridge could not connect', async () => {
+      const path = socketPath();
+      const host = new BerryMcpHost(path, [], process.cwd(), new AbortController().signal);
+      await host.listen();
+      let stopped = false;
+      host.superviseConnection('Test CLI', () => {
+         stopped = true;
+      });
+      try {
+         // What a bridge writes when it gives up.
+         await import('./mcp-bridge-socket.ts').then((bridge) => bridge.reportBridgeFailure(path, 'connect EACCES test'));
+         await new Promise((resolve) => setTimeout(resolve, 800));
+         assert.equal(stopped, true);
+         assert.throws(
+            () => host.throwIfToolsUnreachable(),
+            (error: unknown) =>
+               error instanceof RuntimeAdapterError &&
+               error.code === 'RUNTIME_ERROR' &&
+               error.retryable &&
+               /Test CLI could not load Berry's tools: .*connect EACCES test/.test(error.message)
+         );
+      } finally {
+         await host.close();
+      }
+   });
+
+   it('stops the CLI when it never lists the tools in time', async () => {
+      const path = socketPath();
+      const host = new BerryMcpHost(path, [], process.cwd(), new AbortController().signal);
+      await host.listen();
+      let stopped = false;
+      host.superviseConnection('Test CLI', () => {
+         stopped = true;
+      }, 100);
+      try {
+         await new Promise((resolve) => setTimeout(resolve, 400));
+         assert.equal(stopped, true);
+         assert.throws(() => host.throwIfToolsUnreachable(), /Test CLI did not load Berry's tools within/);
+      } finally {
+         await host.close();
+      }
+   });
+
+   it('stands down once the CLI lists the tools', async () => {
+      const path = socketPath();
+      const host = new BerryMcpHost(path, [], process.cwd(), new AbortController().signal);
+      await host.listen();
+      let stopped = false;
+      host.superviseConnection('Test CLI', () => {
+         stopped = true;
+      }, 300);
+      try {
+         const listed = await new Promise<string>((resolve) => {
+            const child = spawn(process.execPath, ['--experimental-strip-types', LINE_BRIDGE, path], { stdio: ['pipe', 'pipe', 'ignore'] });
+            child.stdout.on('data', (chunk: Buffer) => {
+               child.kill();
+               resolve(chunk.toString('utf8'));
+            });
+            child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })}\n`);
+         });
+         assert.match(listed, /"tools"/);
+         await new Promise((resolve) => setTimeout(resolve, 500));
+         assert.equal(host.toolsListed, true);
+         assert.equal(stopped, false);
+         host.throwIfToolsUnreachable();
+      } finally {
+         await host.close();
+      }
+   });
+});
