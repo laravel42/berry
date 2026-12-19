@@ -5,6 +5,10 @@ export type ApiScope =
    | 'issues:write'
    | 'comments:read'
    | 'comments:write'
+   | 'projects:read'
+   | 'projects:write'
+   | 'workspaces:read'
+   | 'workspaces:write'
    | 'storage:read'
    | 'storage:write';
 
