@@ -548,6 +548,7 @@ function processAdapter(seen: { run: AgentProcessRun | null }, text = 'done'): A
          id: 'codex', name: 'Codex', kind: 'agent_process', provider: 'OpenAI', billing: 'subscription',
          capabilities: { modelDiscovery: true, streaming: true, tools: true, sessions: true, cancellation: true, usage: true },
       },
+      disabledNativeTools: [],
       checkAvailability: async () => ({ available: true, version: '0', reason: null, protocolVersion: 1, principalIsolation: 'workstation' }),
       connectionStatus: async () => ({ status: 'connected', accountId: null, accountName: null, detail: null }),
       disconnect: async () => undefined,

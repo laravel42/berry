@@ -123,9 +123,37 @@ export interface AgentProcessResult {
    sessionId: string;
 }
 
+/**
+ * A native built-in tool of an agent-process runtime that Berry switches off,
+ * and the Berry tool that replaces it. Every adapter declares its list so the
+ * agent-facing note, the refusal messages and the learning loop are generated
+ * from one place instead of hand-written per runtime.
+ */
+export interface DisabledNativeTool {
+   /** The runtime's own tool name as the model would call it. */
+   readonly native: string;
+   /** The Berry tool the agent should call instead. */
+   readonly replaces: string;
+   /**
+    * `removed` when the CLI has a supported way to hide the built-in (a flag or
+    * config), `refused` when the tool stays visible and Berry only denies the
+    * call. Runtimes that can only refuse are the ones whose wasted calls the
+    * learning loop watches for.
+    */
+   readonly removal: 'removed' | 'refused';
+   /** How the adapter switches the built-in off, for the report and the review. */
+   readonly mechanism?: string;
+}
+
 /** A provider-owned agent loop. Berry supplies only admitted tools and records its events. */
 export interface AgentProcessAdapter extends RuntimeAdapterBase {
    readonly identity: RuntimeAdapterIdentity & { kind: 'agent_process' };
+   /**
+    * The runtime's native built-in tools Berry switches off, each with the Berry
+    * tool that replaces it. Required: an adapter without this declaration does
+    * not typecheck and fails the adapter contract test.
+    */
+   readonly disabledNativeTools: readonly DisabledNativeTool[];
    start(input: AgentProcessRun): Promise<AgentProcessResult>;
    resume(input: AgentProcessRun & { sessionId: string }): Promise<AgentProcessResult>;
    cancel(sessionId: string): Promise<void>;

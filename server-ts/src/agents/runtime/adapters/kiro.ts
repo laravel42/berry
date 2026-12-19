@@ -22,6 +22,7 @@ import type {
    RuntimePrincipalIsolation,
 } from './types.ts';
 import { RuntimeAdapterError } from './types.ts';
+import { KIRO_DISABLED_NATIVE_TOOLS } from './disabled-native-tools.ts';
 
 export type KiroLauncher = (spec: KiroSpawn) => KiroChild;
 
@@ -68,6 +69,7 @@ interface NormalizationState {
  * `.berry/skills/`.
  */
 export class KiroAgentAdapter implements AgentProcessAdapter {
+   readonly disabledNativeTools = KIRO_DISABLED_NATIVE_TOOLS;
    readonly identity = {
       id: 'kiro',
       name: 'Kiro',

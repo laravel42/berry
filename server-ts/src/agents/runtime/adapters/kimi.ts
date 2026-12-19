@@ -22,6 +22,7 @@ import {
    type RuntimeModel,
    type RuntimePrincipalIsolation,
 } from './types.ts';
+import { KIMI_DISABLED_NATIVE_TOOLS } from './disabled-native-tools.ts';
 
 export type KimiLauncher = (spec: KimiSpawn) => KimiChild;
 
@@ -65,6 +66,7 @@ interface NormalizationState {
  * tools are the only MCP server the process may call.
  */
 export class KimiAgentAdapter implements AgentProcessAdapter {
+   readonly disabledNativeTools = KIMI_DISABLED_NATIVE_TOOLS;
    readonly identity = {
       id: 'kimi',
       name: 'Kimi',

@@ -6,6 +6,7 @@ import type { AliasRoute } from './alias-dictionaries/route.ts';
 import { parsePatch, patchTools, planPatch } from './apply-patch.ts';
 import { MAX_COMMAND_TIMEOUT_MINUTES } from './command-tool.ts';
 import { nativeToolNames, ROUTE_DELEGATES, routedAliases } from './native-aliases.ts';
+import { disabledNativeToolsFor } from './adapters/disabled-native-tools.ts';
 
 /**
  * A subscription runtime's native tool names, served by Berry.
@@ -48,9 +49,9 @@ export function withRuntimeAliases(runtimeId: string | null | undefined, tools: 
             if (alias.route === 'patch') return applyPatch(byName, available, input, context);
             if (alias.route === 'glob') return glob(byName, input, context);
             const translated = translate(alias.route, alias.name, input, available);
-            if ('error' in translated) return { error: translated.error };
+            if ('error' in translated) return { error: refusalFor(runtimeId, alias.name, translated.error) };
             const target = byName.get(translated.name);
-            if (!target) return { error: `${translated.name} is not on this run` };
+            if (!target) return { error: refusalFor(runtimeId, alias.name, `${translated.name} is not on this run`) };
             return invokeTool(target, translated.input, context);
          },
       })
@@ -58,6 +59,16 @@ export function withRuntimeAliases(runtimeId: string | null | undefined, tools: 
    return [...tools, ...aliases];
 }
 
+
+/**
+ * A refused alias call names the Berry tool that replaces the runtime's
+ * native built-in, from the adapter's disabledNativeTools declaration, so the
+ * next call is the right one.
+ */
+function refusalFor(runtimeId: string | null | undefined, alias: string, error: string): string {
+   const declared = disabledNativeToolsFor(runtimeId ?? '').find((tool) => alias === tool.native || alias.startsWith(tool.native.endsWith('.*') ? tool.native.slice(0, -1) : tool.native + '.'));
+   return declared ? `${error} Call ${declared.replaces} instead.` : error;
+}
 /**
  * Runtimes whose own tools are all off, so a bare name in their stream is a
  * call to Berry's MCP server: Claude runs with `--tools ''` (and Berry runs

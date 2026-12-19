@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
-import { detectFindings, LESSON_MIN_HITS, lessonsForRepository, recordRunLearning, summarizeRunEvents, type RunEventRow } from './learning.ts';
+import { detectFindings, LESSONS, LESSON_MIN_HITS, lessonsForRepository, recordRunLearning, summarizeRunEvents, type RunEventRow } from './learning.ts';
 
 const ev = (sequence: number, occurredAt: string, type: string, payload: unknown = {}): RunEventRow => ({
    sequence,
@@ -144,3 +144,14 @@ test('a finished run is recorded once; a pattern two runs hit becomes a lesson f
    await sql`UPDATE repository_lessons SET dismissed_at = now() WHERE workspace_id = ${fixture.workspaceId}`;
    assert.deepEqual(await lessonsForRepository(sql, fixture.workspaceId, repository), []);
 });
+
+test('a refused call to a declared native tool is a finding with a lesson', () => {
+   const events: RunEventRow[] = [
+      ev(++seq, '2026-12-19T04:00:00Z', 'run.tool.started', { toolCallId: 't9', name: 'tools.file_system.bash' }),
+      ev(++seq, '2026-12-19T04:00:01Z', 'run.tool.completed', { toolCallId: 't9', name: 'tools.file_system.bash', status: 'failed' }),
+   ];
+   assert.deepEqual(detectFindings(events, ['tools.file_system.bash']).map((finding) => finding.kind), ['refused_native_tool']);
+   assert.deepEqual(detectFindings(events).map((finding) => finding.kind), []);
+   assert.match(LESSONS.refused_native_tool, /built-in tools/);
+});
+

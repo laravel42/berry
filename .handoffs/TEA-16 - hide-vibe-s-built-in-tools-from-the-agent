@@ -1,0 +1,41 @@
+.handoffs/TEA-16 - hide-vibe-s-built-in-tools-from-the-agent
+
+# Handoff from TEA-16
+
+Hide Vibe's built-in tools from the agent
+
+Done. TEA-16 is implemented across all runtimes and verified.
+
+**What was fixed in this session:** four test fakes had `disabledNativeTools` nested inside the `identity` object (typecheck error) — moved to a sibling field; the new learning test now passes the declared native names to `detectFindings`; the contract test regex now matches the `readonly disabledNativeTools` class field.
+
+**Final state:**
+- `bun run typecheck:server` — passes.
+- Touched-file tests (disabled-native-tools, tool-note, learning, berry-tools-contract) — 24 pass, 0 fail.
+- Full server suite — 1191 pass, 0 fail, 3 DB-backed skips (expected without `BERRY_TEST_DATABASE_URL`). The `mail/send-test.ts` failure and the `check-no-model-in-server.py` offence both reproduce on the clean tree via `git stash`, so they are pre-existing and unrelated.
+
+**Delivered per the issue:** every adapter declares `disabledNativeTools` with native → Berry replacement → removed/refused (required on the `AgentProcessAdapter` contract, enforced by typecheck plus a source-scanning contract test); the agent-facing note is generated from that declaration (`tool-note.ts`, used by `VIBE_TOOL_NOTE`); Berry-controlled refusals in `runtime-aliases.ts` name the replacement; `refused_native_tool` is a learning finding with a lesson. Vibe report: no supported option removes `tools.file_system.*`/`tools.process.*` — they stay visible and are refused by approval policy (runs 37c2f3d3, 174501d6); only the named built-ins are removable via `--disabled-tools`. Handoff written to `.handoffs/TEA-16 - hide-vibe-s-built-in-tools-from-the-agent`.
+
+## Files
+- server-ts/src/agents/runtime/adapters/claude.ts
+- server-ts/src/agents/runtime/adapters/codex.ts
+- server-ts/src/agents/runtime/adapters/control.test.ts
+- server-ts/src/agents/runtime/adapters/cursor.ts
+- server-ts/src/agents/runtime/adapters/disabled-native-tools.test.ts
+- server-ts/src/agents/runtime/adapters/disabled-native-tools.ts
+- server-ts/src/agents/runtime/adapters/doctor.test.ts
+- server-ts/src/agents/runtime/adapters/grok.ts
+- server-ts/src/agents/runtime/adapters/kimi.ts
+- server-ts/src/agents/runtime/adapters/kiro.ts
+- server-ts/src/agents/runtime/adapters/mistral.ts
+- server-ts/src/agents/runtime/adapters/qoder.ts
+- server-ts/src/agents/runtime/adapters/types.ts
+- server-ts/src/agents/runtime/container/handler.test.ts
+- server-ts/src/agents/runtime/container/runtime-completion.test.ts
+- server-ts/src/agents/runtime/runtime-aliases.ts
+- server-ts/src/agents/runtime/tool-note.test.ts
+- server-ts/src/agents/runtime/tool-note.ts
+- server-ts/src/runs/learning.test.ts
+- server-ts/src/runs/learning.ts
+
+Repository: laravel42/berry
+Branch: backend-engineer/tea-16-hide-vibe-s-built-in-tools
