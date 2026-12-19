@@ -295,6 +295,40 @@ describe('Mistral Vibe run results', () => {
    });
 });
 
+test('a run that stops early still records the tokens it spent', async () => {
+   // 2026-12-19: a cancelled run recorded no usage; the tokens were spent all the same.
+   const directory = await mkdtemp(join(tmpdir(), 'berry-vibe-run-'));
+   const child = scripted(
+      [JSON.stringify({ type: 'effect', id: 'e1', detail: { toolName: 'process_start' }, state: { status: 'running' } })],
+      async (spec) => {
+         const out = spec.args[spec.args.indexOf('--output-dir') + 1]!;
+         await mkdir(out, { recursive: true });
+         await writeFile(join(out, 'export.json'), JSON.stringify({ usage: { input_tokens: 900, output_tokens: 40 } }));
+      }
+   );
+   const events: Array<{ type: string; usage?: { inputTokens: number } }> = [];
+   const adapter = new MistralAgentAdapter({ launcher: child.launch });
+   try {
+      await assert.rejects(
+         adapter.start({
+            envelope: envelope(),
+            credential,
+            workingDirectory: directory,
+            stateDirectory: join(directory, 'state'),
+            tools: [],
+            emit: (event) => events.push(event as never),
+            signal: new AbortController().signal,
+         }),
+         (error: unknown) => error instanceof RuntimeAdapterError && error.code === 'RUNTIME_PROTOCOL'
+      );
+      const usage = events.filter((event) => event.type === 'task.usage');
+      assert.equal(usage.length, 1);
+      assert.equal(usage[0]?.usage?.inputTokens, 900);
+   } finally {
+      await rm(directory, { recursive: true, force: true });
+   }
+});
+
 test('the reasoning levels come from Vibe\'s model catalogue, by id or alias', async () => {
    const home = await mkdtemp(join(tmpdir(), 'berry-vibe-home-'));
    try {

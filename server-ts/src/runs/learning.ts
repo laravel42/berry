@@ -130,6 +130,14 @@ export function summarizeRunEvents(events: readonly RunEventRow[]): RunSummary {
 
 /** System folders a command may name without leaving its task. */
 const SYSTEM_PATH = /^\/(?:tmp|usr|bin|sbin|lib|lib64|etc|dev|proc|sys|opt|var|run|nix)(?:\/|$)/;
+/**
+ * Where tools and their settings live in a home folder. Reading these is how
+ * a task inspects an installed CLI (TEA-16 read Mistral Vibe's own source to
+ * find a setting), not a run wandering into the person's work.
+ */
+const TOOL_HOME_PATH = /^\/(?:home\/[^/]+|Users\/[^/]+|root)\/\.(?:local|cache|config|nvm|cargo|rustup|npm|bun|pnpm|deno|vibe|codex|claude|cursor|kiro|kimi|grok|qoder|berry)(?:\/|$)/;
+/** An install folder named in a command, with whatever path leads to it. */
+const DEPENDENCY_TOKEN = /(?:^|[\s'"=(])(\S*?)\b(node_modules|site-packages|\.venv|vendor)\b/g;
 
 /** The waste patterns a run's own commands show. Pure, so each rule is testable. */
 export function detectFindings(events: readonly RunEventRow[]): Finding[] {
@@ -158,12 +166,23 @@ export function detectFindings(events: readonly RunEventRow[]): Finding[] {
          if (/\b(?:psql|pg_isready|mysqladmin|redis-cli)\b|\/dev\/tcp\/[^/\s]+\/(?:5432|3306|6379|27017)\b|\becho\s+["']?\$?\{?\w*DATABASE_URL/.test(command)) {
             add('database_hunt', command);
          }
-         if (/\b(?:ls|find|readlink|du|diff)\b[^|;&]*\b(?:node_modules|site-packages|\.venv|vendor)\b/.test(command)) add('dependency_hunt', command);
+         // Inspecting the checkout's own install folders, not an installed
+         // tool's (an absolute path outside the checkout is a tool being read).
+         if (/\b(?:ls|find|readlink|du|diff)\b/.test(command)) {
+            for (const match of command.matchAll(DEPENDENCY_TOKEN)) {
+               const lead = match[1] ?? '';
+               const root = cwd ? cwd.split('/').slice(0, 5).join('/') : null;
+               if (!lead.startsWith('/') || (root && lead.startsWith(root))) {
+                  add('dependency_hunt', command);
+                  break;
+               }
+            }
+         }
          // Absolute paths outside the run's own checkout and the system folders.
          const root = cwd ? cwd.split('/').slice(0, 5).join('/') : null;
          for (const match of command.matchAll(/(?:^|[\s'"=(<>])(\/[A-Za-z0-9._\-/]+)/g)) {
             const path = match[1]!;
-            if (SYSTEM_PATH.test(path) || path === '/') continue;
+            if (SYSTEM_PATH.test(path) || TOOL_HOME_PATH.test(path) || path === '/') continue;
             if (root && (path === root || path.startsWith(`${root}/`))) continue;
             if (path.startsWith('/home/') || path.startsWith('/Users/') || path.startsWith('/root')) {
                add('outside_workspace', command);
