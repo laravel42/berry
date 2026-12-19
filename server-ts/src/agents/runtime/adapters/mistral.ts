@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { MISTRAL_CLI_LOGIN } from '../../../runtime/envelope.ts';
 import type { LifecycleEvent } from '../../../runtime/lifecycle.ts';
 import { ledgerToolName } from '../runtime-aliases.ts';
+import { COMPACT_THRESHOLD_TOKENS, lowestOfLevels } from '../adapter-tuning.ts';
 import { logRuntimePrompt } from '../prompt-log.ts';
 import { runtimeTurnNoteFor } from '../tool-note.ts';
 import { BERRY_TOOL_TIMEOUT_SECONDS, startBerryTools, type BridgeLaunch } from './kiro-mcp.ts';
@@ -374,7 +375,7 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
       // config.toml for the run only, and the run puts back what was there.
       const hadVibeDir = await stat(projectVibeDir).then((entry) => entry.isDirectory(), () => false);
       const priorConfig = await readFile(projectConfigPath).catch(() => null);
-      await this.#writeProjectConfig(projectVibeDir, projectConfigPath, host.launch);
+      await this.#writeProjectConfig(projectVibeDir, projectConfigPath, host.launch, runtime.model, runtime.tuning);
       const promptPath = join(input.stateDirectory, 'prompt.txt');
       const prompt = promptFor(input);
       logRuntimePrompt(input.emit, 'user', prompt);
@@ -489,7 +490,7 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
     * Writes `.vibe/config.toml` into the run's checkout so Vibe (with --trust)
     * loads Berry's MCP server. The file is removed when the run ends.
     */
-   async #writeProjectConfig(dir: string, path: string, launch: BridgeLaunch): Promise<void> {
+   async #writeProjectConfig(dir: string, path: string, launch: BridgeLaunch, model?: string | null, tuning?: { compactThresholdTokens: number; reasoning: string | null }): Promise<void> {
       await mkdir(dir, { recursive: true, mode: 0o700 });
       // `command` is the interpreter and `args` follow it, as in argv[1..]:
       // repeating the interpreter here makes node run its own binary as a
@@ -516,7 +517,27 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
          // (command-jobs.ts).
          'enable_subagents = false',
          'enable_background_processes = false',
+         // Every step resends the whole conversation. Left at Vibe's default
+         // (400k for some models) a task never compacts, and on 2026-12-19 one
+         // run's steps grew from 22k to 92k tokens and from 3 to 8 seconds
+         // each. Summarised past this, a step stays short.
+         `auto_compact_threshold = ${tuning?.compactThresholdTokens ?? VIBE_COMPACT_THRESHOLD}`,
          '',
+         // The setting above reaches only models with no threshold of their
+         // own, and Vibe's catalogue gives Mistral's models one (400k of a 1M
+         // window), so TEA-8 still ran at 400k. The run's model gets it here.
+         ...(model && model !== 'default'
+            ? [
+                 `[models.${tomlString(model)}]`,
+                 `auto_compact_threshold = ${tuning?.compactThresholdTokens ?? VIBE_COMPACT_THRESHOLD}`,
+                 // Most of a step was hidden reasoning (68% of output at "high",
+                 // up to 17k characters before one tool call), and output is what
+                 // a step waits on. Low where the model offers it; a level it
+                 // does not offer is still sent, so none is set otherwise.
+                 ...(vibeThinkingLine(tuning?.reasoning, await vibeReasoningLevels(model))),
+                 '',
+              ]
+            : []),
          '[[mcp_servers]]',
          'name = "berry"',
          'transport = "stdio"',
@@ -668,6 +689,39 @@ function promptFor(input: AgentProcessRun): string {
  * answers with a job id (command-jobs.ts). Said here so the agent does not
  * find each of these out by failing.
  */
+/**
+ * The reasoning levels Vibe's model catalogue lists for a model (by id or
+ * alias), from the cache an authenticated session leaves. Empty when the
+ * cache or the model is not there.
+ */
+export async function vibeReasoningLevels(model: string, home = realVibeHome()): Promise<string[]> {
+   try {
+      const cache = JSON.parse(await readFile(join(home, 'model_catalog_cache.json'), 'utf8')) as Record<string, { payload?: unknown }>;
+      for (const entry of Object.values(cache)) {
+         const list = (entry?.payload as { models?: unknown } | undefined)?.models;
+         if (!Array.isArray(list)) continue;
+         for (const item of list as Array<Record<string, unknown>>) {
+            const names = [item.id, item.alias, ...(Array.isArray(item.aliases) ? item.aliases : [])];
+            if (!names.includes(model)) continue;
+            const levels = (item.parameters as { reasoning?: unknown } | undefined)?.reasoning;
+            return Array.isArray(levels) ? levels.filter((level): level is string => typeof level === 'string') : [];
+         }
+      }
+   } catch {
+      // No cache, or not one Berry can read.
+   }
+   return [];
+}
+
+/** Tokens of context before Vibe compacts the conversation (see the run config). */
+export const VIBE_COMPACT_THRESHOLD = COMPACT_THRESHOLD_TOKENS;
+
+/** The `thinking` line for a level: the envelope's tier override, else the lowest the model offers. */
+function vibeThinkingLine(override: string | null | undefined, levels: readonly string[]): string[] {
+   const level = override ?? lowestOfLevels(levels);
+   return level ? [`thinking = ${tomlString(level)}`] : [];
+}
+
 export const VIBE_TOOL_NOTE =
    '\nBerry tools on Vibe\n' +
    "Berry's tools are `tools.mcp_berry.<name>` inside run_typescript, for example `tools.mcp_berry.run_command`. " +

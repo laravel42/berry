@@ -12,6 +12,7 @@ import {
    readEvent,
    type MistralChild,
    type MistralSpawn,
+   vibeReasoningLevels,
 } from './mistral.ts';
 import { RuntimeAdapterError, type RuntimeCredential } from './types.ts';
 import { listBerryToolsIfOpen } from '../../../test-support/berry-tools-client.ts';
@@ -138,6 +139,9 @@ describe('Mistral Vibe adapter', () => {
          assert.ok(args.indexOf('--approval-policy') > args.lastIndexOf('--enabled-tools'));
          assert.match(config, /^enabled_tools = \["berry_\*", "mcp_berry\*"\]$/m);
          assert.match(config, /^disabled_tools = \[.*"bash".*"process_start".*\]$/m);
+         // Compaction: globally, and for the run's model, whose catalogue entry has its own threshold.
+         assert.match(config, /^auto_compact_threshold = 60000$/m);
+         assert.match(config, /^\[models\."devstral"\]\nauto_compact_threshold = 60000$/m);
          assert.match(config, /\[\[mcp_servers\]\]\nname = "berry"/);
          // The bridge's argv after the interpreter: the interpreter itself
          // must not be repeated, or node runs its binary as a script.
@@ -289,4 +293,23 @@ describe('Mistral Vibe run results', () => {
          await rm(directory, { recursive: true, force: true });
       }
    });
+});
+
+test('the reasoning levels come from Vibe\'s model catalogue, by id or alias', async () => {
+   const home = await mkdtemp(join(tmpdir(), 'berry-vibe-home-'));
+   try {
+      await writeFile(join(home, 'model_catalog_cache.json'), JSON.stringify({
+         catalogue: { payload: { models: [
+            { id: 'mistral-5-0-flash', aliases: ['mistral-5-flash'], parameters: { reasoning: ['low', 'high', 'max'] } },
+            { id: 'quiet-model', parameters: {} },
+         ] } },
+      }));
+      assert.deepEqual(await vibeReasoningLevels('mistral-5-0-flash', home), ['low', 'high', 'max']);
+      assert.deepEqual(await vibeReasoningLevels('mistral-5-flash', home), ['low', 'high', 'max']);
+      assert.deepEqual(await vibeReasoningLevels('quiet-model', home), []);
+      assert.deepEqual(await vibeReasoningLevels('unknown', home), []);
+      assert.deepEqual(await vibeReasoningLevels('mistral-5-0-flash', join(home, 'missing')), []);
+   } finally {
+      await rm(home, { recursive: true, force: true });
+   }
 });

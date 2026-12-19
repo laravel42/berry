@@ -147,6 +147,18 @@ export const taskEnvelopeSchema = z.object({
          /** Provider agent profile, such as `kiro_default`. Absent uses the CLI default. */
          agent: z.string().min(1).max(80).nullable().optional(),
          credential: runtimeCredentialSchema,
+         /**
+          * Per-run tuning every runtime maps onto its own settings where it
+          * has them: a compaction threshold so long runs keep short steps, and
+          * a reasoning level (the tier's override, else null for "lowest the
+          * model offers"). Absent on envelopes from older servers.
+          */
+         tuning: z
+            .object({
+               compactThresholdTokens: z.number().int().positive(),
+               reasoning: z.string().min(1).nullable(),
+            })
+            .optional(),
       })
       .nullable()
       .optional(),

@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { CODEX_CLI_LOGIN } from '../../../runtime/envelope.ts';
 import type { LifecycleEvent } from '../../../runtime/lifecycle.ts';
 import { ledgerToolName } from '../runtime-aliases.ts';
+import { lowestOfLevels } from '../adapter-tuning.ts';
 import { logRuntimePrompt } from '../prompt-log.ts';
 import { runtimeTurnNoteFor } from '../tool-note.ts';
 import { BERRY_TOOL_TIMEOUT_SECONDS, startBerryTools } from './kiro-mcp.ts';
@@ -231,6 +232,7 @@ export class CodexAgentAdapter implements AgentProcessAdapter {
          heartbeat: () => input.emit({ type: 'task.progress' }),
       });
       const model = runtime.model;
+      const reasoning = runtime.tuning?.reasoning ?? (model && model !== 'default' ? lowestReasoningForCatalog(catalog, model) : null);
       const args = [
          'exec',
          '--json',
@@ -269,6 +271,11 @@ export class CodexAgentAdapter implements AgentProcessAdapter {
       ];
       if (!resume) args.push('--ephemeral');
       if (model && model !== 'default') args.push('--model', model);
+      // Lowest reasoning the model offers (hidden reasoning was most of a
+      // step's output); nothing when its catalog entry lists no levels.
+      if (reasoning) {
+         args.push('--config', `model_reasoning_effort=${tomlString(reasoning)}`);
+      }
       if (resume) args.push('resume', resume);
       const prompt = promptFor(input);
       logRuntimePrompt(input.emit, 'user', prompt);
@@ -498,6 +505,24 @@ export function catalogWithoutApplyPatch(body: string): string {
       experimental_supported_tools: [],
    }));
    return `${JSON.stringify({ ...(parsed as Record<string, unknown>), models: stripped })}\n`;
+}
+
+/** The lowest `supported_reasoning_levels` entry for a model in Codex's catalog. */
+export function lowestReasoningForCatalog(catalogJson: string, model: string): string | null {
+   try {
+      const parsed = JSON.parse(catalogJson) as { models?: unknown };
+      const models = Array.isArray(parsed?.models) ? parsed.models : [];
+      for (const entry of models) {
+         if (!entry || typeof entry !== 'object') continue;
+         const item = entry as Record<string, unknown>;
+         if (item.slug !== model) continue;
+         const levels = item.supported_reasoning_levels;
+         return Array.isArray(levels) ? lowestOfLevels(levels.filter((l): l is string => typeof l === 'string')) : null;
+      }
+   } catch {
+      // Unreadable catalog: no override.
+   }
+   return null;
 }
 
 function listedModels(body: string): RuntimeModel[] {

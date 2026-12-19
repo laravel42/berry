@@ -29,7 +29,10 @@ const MAX_FILE_BYTES = 2 * 1024 * 1024;
  * conversation for every step after it; a page is whole lines up to this, and
  * the result says where to go on from.
  */
-export const PAGE_BYTES = 20 * 1024;
+// 12 KB, about 3k tokens: every page stays in the conversation and is resent
+// on every later step, so a smaller page keeps a long run's steps short. A
+// file read whole is better read by range (fromLine, toLine).
+export const PAGE_BYTES = 12 * 1024;
 
 /** Never listed: not source, and enough to swamp the listing on their own. */
 const SKIPPED = ['.git', 'node_modules', '.next', 'dist', 'build', 'coverage', '.pnpm-store'];

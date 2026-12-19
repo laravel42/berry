@@ -27,6 +27,7 @@ import { parseContract } from '../organization/contract.ts';
 import { catalogRole } from '../organization/catalog.ts';
 import type { RoleKey } from '../organization/contract.ts';
 import type { Tier } from '../agents/model-tiers.ts';
+import { COMPACT_THRESHOLD_TOKENS } from '../agents/runtime/adapter-tuning.ts';
 import { invokedSkillNames, requiredSkillsContract } from '../skills/invoke.ts';
 import { findAiRuntime, type AiRuntimeId } from './ai-runtime-catalog.ts';
 import type { RuntimeCredential } from '../agents/runtime/adapters/types.ts';
@@ -385,7 +386,7 @@ export class EnvelopeBuilder {
 
       const base = {
          runId: task.runId,
-         ...(runtime ? { runtime } : {}),
+         ...(runtime ? { runtime: { ...runtime, tuning: await this.#tuning(task.workspaceId, tier) } } : {}),
          sessionKey,
          runtimeSessionId: runtimeSessionIdFor(sessionKey),
          agent: {
@@ -618,6 +619,30 @@ export class EnvelopeBuilder {
          repository: (row.repository as string) ?? '',
          requestId: (row.request_id as string | null) ?? '',
          traceParent: (row.traceparent as string | null) ?? '',
+      };
+   }
+
+   /**
+    * The per-run tuning every runtime maps onto its own settings: a compaction
+    * threshold, and the tier's saved reasoning level when it names one (null
+    * means "lowest the model offers", which each adapter reads from its own
+    * catalogue).
+    */
+   async #tuning(workspaceId: string, tier: Tier | null): Promise<{ compactThresholdTokens: number; reasoning: string | null }> {
+      const [row] = await this.#deps.sql<Array<{ settings: unknown }>>`
+         SELECT settings FROM workspaces WHERE id = ${workspaceId}`;
+      const settings = row?.settings;
+      const overrides =
+         settings && typeof settings === 'object' && !Array.isArray(settings)
+            ? (settings as Record<string, unknown>).tierReasoning
+            : null;
+      const reasoning =
+         tier && overrides && typeof overrides === 'object' && !Array.isArray(overrides)
+            ? (overrides as Record<string, unknown>)[tier]
+            : null;
+      return {
+         compactThresholdTokens: COMPACT_THRESHOLD_TOKENS,
+         reasoning: typeof reasoning === 'string' && reasoning !== '' ? reasoning : null,
       };
    }
 

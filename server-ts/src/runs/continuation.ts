@@ -408,7 +408,12 @@ export function recoveryInstructions(input: {
       // Not "one command at a time": every step is a full model round, and on
       // 2026-12-19 most of a run went on steps that each read one thing.
       `First see what is already there (git status and the files); check several things in one step where you can. ${SNAPSHOT_HISTORY} ` +
-      `${RECONCILE} Then do only what is still missing.`;
+      `${RECONCILE} Then do only what is still missing. ` +
+      // On 2026-12-19 a restart whose earlier attempt had finished spent its
+      // whole run re-reading the repository to learn what its record said.
+      'If the earlier attempt says the work is done, believe the record rather than rebuilding it: in one step check ' +
+      'git status, `git diff --stat "$BERRY_BASE_COMMIT"` and the tests for the files it changed, fix what fails, and finish. ' +
+      'Read a file only to change it or because a check failed in it.';
    const prior = input.prior?.trim() ?? '';
    if (!prior || prior.startsWith(leadStart)) return lead;
    const room = 20_000 - lead.length - 2;
