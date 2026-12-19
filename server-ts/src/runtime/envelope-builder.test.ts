@@ -100,11 +100,17 @@ describe('envelope builder', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is n
 
    before(async () => {
       sql = openDatabase({ url: url! });
-      fixture = await seedFixture(sql, 'envelope');
+      fixture = await seedFixture(sql, 'envelope', { aiRuntime: false });
       // Every run is admitted on a provider the workspace connected.
       await sql`
          INSERT INTO ai_runtime_connections (id, workspace_id, user_id, runtime_key, auth_method, status)
          VALUES (${randomUUID()}, ${fixture.workspaceId}, ${fixture.userId}, 'claude', 'workstation', 'connected')`;
+      // A completion takes its runtime from the agent's tier, so the tiers place it.
+      await sql`
+         INSERT INTO workspace_tier_models (workspace_id, berry_max, berry_xhigh, berry_high, berry_mid, berry_low)
+         VALUES (${fixture.workspaceId}, ARRAY['claude/default'], ARRAY['claude/default'], ARRAY['claude/default'],
+                 ARRAY['claude/default'], ARRAY['claude/default'])
+         ON CONFLICT (workspace_id) DO NOTHING`;
       builder = new EnvelopeBuilder({
          sql, publicUrl: 'https://berry.test', defaultModel: 'default-model', memory: nullRunMemory(), sealer: null,
          github: (token) => new GitHubClient({ token }),
@@ -297,9 +303,10 @@ describe('envelope builder', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is n
             const { envelope, delivery } = await withRepository.build({ task, dispatch: null, token: 'berry_task_x' });
             assert.equal(envelope.repo?.readOnly, true);
             assert.equal(delivery, null);
-            assert.match(envelope.task.prompt, /checked out in your workspace to read, not to change/);
-            assert.match(envelope.task.prompt, /browse_repository/);
-            assert.doesNotMatch(envelope.task.prompt, /opens a pull request; you never push yourself/);
+            // The repository contract is fixed policy: it ends the system prompt, not the task message.
+            assert.match(envelope.agent.instructions, /checked out in your workspace to read, not to change/);
+            assert.match(envelope.agent.instructions, /browse_repository/);
+            assert.doesNotMatch(envelope.agent.instructions, /opens a pull request; you never push yourself/);
          } finally {
             await sql`UPDATE agents SET permissions = ${sql.array(['read_repository', 'create_branches', 'open_pull_requests'])} WHERE id = ${f.agentId}`;
          }
@@ -340,8 +347,8 @@ describe('envelope builder', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is n
             const { envelope, delivery } = await withRepository.build({ task, dispatch: null, token: 'berry_task_x' });
             assert.equal(envelope.repo, null);
             assert.equal(delivery, null);
-            assert.match(envelope.task.prompt, /no commits yet/);
-            assert.doesNotMatch(envelope.task.prompt, /checked out in your workspace/);
+            assert.match(envelope.agent.instructions, /no commits yet/);
+            assert.doesNotMatch(envelope.agent.instructions, /checked out in your workspace/);
             assert.deepEqual(written, []);
          } finally {
             await sql`UPDATE agents SET permissions = ${sql.array(['read_repository', 'create_branches', 'open_pull_requests'])} WHERE id = ${f.agentId}`;

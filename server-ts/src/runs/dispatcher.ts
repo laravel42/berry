@@ -118,6 +118,8 @@ export interface DispatcherOptions {
     * is awaited, so lease expiry alone cannot detect a dead stream.
     */
    silentMs?: number;
+   /** How long stop() waits for detached runs to settle. Tests whose runs never settle shorten it. */
+   detachGraceMs?: number;
    /**
     * The workspaces this dispatcher serves. Omitted — what a deployment does —
     * means every run in the database.
@@ -148,6 +150,7 @@ export class Dispatcher {
    readonly #leaseMs: number;
    readonly #heartbeatMs: number;
    readonly #silentMs: number;
+   readonly #detachGraceMs: number;
    /** The workspaces this dispatcher serves, or null for all of them. */
    readonly #workspaceIds: readonly string[] | null;
    /** AI runtimes this dispatcher may claim, or null when it claims every run. */
@@ -183,6 +186,7 @@ export class Dispatcher {
       this.#leaseMs = options.leaseMs ?? LEASE_MS;
       this.#heartbeatMs = options.heartbeatMs ?? HEARTBEAT_MS;
       this.#silentMs = options.silentMs ?? SILENT_MS;
+      this.#detachGraceMs = options.detachGraceMs ?? DETACH_GRACE_MS;
       this.#workspaceIds =
          options.workspaceIds && options.workspaceIds.length > 0
             ? [...options.workspaceIds]
@@ -260,7 +264,7 @@ export class Dispatcher {
       await Promise.race([
          Promise.allSettled([...this.#settled.values()]),
          new Promise((resolve) => {
-            timer = setTimeout(resolve, DETACH_GRACE_MS);
+            timer = setTimeout(resolve, this.#detachGraceMs);
             timer.unref?.();
          }),
       ]);
@@ -375,7 +379,13 @@ export class Dispatcher {
          // Nonblocking and shared across all dispatcher processes. The claim
          // query is a separate statement so READ COMMITTED sees the previous
          // owner's committed leases rather than a snapshot from before locking.
-         const [lock] = await tx`SELECT pg_try_advisory_xact_lock(hashtextextended('berry:runs:dispatch-capacity', 0)) AS acquired`;
+         // One claimer at a time per scope. A dispatcher confined to some
+         // workspaces (tests, which share one database and run side by side)
+         // locks only those: capacity is counted per agent and runtime, which
+         // belong to one workspace, and a shared key made a confined claim
+         // come back empty whenever another file's dispatcher was claiming.
+         const scope = this.#workspaceIds ? `berry:runs:dispatch-capacity:${[...this.#workspaceIds].sort().join(',')}` : 'berry:runs:dispatch-capacity';
+         const [lock] = await tx`SELECT pg_try_advisory_xact_lock(hashtextextended(${scope}, 0)) AS acquired`;
          if (lock?.acquired !== true) return [];
          const rows = await tx`
             WITH runtime_busy AS (
@@ -641,7 +651,12 @@ export class Dispatcher {
          const [run] = await tx`
             SELECT id, issue_id, board_id, workspace_id, status FROM runs
              WHERE id = ${runId} AND status IN ('queued', 'running')
-               AND (${owned} OR dispatch_lease_until < now())
+               -- Silent past the window counts as gone even under a fresh
+               -- lease: a process that renews a lease but writes nothing is
+               -- the case sweep() looks for, and refusing it here meant such
+               -- a run was never reaped.
+               AND (${owned} OR dispatch_lease_until < now()
+                    OR COALESCE(last_event_at, started_at) < now() - ${`${this.#silentMs} milliseconds`}::interval)
              FOR UPDATE`;
          // Someone else swept it, or it finished between the select and here.
          if (!run) return false;

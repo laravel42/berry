@@ -33,30 +33,32 @@ async function tempDir(): Promise<string> {
    return directory;
 }
 
+// One database for both checks: creating one (initdb under WASM) is the
+// expensive part, and this file set the length of the whole suite.
 describe('embedded PGlite', () => {
-   test('a second open of the same directory is refused while the first is alive', async () => {
-      const directory = await tempDir();
-      const first = await startEmbeddedDatabase(directory);
-      await assert.rejects(startEmbeddedDatabase(directory), /in use by process/);
-      await first.close();
-      const second = await startEmbeddedDatabase(directory);
-      await second.close();
-   });
-
    test(
-      'migrations apply, and a comment, a session lookup, and SKIP LOCKED succeed',
+      'migrations apply, and a comment, a session lookup, and SKIP LOCKED succeed; a second open is refused while the first is alive',
       { timeout: 300_000 },
       async () => {
          const directory = await tempDir();
          const embedded = await startEmbeddedDatabase(directory);
          const sql = openDatabase({ url: embedded.url, max: 1 });
          try {
+            await assert.rejects(startEmbeddedDatabase(directory), /in use by process/);
             await apply(sql, quiet);
             await proof(sql, embedded.url);
-            await apply(sql, quiet);
          } finally {
             await closeDatabase(sql);
             await embedded.close();
+         }
+         // Reopened once the first has closed, and the migrations are current.
+         const again = await startEmbeddedDatabase(directory);
+         const reopened = openDatabase({ url: again.url, max: 1 });
+         try {
+            await apply(reopened, quiet);
+         } finally {
+            await closeDatabase(reopened);
+            await again.close();
          }
       }
    );

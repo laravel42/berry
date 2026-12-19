@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
    runtimeControlResponseSchema,
@@ -6,8 +8,14 @@ import {
    type RuntimeControlResponse,
    type TaskEnvelope,
 } from './envelope.ts';
-import { isTerminal, LifecycleStreamError, lifecycleEventSchema, type LifecycleEvent } from './lifecycle.ts';
+import { LifecycleStreamError, lifecycleEventSchema, type LifecycleEvent } from './lifecycle.ts';
 import { RuntimeUnavailable } from './transport.ts';
+import { resumeDetached, startDetached, stopDetached } from './workstation-runs.ts';
+
+/** Where the workstation host keeps each session's workspace; the same rule host.ts reads. */
+function workstationWorkRoot(): string {
+   return (process.env.BERRY_WORKSTATION_WORK_ROOT ?? '').trim() || join(homedir(), '.berry', 'workstation');
+}
 
 const HOST = fileURLToPath(new URL('../agents/runtime/workstation/host.ts', import.meta.url));
 
@@ -39,6 +47,14 @@ const INHERITED = new Set([
 export interface WorkstationKiro {
    control(request: RuntimeControlRequest, signal?: AbortSignal): Promise<RuntimeControlResponse>;
    invoke(envelope: TaskEnvelope, signal: AbortSignal): AsyncIterable<LifecycleEvent>;
+   /**
+    * The rest of a run another server process started, after its first
+    * `after` frames (workstation-runs.ts). Throws RunNotResumable when the
+    * process is gone without finishing.
+    */
+   resume(runId: string, after: number, signal: AbortSignal): AsyncIterable<LifecycleEvent>;
+   /** Stops a run's process, whichever server process started it. */
+   stop(runId: string): Promise<void>;
 }
 
 export interface WorkstationKiroOptions {
@@ -78,7 +94,18 @@ export function workstationKiro(options: WorkstationKiroOptions = {}): Workstati
          const body = callbackUrl
             ? { ...envelope, berry: { ...envelope.berry, apiUrl: callbackUrl } }
             : envelope;
-         yield* stream(command, args, body, signal);
+         // Detached, events in a file: a server restart lets go of the run
+         // instead of killing it (workstation-runs.ts).
+         // The host's workspace for this session (workstation/host.ts): what a
+         // run leaves running there is stopped with the run.
+         const workspace = envelope.runtimeSessionId ? join(workstationWorkRoot(), envelope.runtimeSessionId) : undefined;
+         yield* startDetached(envelope.runId, { command, args, env: inheritedEnv(), body, parse: parseEvent, ...(workspace ? { workspace } : {}) }, signal);
+      },
+      resume(runId, after, signal) {
+         return resumeDetached(runId, after, parseEvent, signal);
+      },
+      stop(runId) {
+         return stopDetached(runId);
       },
    };
 }
@@ -121,51 +148,6 @@ function collect(command: string, args: string[], body: unknown, signal: AbortSi
    });
 }
 
-async function* stream(command: string, args: string[], body: unknown, signal: AbortSignal): AsyncGenerator<LifecycleEvent> {
-   const child = spawn(command, args, { env: inheritedEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
-   child.on('error', (error) => child.stdout.destroy(error));
-   const stop = () => child.kill('SIGTERM');
-   signal.addEventListener('abort', stop, { once: true });
-   child.stdin.end(JSON.stringify(body));
-   const stderr: Buffer[] = [];
-   child.stderr.on('data', (chunk: Buffer) => stderr.push(chunk));
-   let buffer = '';
-   let failed = false;
-   let terminal = false;
-   const give = (line: string): LifecycleEvent => {
-      const event = parseEvent(line);
-      if (isTerminal(event)) terminal = true;
-      return event;
-   };
-   try {
-      for await (const chunk of child.stdout) {
-         buffer += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
-         let newline = buffer.indexOf('\n');
-         while (newline !== -1) {
-            const line = buffer.slice(0, newline).trim();
-            buffer = buffer.slice(newline + 1);
-            if (line) yield give(line);
-            newline = buffer.indexOf('\n');
-         }
-      }
-      const rest = buffer.trim();
-      if (rest) yield give(rest);
-   } catch (error) {
-      failed = true;
-      child.kill('SIGTERM');
-      throw error;
-   } finally {
-      signal.removeEventListener('abort', stop);
-      if (!failed) {
-         const code = await exited(child);
-         if (signal.aborted) throw new RuntimeUnavailable('The workstation process was stopped.');
-         if (code !== 0 && !terminal) {
-            throw new RuntimeUnavailable(tail(stderr) || `The workstation process exited ${code ?? 'without a status'}.`);
-         }
-      }
-   }
-}
-
 function parseEvent(line: string): LifecycleEvent {
    let parsed: unknown;
    try {
@@ -180,11 +162,6 @@ function parseEvent(line: string): LifecycleEvent {
       throw new LifecycleStreamError(`The workstation process wrote a lifecycle event Berry could not read (${where}).`);
    }
    return event.data;
-}
-
-function exited(child: ReturnType<typeof spawn>): Promise<number | null> {
-   if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(child.exitCode);
-   return new Promise((resolve) => child.once('close', (code) => resolve(code)));
 }
 
 function tail(chunks: Buffer[]): string {

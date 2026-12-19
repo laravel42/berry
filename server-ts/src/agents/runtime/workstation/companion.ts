@@ -27,13 +27,15 @@ const token = settings.runtimeId === 'claude' ? CLAUDE_CLI_LOGIN : settings.runt
 const credential = { type: 'oauth' as const, token, accountId: null, accountName: null };
 let stopping = false;
 let active: AbortController | null = null;
-const stop = () => { stopping = true; active?.abort(); };
+/** Aborted on stop, so a claim the server is holding open does not hold the bridge for up to 7 s. */
+const stopped = new AbortController();
+const stop = () => { stopping = true; stopped.abort(); active?.abort(); };
 process.on('SIGTERM', stop);
 process.on('SIGINT', stop);
-async function post(path: string, body: unknown) {
+async function post(path: string, body: unknown, cancel?: AbortSignal) {
    const response = await fetch(origin.origin + '/api/v1/companion' + path, {
       method: 'POST', headers: { authorization: `Bearer ${settings.pat}`, 'content-type': 'application/json', ...(path === '/connect' ? { 'Idempotency-Key': randomUUID() } : {}) },
-      body: JSON.stringify(body), redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(10_000),
+      body: JSON.stringify(body), redirect: 'error', credentials: 'omit', signal: cancel ? AbortSignal.any([AbortSignal.timeout(10_000), cancel]) : AbortSignal.timeout(10_000),
    });
    if (!response.ok) throw new Error('Companion request refused. Reconnect the companion.');
    return response.json() as Promise<unknown>;
@@ -41,11 +43,22 @@ async function post(path: string, body: unknown) {
 const status = await adapter.connectionStatus(credential);
 if (status.status !== 'connected') throw new Error('Sign in with the official subscription CLI before starting the bridge.');
 await post('/connect', { id: settings.id, workspaceId: settings.workspaceId, runtimeId: settings.runtimeId, models: await adapter.discoverModels(credential), accountId: status.accountId, accountName: status.accountName });
+/** A positive whole number of milliseconds from the environment, or the default. Tests shorten these. */
+const envMs = (name: string, fallback: number): number => {
+   const value = Number(process.env[name]);
+   return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+};
 /** How long an idle bridge waits between claims. */
-const CLAIM_POLL_MS = 1_000;
+const CLAIM_POLL_MS = envMs('BERRY_COMPANION_POLL_MS', 1_000);
+/** How often a running claim beats, which is also how soon it hears of a cancel. */
+const HEARTBEAT_MS = envMs('BERRY_COMPANION_HEARTBEAT_MS', 5_000);
 const claimSchema = z.object({ run: z.object({ runId: z.uuid(), claim: z.uuid(), folder: z.string(), leaseMs: z.number(), envelope: taskEnvelopeSchema }).nullable() });
 while (!stopping) {
-   const { run } = claimSchema.parse(await post('/claim', { id: settings.id, folders: settings.folders }));
+   // A claim cut short by a stop claimed nothing this bridge will run; a run
+   // the server handed out just then waits out its lease and is swept.
+   const claimed = await post('/claim', { id: settings.id, folders: settings.folders }, stopped.signal)
+      .catch((error: unknown) => { if (stopping) return { run: null }; throw error; });
+   const { run } = claimSchema.parse(claimed);
    if (stopping) {
       if (run) await post(`/${run.runId}/events`, { claim: run.claim, sequence: 0, event: { type: 'task.failed', failure: { code: 'COMPANION_STOPPED', message: 'The person stopped the workstation bridge.', retryable: false } } });
       break;
@@ -70,7 +83,7 @@ while (!stopping) {
          if (result.cancel) controller.abort();
          else lastBeat = Date.now();
       }).catch(() => { if (Date.now() - lastBeat > 30_000) controller.abort(); }).finally(() => { beating = false; });
-   }, 5000);
+   }, HEARTBEAT_MS);
    let sequence = 0;
    let writes = Promise.resolve();
    const send = (event: LifecycleEvent) => {

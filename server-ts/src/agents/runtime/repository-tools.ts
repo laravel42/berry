@@ -88,12 +88,15 @@ export function repositoryTools(session: () => Promise<ExecutionSession>): Tool[
       description:
          "Read one file from this task's repository checkout, by its path from the repository root. " +
          `A call returns whole lines up to ${PAGE_BYTES / 1024} KB; a longer file returns nextFromLine, to pass as fromLine for the next part. ` +
+         'Give fromLine and toLine to read just those lines, instead of a shell command. ' +
          'Read-only. For files saved on the task itself, use read_file.',
       inputSchema: z.object({
          path: z.string().describe('The file, relative to the repository root, e.g. src/app/page.tsx'),
          fromLine: z.number().int().min(1).optional().describe('The first line to return, from 1. Defaults to 1.'),
+         // Agents asked for it before it existed: a range is what reading code wants.
+         toLine: z.number().int().min(1).optional().describe('The last line to return. Defaults to as much as fits.'),
       }),
-      callback: async ({ path, fromLine }, context?: ToolContext) => {
+      callback: async ({ path, fromLine, toLine }, context?: ToolContext) => {
          const directory = workdir(context);
          if (!directory) return { path, found: false, error: NO_CHECKOUT };
          const relative = insideCheckout(path);
@@ -101,7 +104,7 @@ export function repositoryTools(session: () => Promise<ExecutionSession>): Tool[
          try {
             const bytes = await getBytes(await session(), relative, { maxBytes: MAX_FILE_BYTES, cwd: directory });
             if (!bytes) return { path: relative, found: false };
-            return { path: relative, found: true, sizeBytes: bytes.byteLength, ...page(Buffer.from(bytes).toString('utf8'), fromLine ?? 1) };
+            return { path: relative, found: true, sizeBytes: bytes.byteLength, ...page(Buffer.from(bytes).toString('utf8'), fromLine ?? 1, toLine) };
          } catch (error) {
             if (error instanceof FileTooLarge) {
                return { path: relative, found: true, error: `the file is ${error.sizeBytes} bytes; only files up to ${MAX_FILE_BYTES} can be read` };
@@ -119,7 +122,7 @@ export function repositoryTools(session: () => Promise<ExecutionSession>): Tool[
  * Whole lines of a file from `fromLine`, up to `PAGE_BYTES`. A single line
  * longer than that (minified code) is cut, and the next page starts after it.
  */
-export function page(text: string, fromLine: number): {
+export function page(text: string, fromLine: number, lastLine?: number): {
    content: string;
    lines: number;
    fromLine: number;
@@ -131,10 +134,12 @@ export function page(text: string, fromLine: number): {
    if (lines.length > 1 && lines.at(-1) === '') lines.pop();
    const total = lines.length;
    const start = Math.min(Math.max(1, fromLine), Math.max(1, total));
+   // The range asked for, or the file; a page never passes either.
+   const end = lastLine === undefined ? total : Math.min(total, Math.max(start, lastLine));
    const kept: string[] = [];
    let used = 0;
    let index = start - 1;
-   while (index < total) {
+   while (index < end) {
       const line = lines[index]!;
       const cost = Buffer.byteLength(line, 'utf8') + 1;
       if (used + cost > PAGE_BYTES) {
@@ -151,7 +156,8 @@ export function page(text: string, fromLine: number): {
    const toLine = start + kept.length - 1;
    const whole = start === 1 && index >= total;
    const content = kept.join('\n') + (whole && text.endsWith('\n') ? '\n' : '');
-   if (index >= total) return { content, lines: total, fromLine: start, toLine };
+   // Everything asked for fitted: no next part to offer, even when the file goes on.
+   if (index >= end) return { content, lines: total, fromLine: start, toLine };
    return {
       content,
       lines: total,

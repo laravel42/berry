@@ -657,8 +657,26 @@ function promptFor(input: AgentProcessRun): string {
       .map((message) => `${message.role}: ${message.text}`)
       .join('\n');
    const restored = transcript === '' ? '' : `Conversation restored by Berry before this turn:\n${transcript}\n\n`;
-   return `${restored}${input.envelope.agent.instructions}\n\n${input.envelope.task.prompt}${runtimeTurnNoteFor(input.envelope, 'berry__list_run_tools')}`;
+   const vibe = input.tools.length > 0 ? VIBE_TOOL_NOTE : '';
+   return `${restored}${input.envelope.agent.instructions}\n\n${input.envelope.task.prompt}${runtimeTurnNoteFor(input.envelope, 'berry__list_run_tools')}${vibe}`;
 }
+
+/**
+ * How Berry's tools work inside Vibe. Every step is a full model round
+ * (on 2026-12-19 a ten-minute run spent eight of them deciding 144 steps that
+ * each read or ran one thing), Vibe's own tools are off, and a long command
+ * answers with a job id (command-jobs.ts). Said here so the agent does not
+ * find each of these out by failing.
+ */
+export const VIBE_TOOL_NOTE =
+   '\nBerry tools on Vibe\n' +
+   "Berry's tools are `tools.mcp_berry.<name>` inside run_typescript, for example `tools.mcp_berry.run_command`. " +
+   "Vibe's own file, shell, process and sub-agent tools are switched off; use Berry's. " +
+   'Each step costs a full model round, so do independent work in one program: read several files, or run several ' +
+   'quick commands, with `await Promise.all([...])`, and look at all the results before the next step. ' +
+   'read_repository_file takes fromLine and toLine to read just a range. ' +
+   'A command that runs longer than about 45 seconds answers with a jobId while it goes on; collect it with ' +
+   '`tools.mcp_berry.wait_for_command({ jobId })`, and never sleep to wait for it.\n';
 
 function tomlString(value: string): string {
    return `"${value.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;

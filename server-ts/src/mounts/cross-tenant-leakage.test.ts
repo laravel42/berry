@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 // Feature: auth-and-tenant-isolation, cross-tenant leakage tests (task 6.5).
 //
 // The four security guarantees, asserted against a hand-built two-workspace

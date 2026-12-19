@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { chmod, readdir, readFile, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { connect as netConnect, createServer, type Server, type Socket } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,11 +20,23 @@ import { RuntimeAdapterError } from './types.ts';
 const DEFAULT_CONNECT_TIMEOUT_MS = 90_000;
 const BRIDGE_LOG_POLL_MS = 500;
 
+/**
+ * A bridge beside this module: the `.ts` source when Berry runs from its
+ * sources, the `.mjs` esbuild wrote when this module is inside a bundle (the
+ * VS Code companion's dist/, where only `<name>.mjs` exists).
+ */
+function bridgeFile(name: string): string {
+   const source = fileURLToPath(new URL(`./${name}.ts`, import.meta.url));
+   if (existsSync(source)) return source;
+   const bundled = fileURLToPath(new URL(`./${name}.mjs`, import.meta.url));
+   return existsSync(bundled) ? bundled : source;
+}
+
 const BRIDGES = {
    /** One JSON-RPC message per line: Kiro, Kimi, Grok, Qoder, Mistral Vibe. */
-   line: fileURLToPath(new URL('./kiro-mcp-bridge.ts', import.meta.url)),
+   line: bridgeFile('kiro-mcp-bridge'),
    /** Lines or Content-Length frames: Claude Code, Codex, Cursor. */
-   framed: fileURLToPath(new URL('./claude-mcp-bridge.ts', import.meta.url)),
+   framed: bridgeFile('claude-mcp-bridge'),
 } as const;
 
 export type BridgeKind = keyof typeof BRIDGES;

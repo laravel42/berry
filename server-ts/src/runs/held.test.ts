@@ -31,7 +31,7 @@ describe('a task held by a failure that repeats', { skip: url ? false : 'BERRY_T
    before(async () => {
       sql = openDatabase({ url: url! });
       ledger = new RunLedger({ sql });
-      fixture = await seedFixture(sql, 'held');
+      fixture = await seedFixture(sql, 'held', { aiRuntime: false });
       // Admitting a run needs an AI provider connected for the workspace.
       await sql`
          INSERT INTO ai_runtime_connections (id, workspace_id, user_id, runtime_key, auth_method, status)

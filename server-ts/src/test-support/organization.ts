@@ -10,7 +10,10 @@ import { addRole, ensureOrganizationAgents } from '../organization/provision.ts'
  */
 export async function provisionFullOrganization(q: Queryable, workspaceId: string): Promise<void> {
    await ensureOrganizationAgents(q, workspaceId);
-   for (const role of CATALOG) {
-      if (!isCoreRole(role.id)) await addRole(q, workspaceId, role.id);
+   // Eight at a time: each role is its own rows, and one by one this took
+   // about two seconds per workspace, the bulk of several suites.
+   const specialists = CATALOG.filter((role) => !isCoreRole(role.id));
+   for (let start = 0; start < specialists.length; start += 8) {
+      await Promise.all(specialists.slice(start, start + 8).map((role) => addRole(q, workspaceId, role.id)));
    }
 }

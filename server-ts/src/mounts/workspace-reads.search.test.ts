@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 // Global search over the new result types, against a two-workspace world.
 //
 // W1 has members U1 (the caller) and U3; W2 has member U2 only. Each workspace

@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
@@ -62,21 +63,23 @@ describe('agents', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not set' },
       // Migration 091 seeds a guide into every new workspace; this test is about
       // paging, so it pages the orchestrator and its own agents only.
       await sql`DELETE FROM agents WHERE workspace_id = ${workspaceId} AND system_role = 'guide'`;
-      for (const name of ['delta', 'alpha', 'charlie', 'bravo']) {
+      // Capitalised like the Orchestrator, so byte order (`C`, what ROUTING.md
+      // asks for) and a locale's case-insensitive order agree on the answer.
+      for (const name of ['Delta', 'Alpha', 'Charlie', 'Bravo']) {
          await agents.create({ workspaceId, name });
       }
 
       const first = await agents.list(workspaceId, '', null, 2);
       assert.deepEqual(
          first.map((agent) => agent.name),
-         ['Orchestrator', 'alpha']
+         ['Alpha', 'Bravo']
       );
 
       const last = first.at(-1)!;
       const second = await agents.list(workspaceId, '', { name: last.name, id: last.id }, 10);
       assert.deepEqual(
          second.map((agent) => agent.name),
-         ['bravo', 'charlie', 'delta']
+         ['Charlie', 'Delta', 'Orchestrator']
       );
       // No overlap and no gap: the cursor is (name, id), so two agents sharing
       // a name still page in a stable order.

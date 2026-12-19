@@ -18,12 +18,18 @@ export function bridgeLogPath(socketPath: string): string {
 
 const RETRYABLE = new Set(['ENOENT', 'ECONNREFUSED', 'EAGAIN', 'ECONNRESET']);
 
+/** 20 by default (3 s); BERRY_BRIDGE_CONNECT_ATTEMPTS shortens it where a test expects the host to be absent. */
+function connectAttempts(): number {
+   const value = Number(process.env.BERRY_BRIDGE_CONNECT_ATTEMPTS);
+   return Number.isSafeInteger(value) && value > 0 ? value : 20;
+}
+
 /**
  * Connects to the tool host, retrying for a few seconds while the socket is
  * not there yet or refuses: a CLI may start its MCP servers before or while
  * Berry's host comes up, and a transient refusal must not cost the run.
  */
-export async function connectToHost(socketPath: string, attempts = 20, delayMs = 150): Promise<Socket> {
+export async function connectToHost(socketPath: string, attempts = connectAttempts(), delayMs = 150): Promise<Socket> {
    let last: unknown = null;
    for (let attempt = 0; attempt < attempts; attempt += 1) {
       try {

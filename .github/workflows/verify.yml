@@ -37,6 +37,10 @@ jobs:
          BERRY_TEST_DATABASE_URL: postgres://berry:berry_ci_only@127.0.0.1:5432/berry_test
       steps:
          - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+           with:
+              # A pull request runs only the tests its changes reach, found
+              # from the diff against the base branch (server-ts/scripts/test.ts).
+              fetch-depth: 0
          - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
            with:
               node-version: 22
@@ -46,7 +50,20 @@ jobs:
          - run: bun install --frozen-lockfile --ignore-scripts
          - run: bun run db:migrate
          - run: bun run typecheck:server
-         - run: bun run test:server
+         # Node's compile cache, kept between runs: about 40% of the suite's
+         # CPU is compiling the same modules in every test process.
+         - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+           with:
+              path: server-ts/node_modules/.cache/node-compile
+              key: node-compile-${{ runner.os }}-node22-${{ github.sha }}
+              restore-keys: node-compile-${{ runner.os }}-node22-
+         # The companion test runs the VS Code companion's bundled worker.
+         - run: node build-runtime.mjs
+           working-directory: apps/vscode
+         - if: github.event_name == 'pull_request'
+           run: bun run test:server --changed=origin/${{ github.base_ref }}
+         - if: github.event_name != 'pull_request'
+           run: bun run test:server
          - run: bun run test:plugin-sdk && bun run typecheck:plugin-sdk
          - run: bun run check:models
          - run: python3 scripts/check-locale-catalogues.py

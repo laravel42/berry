@@ -20,9 +20,13 @@ function socketPath(): string {
 }
 
 /** Runs a bridge, writes one initialize request, and returns its first reply line (or exit). */
-function ask(bridge: string, socket: string): Promise<{ reply: string | null; code: number | null }> {
+function ask(bridge: string, socket: string, attempts?: number): Promise<{ reply: string | null; code: number | null }> {
    return new Promise((resolve) => {
-      const child = spawn(process.execPath, ['--experimental-strip-types', bridge, socket], { stdio: ['pipe', 'pipe', 'pipe'] });
+      const child = spawn(process.execPath, ['--experimental-strip-types', bridge, socket], {
+         stdio: ['pipe', 'pipe', 'pipe'],
+         // A test of a socket nobody serves gives up after a few tries, not twenty.
+         env: attempts ? { ...process.env, BERRY_BRIDGE_CONNECT_ATTEMPTS: String(attempts) } : process.env,
+      });
       let out = '';
       let settled = false;
       const finish = (value: { reply: string | null; code: number | null }) => {
@@ -64,7 +68,7 @@ describe('MCP bridges', () => {
       it(`${label}: leaves the reason next to a socket it cannot reach`, async () => {
          const path = socketPath();
          try {
-            const { code } = await ask(bridge, path);
+            const { code } = await ask(bridge, path, 2);
             assert.equal(code, 1);
             const log = await readFile(bridgeLogPath(path), 'utf8');
             assert.match(log, /could not reach Berry's tool host/);

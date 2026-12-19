@@ -1,9 +1,11 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
 
 import { closeDatabase, openDatabase, type Sql } from '../db/pool.ts';
 import { ProjectRepository } from './projects.ts';
+import { deleteWorkspaceAgents } from '../test-support/protected-agents.ts';
 
 const url = process.env.BERRY_TEST_DATABASE_URL;
 
@@ -38,11 +40,22 @@ describe(
 
       after(async () => {
          if (!sql) return;
-         await sql`DELETE FROM projects WHERE workspace_id = ${fixture.workspaceId}`;
-         await sql`DELETE FROM workspace_memberships WHERE workspace_id = ${fixture.workspaceId}`;
-         await sql`DELETE FROM workspaces WHERE id = ${fixture.workspaceId}`;
-         await sql`DELETE FROM users WHERE id = ${fixture.userId}`;
-         await closeDatabase(sql);
+         // Closed whatever the cleanup does: a cleanup that threw left the
+         // pool open, and the file never exited (2026-12-19).
+         try {
+            await sql`DELETE FROM projects WHERE workspace_id = ${fixture.workspaceId}`;
+            // A workspace is created with its Orchestrator agent and a board,
+            // which refuse its delete while they exist (test-fixture.ts).
+            await sql`DELETE FROM outbox_events WHERE workspace_id = ${fixture.workspaceId}`;
+            await deleteWorkspaceAgents(sql, [fixture.workspaceId]);
+            await sql`DELETE FROM agent_runtimes WHERE workspace_id = ${fixture.workspaceId}`;
+            await sql`DELETE FROM boards WHERE workspace_id = ${fixture.workspaceId}`;
+            await sql`DELETE FROM workspace_memberships WHERE workspace_id = ${fixture.workspaceId}`;
+            await sql`DELETE FROM workspaces WHERE id = ${fixture.workspaceId}`;
+            await sql`DELETE FROM users WHERE id = ${fixture.userId}`;
+         } finally {
+            await closeDatabase(sql);
+         }
       });
 
       test('create stores a nested GitLab path and serializes gitlabRepo', async () => {

@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 // Cross-tenant leakage for the plugin admin mount and the public API, in the
 // shape of cross-tenant-leakage.test.ts: U1 owns W1, W2 belongs to someone
 // else and has a plugin installed. Nothing of W2 is readable or writable by U1.

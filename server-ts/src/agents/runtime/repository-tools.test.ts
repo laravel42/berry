@@ -159,3 +159,13 @@ test('a long file is read a page of whole lines at a time, with where to go on f
    const minified = page('y'.repeat(100_000), 1);
    assert.ok(Buffer.byteLength(minified.content) <= PAGE_BYTES);
 });
+
+test('a line range returns just those lines, with no next part to offer', () => {
+   const text = Array.from({ length: 50 }, (_, i) => `line ${i + 1}`).join('\n') + '\n';
+   const range = page(text, 10, 12);
+   assert.equal(range.content, 'line 10\nline 11\nline 12');
+   assert.deepEqual([range.fromLine, range.toLine, range.lines, range.nextFromLine], [10, 12, 50, undefined]);
+   // An end past the file stops at the file's end; an end before the start reads the start line.
+   assert.equal(page(text, 49, 999).toLine, 50);
+   assert.equal(page(text, 20, 5).content, 'line 20');
+});

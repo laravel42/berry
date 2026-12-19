@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, before, beforeEach, describe, test } from 'node:test';
@@ -385,6 +386,11 @@ async function seed(sql: Sql, fixture: Record<string, string>): Promise<void> {
          RETURNING id`;
       fixture[key] = agent!.id as string;
    }
+
+   // Admitting a run needs an AI provider connected for the workspace (ADR-0019).
+   await sql`
+      INSERT INTO ai_runtime_connections (id, workspace_id, user_id, runtime_key, auth_method, status)
+      VALUES (${randomUUID()}, ${fixture.workspaceId}, ${fixture.userId}, 'claude', 'workstation', 'connected')`;
 }
 
 async function cleanup(sql: Sql, fixture: Record<string, string>): Promise<void> {
@@ -397,6 +403,7 @@ async function cleanup(sql: Sql, fixture: Record<string, string>): Promise<void>
    // agents refuse deletion — deliberately. Suspended here and only here, for
    // the fixture's own teardown.
    await deleteWorkspaceAgents(sql, [fixture.workspaceId]);
+   await sql`DELETE FROM ai_runtime_connections WHERE workspace_id = ${fixture.workspaceId}`;
    await sql`DELETE FROM boards WHERE workspace_id = ${fixture.workspaceId}`;
    await sql`DELETE FROM workspace_memberships WHERE workspace_id = ${fixture.workspaceId}`;
    await sql`DELETE FROM workspaces WHERE id = ${fixture.workspaceId}`;

@@ -405,7 +405,9 @@ export function recoveryInstructions(input: {
    const lead =
       `${leadStart} Do not start over. ` +
       saved +
-      `First see what is already there (git status and the files), one command at a time. ${SNAPSHOT_HISTORY} ` +
+      // Not "one command at a time": every step is a full model round, and on
+      // 2026-12-19 most of a run went on steps that each read one thing.
+      `First see what is already there (git status and the files); check several things in one step where you can. ${SNAPSHOT_HISTORY} ` +
       `${RECONCILE} Then do only what is still missing.`;
    const prior = input.prior?.trim() ?? '';
    if (!prior || prior.startsWith(leadStart)) return lead;

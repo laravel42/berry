@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
@@ -13,6 +14,13 @@ import { PluginRuntimeStore } from '../plugins/runtime-store.ts';
 import { pluginMounts } from './plugins.ts';
 
 const url = process.env.BERRY_TEST_DATABASE_URL;
+
+/**
+ * HELLO as a Connect-ready plugin. A bearer plugin outside the open catalog
+ * hosts is not available yet and cannot be installed (`PLUGIN_UNAVAILABLE`),
+ * so the install, config, surface and permission paths use this one.
+ */
+const OAUTH_HELLO = { ...HELLO, manifest: { ...HELLO.manifest, mcp: { ...HELLO.manifest.mcp, auth: 'oauth' } } };
 
 describe('/api/v1/plugins', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not set' }, () => {
    let sql: Sql;
@@ -99,13 +107,23 @@ describe('/api/v1/plugins', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is no
       assert.equal(list.nodes.length, 0);
    });
 
+   test('a plugin that is not available yet is refused', async () => {
+      const refused = await call('/installations', tokens.owner, {
+         method: 'POST', body: JSON.stringify({ package: HELLO, config: { greeting: 'hi' } }),
+      });
+      assert.equal(refused.status, 422);
+      assert.equal(((await refused.json()) as { error: { code: string } }).error.code, 'PLUGIN_UNAVAILABLE');
+      const list = (await (await call('/installations', tokens.owner)).json()) as { nodes: unknown[] };
+      assert.equal(list.nodes.length, 0);
+   });
+
    test('a member cannot install; an owner can, and sees the signing secret once', async () => {
       const denied = await call('/installations', tokens.member, {
-         method: 'POST', body: JSON.stringify({ package: HELLO, config: { greeting: 'hi' } }),
+         method: 'POST', body: JSON.stringify({ package: OAUTH_HELLO, config: { greeting: 'hi' } }),
       });
       assert.equal(denied.status, 403);
       const created = await call('/installations', tokens.owner, {
-         method: 'POST', body: JSON.stringify({ package: HELLO, config: { greeting: 'hi' } }),
+         method: 'POST', body: JSON.stringify({ package: OAUTH_HELLO, config: { greeting: 'hi' } }),
       });
       assert.equal(created.status, 201);
       assert.equal(created.headers.get('cache-control'), 'no-store');
@@ -113,7 +131,7 @@ describe('/api/v1/plugins', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is no
       assert.match(body.signingSecret, /^berry_whsec_/);
       installationId = body.installation.id;
       const again = await call('/installations', tokens.owner, {
-         method: 'POST', body: JSON.stringify({ package: HELLO, config: { greeting: 'hi' } }),
+         method: 'POST', body: JSON.stringify({ package: OAUTH_HELLO, config: { greeting: 'hi' } }),
       });
       assert.equal(again.status, 409);
    });
@@ -135,9 +153,8 @@ describe('/api/v1/plugins', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is no
       assert.ok(!text.includes('sk-secret-value'));
       const parsed = JSON.parse(text) as { secrets: { name: string; set: boolean }[]; mcpTools: { approved: boolean }[]; mcpAuth: string };
       assert.deepEqual(parsed.secrets, [{ name: 'API_KEY', title: 'API_KEY', description: '', set: true }]);
-      assert.equal(parsed.mcpAuth, 'bearer');
+      assert.equal(parsed.mcpAuth, 'oauth');
       assert.equal(parsed.mcpTools[0]?.approved, true);
-      assert.equal((await call(`/installations/${installationId}/oauth`, tokens.owner, { method: 'POST' })).status, 422);
    });
 
    test('a member launches a surface and the launch is logged', async () => {
@@ -181,7 +198,7 @@ describe('/api/v1/plugins', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is no
          const installed = await app.request(`/api/v1/plugins/${other.workspaceId}/installations`, {
             method: 'POST',
             headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-            body: JSON.stringify({ package: HELLO, config: { greeting: 'hi' } }),
+            body: JSON.stringify({ package: OAUTH_HELLO, config: { greeting: 'hi' } }),
          });
          assert.equal(installed.status, 201);
          const theirs = ((await installed.json()) as { installation: { id: string } }).installation.id;

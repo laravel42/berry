@@ -1003,7 +1003,11 @@ export class ReviewGate {
       // Merge before closing. A task marked done over an unmerged branch is a
       // lie in the direction that costs the most: the board says shipped and
       // main does not have it.
-      if (material.delivered?.pullRequest && material.repository) {
+      // A pull request with no repository to merge it in is not merged either:
+      // closing it used to rely on the issue update's open-pull-request check,
+      // which no longer applies to a write made as the requesting person.
+      if (material.delivered?.pullRequest) {
+         if (!material.repository) return false;
          const merge = await this.#merge(material, reviewerId);
          if (!merge) return false;
       }

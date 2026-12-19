@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 // The inbox mount, against a real database.
 //
 // Two things are asserted here. First, that a reader sees their own rows and

@@ -16,6 +16,7 @@ import { MistralAgentAdapter } from '../adapters/mistral.ts';
 import { QoderAgentAdapter } from '../adapters/qoder.ts';
 import { RuntimeAdapterRegistry } from '../adapters/registry.ts';
 import { runtimeControlRequestSchema, taskEnvelopeSchema } from '../../../runtime/envelope.ts';
+import { stopCommandsOnExit } from '../container/process-reaper.ts';
 
 /**
  * Kiro, Claude Code, Codex, Cursor, Kimi, Grok, Qoder, and Mistral Vibe on the machine the person is using.
@@ -29,6 +30,8 @@ import { runtimeControlRequestSchema, taskEnvelopeSchema } from '../../../runtim
  */
 
 const workRoot = (process.env.BERRY_WORKSTATION_WORK_ROOT ?? '').trim() || join(homedir(), '.berry', 'workstation');
+// The commands this run starts end with it, however it ends (process-reaper.ts).
+stopCommandsOnExit();
 await mkdir(workRoot, { recursive: true });
 
 const adapters = new RuntimeAdapterRegistry([

@@ -120,6 +120,10 @@ describe('files across the runs of one task', { skip: url ? false : 'BERRY_TEST_
       const [agent] = await sql`
          INSERT INTO agents (id, workspace_id, board_id, name, model_name) VALUES (${randomUUID()}, ${workspaceId}, ${boardId}, 'maker', 'm') RETURNING id`;
       agentId = agent!.id as string;
+      // Admitting a run needs an AI provider connected for the workspace (ADR-0019).
+      await sql`
+         INSERT INTO ai_runtime_connections (id, workspace_id, user_id, runtime_key, auth_method, status)
+         VALUES (${randomUUID()}, ${workspaceId}, ${userId}, 'claude', 'workstation', 'connected')`;
       issueId = randomUUID();
       await sql`
          INSERT INTO issues (id, board_id, number, title, status, priority, created_by, assignee_type, assignee_id)
@@ -133,6 +137,7 @@ describe('files across the runs of one task', { skip: url ? false : 'BERRY_TEST_
       await sql`UPDATE issues SET active_run_id = NULL WHERE id = ${issueId}`;
       await sql`DELETE FROM runs WHERE board_id = ${boardId}`;
       await sql`DELETE FROM issues WHERE id = ${issueId}`;
+      await sql`DELETE FROM ai_runtime_connections WHERE workspace_id = ${workspaceId}`;
       await closeDatabase(sql);
    });
 

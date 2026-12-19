@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
@@ -93,8 +94,8 @@ describe(
             headers: { authorization: `Bearer ${token}` },
          });
          assert.equal(response.status, 409);
-         const body = (await response.json()) as { code: string };
-         assert.equal(body.code, 'NOT_CONNECTED');
+         const body = (await response.json()) as { error: { code: string } };
+         assert.equal(body.error.code, 'NOT_CONNECTED');
       });
 
       test('a connected token lists membership projects', async () => {

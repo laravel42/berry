@@ -191,7 +191,12 @@ export function runCommandTool(scope: CommandToolScope): Tool {
          'Never install a browser or the playwright package, and never search the filesystem for either. ' +
          'Install a repository\'s dependencies once (`npm ci` when a lockfile is already committed, otherwise `npm install`, or that repository\'s package manager). ' +
          'Never `--package-lock-only` as that install, and never delete node_modules or install again because npm printed an audit, funding or deprecation notice. ' +
-         `A command is stopped after ${DEFAULT_COMMAND_TIMEOUT_MS / 60_000} minutes unless you set timeoutMinutes (up to ${MAX_COMMAND_TIMEOUT_MINUTES}) for one you know is long.`,
+         `A command is stopped after ${DEFAULT_COMMAND_TIMEOUT_MS / 60_000} minutes unless you set timeoutMinutes (up to ${MAX_COMMAND_TIMEOUT_MINUTES}) for one you know is long. ` +
+         // 2026-12-19: a run spent six of its minutes on a whole database-backed
+         // suite piped through `tail`, silent until it ended, after its own
+         // tests had passed.
+         'Test what you changed: run the test files for the code you touched, not the whole suite, which the review runs. ' +
+         'Do not pipe a long command through tail or head: you already get the start and the end of its output, and a pipe hides it until the command ends.',
       inputSchema: z.object({
          command: z.string().describe('A shell command, e.g. "pnpm install" or "pnpm test"'),
          cwd: z

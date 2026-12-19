@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { after, before, beforeEach, describe, test } from 'node:test';
@@ -60,6 +61,9 @@ const ACCOUNTS = new Map([
    ],
 ]);
 
+/** The workspace's GitHub connection: a person's token, which the picker lists with. */
+const USER_TOKEN = 'gho_person';
+
 /** GitHub, as far as this test is concerned: installations, mints and listings. */
 function githubStub(): { fetch: typeof globalThis.fetch; listedWith: string[] } {
    const listedWith: string[] = [];
@@ -86,6 +90,29 @@ function githubStub(): { fetch: typeof globalThis.fetch; listedWith: string[] } 
             account: { login: account.login, type: account.type },
             permissions: { contents: 'write' },
          });
+      }
+      if (target.pathname === '/user/repos') {
+         // The workspace's GitHub connection is one person's token, which sees
+         // their own repositories and their organisations' alike.
+         const presented = String(
+            (init?.headers as Record<string, string> | undefined)?.authorization ?? ''
+         ).replace(/^Bearer /, '');
+         listedWith.push(presented);
+         if (presented !== USER_TOKEN) return new Response('unauthorised', { status: 401 });
+         return Response.json(
+            [...ACCOUNTS.values()].flatMap((account) =>
+               account.repositories.map((repository) => ({
+                  id: repository.id,
+                  name: repository.name,
+                  full_name: `${account.login}/${repository.name}`,
+                  private: true,
+                  default_branch: 'main',
+                  owner: { login: account.login },
+                  html_url: `https://github.com/${account.login}/${repository.name}`,
+                  permissions: { push: true },
+               }))
+            )
+         );
       }
       if (target.pathname === '/installation/repositories') {
          // Which account answers is decided by the token, which is the whole
@@ -226,8 +253,9 @@ describe(
                pullRequests: new PullRequestStore({ sql, issues: new IssueRepository(sql) }),
                githubApp,
                connections: null,
+               githubToken: async () => USER_TOKEN,
                // The same stub the App mints against, so a listing is answered
-               // by the account whose token was presented.
+               // by whoever's token was presented.
                client: (token) =>
                   new GitHubClient({
                      token,
@@ -306,7 +334,7 @@ describe(
          await assert.rejects(githubApp.access(w1, 'someone-else'));
       });
 
-      test('the picker merges every account and says where each repository came from', async () => {
+      test('the picker merges every account the connection sees and says where each repository came from', async () => {
          const response = await call(ownerToken, 'GET', '/github-repositories');
          const body = (await response.json()) as {
             accounts: string[];
@@ -315,18 +343,20 @@ describe(
 
          assert.equal(response.status, 200);
          assert.deepEqual(body.accounts, ['acme', 'ann']);
+         // Listed with the workspace's connection token, which belongs to no
+         // installation; the owning account is what attributes each row.
          assert.deepEqual(
             body.repositories
-               .map((row) => [row.fullName, row.installationId])
+               .map((row) => [row.fullName, row.owner, row.installationId])
                .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
             [
-               ['acme/api', 502],
-               ['acme/web', 502],
-               ['ann/diary', 501],
+               ['acme/api', 'acme', null],
+               ['acme/web', 'acme', null],
+               ['ann/diary', 'ann', null],
             ]
          );
-         // Each account was listed with its own token, exactly once.
-         assert.deepEqual([...stub.listedWith].sort(), ['ghs_acme', 'ghs_ann']);
+         // One listing, with the connection's token: never an installation's.
+         assert.deepEqual(stub.listedWith, [USER_TOKEN]);
       });
 
       test('searching crosses every account; filtering by one narrows to it', async () => {

@@ -12,6 +12,7 @@ import type {
 } from '../../../execution/driver.ts';
 import { ensureSessionAccount } from './session-account.ts';
 import type { SessionIdentity } from './session-identity.ts';
+import { trackGroup, untrackGroup } from './process-reaper.ts';
 
 /**
  * What the image says about its tools, handed to commands by name.
@@ -255,7 +256,11 @@ export class LocalSession implements ExecutionSession {
          ...(this.#identity ?? {}),
       });
       const pid = child.pid;
-      if (pid !== undefined) this.#groups.add(pid);
+      if (pid !== undefined) {
+         this.#groups.add(pid);
+         // Also process-wide, so the host's exit stops it (process-reaper.ts).
+         trackGroup(pid);
+      }
       const kill = () => {
          if (pid !== undefined) { try { process.kill(-pid, 'SIGKILL'); } catch { /* Already exited. */ } }
       };
@@ -284,7 +289,10 @@ export class LocalSession implements ExecutionSession {
          clearTimeout(timeout);
          clearTimeout(reap);
          kill();
-         if (pid !== undefined) this.#groups.delete(pid);
+         if (pid !== undefined) {
+            this.#groups.delete(pid);
+            untrackGroup(pid);
+         }
          if (code === null && signal) push({ type: 'error', seq: seq++, message: `command ended by ${signal}` });
          finish(code ?? 1);
       });
@@ -327,6 +335,7 @@ export class LocalSession implements ExecutionSession {
    async stop(): Promise<void> {
       for (const pid of this.#groups) {
          try { process.kill(-pid, 'SIGKILL'); } catch { /* Already exited. */ }
+         untrackGroup(pid);
       }
       this.#groups.clear();
       // A process that left its group (setsid, a daemon) outlived the kill

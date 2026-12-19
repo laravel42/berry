@@ -13,6 +13,7 @@ import type { LocalSession } from './local-session.ts';
 import { applyMergeOverlay } from './merge-overlay.ts';
 import { checkCommands, LOCKFILES, readPackageChecks, type PackageChecks, type PackageManager } from './package-checks.ts';
 import { CANDIDATE_MAX_BYTES, CANDIDATE_MAX_DELETED, CANDIDATE_MAX_WRITTEN, type TaskDelivery } from '../../../runtime/lifecycle.ts';
+import { killProcessesIn } from './process-reaper.ts';
 
 /** The largest repository archive a snapshot accepts. */
 export const MAX_SNAPSHOT_BYTES = 100 * 1024 * 1024;
@@ -366,21 +367,89 @@ async function carryDependencies(session: LocalSession, directory: string): Prom
    if (earlier.length === 0) return false;
    let moved = false;
    const digest = await lockDigest(directory);
-   const target = join(directory, 'node_modules');
-   const free = await lstat(target).then(() => false, () => true);
+   const free = await lstat(join(directory, 'node_modules')).then(() => false, () => true);
    if (digest !== null && free) {
       const candidates: Array<{ path: string; at: number }> = [];
       for (const checkout of earlier) {
          const info = await lstat(join(checkout, 'node_modules')).catch(() => null);
          if (info?.isDirectory() && (await lockDigest(checkout)) === digest) {
-            candidates.push({ path: join(checkout, 'node_modules'), at: info.mtimeMs });
+            candidates.push({ path: checkout, at: info.mtimeMs });
          }
       }
       const newest = candidates.sort((a, b) => b.at - a.at)[0];
-      if (newest) moved = (await session.exec(`mv -- ${shellQuote(newest.path)} ${shellQuote(target)}`, { cwd: session.root })).exitCode === 0;
+      if (newest) moved = await moveDependencies(session, newest.path, directory);
    }
+   // Nothing may go on running in a checkout that is about to be deleted: a
+   // test suite left there held the test database for every later run.
+   for (const checkout of earlier) await killProcessesIn(checkout);
    await session.exec(`rm -rf -- ${earlier.map(shellQuote).join(' ')}`, { cwd: session.root });
    return moved;
+}
+
+/**
+ * Moves every node_modules of a checkout, the root's and each workspace
+ * package's, into the same places in the new one, and keeps them only if
+ * every link in them still resolves.
+ *
+ * Only the root's used to move. In a workspace (this repository's own:
+ * server-ts, frontend, packages/*) the packages' node_modules stayed behind
+ * and were deleted with the old checkout, and links an agent had made absolute
+ * pointed into that deleted checkout. On 2026-12-19 a run spent its first
+ * minute and a half on `find node_modules -type l`, `ls node_modules/@aws-sdk`
+ * and a reinstall, every run, because each repair was carried into the next
+ * checkout and broken again. Now links into the old checkout are pointed at
+ * the new one; if any link still points nowhere, the dependencies are dropped
+ * and the agent is told they are not installed, which costs one clean install
+ * instead of a debugging session.
+ */
+async function moveDependencies(session: LocalSession, from: string, to: string): Promise<boolean> {
+   const places = await dependencyFolders(from);
+   const moved: string[] = [];
+   for (const place of places) {
+      const target = join(to, place);
+      // A package that is gone from the new checkout keeps nothing.
+      if (place !== 'node_modules' && !(await lstat(join(to, place, '..')).then((i) => i.isDirectory(), () => false))) continue;
+      if (await lstat(target).then(() => true, () => false)) continue;
+      const done = await session.exec(`mv -- ${shellQuote(join(from, place))} ${shellQuote(target)}`, { cwd: session.root });
+      if (done.exitCode === 0) moved.push(target);
+   }
+   if (!moved.includes(join(to, 'node_modules'))) {
+      if (moved.length > 0) await session.exec(`rm -rf -- ${moved.map(shellQuote).join(' ')}`, { cwd: to });
+      return false;
+   }
+   const quoted = moved.map(shellQuote).join(' ');
+   // Links an earlier run made absolute name the old checkout: point them here.
+   const prefix = from.endsWith('/') ? from : `${from}/`;
+   await session.exec(
+      `find ${quoted} -type l -lname ${shellQuote(`${prefix}*`)} -print0 | ` +
+         `while IFS= read -r -d '' link; do target=$(readlink -- "$link"); ln -sfn -- ${shellQuote(to)}"/\${target#${prefix}}" "$link"; done`,
+      { cwd: to }
+   );
+   // `-xtype l`: a link whose target does not exist.
+   const dangling = await session.exec(`find ${quoted} -xtype l -print -quit`, { cwd: to });
+   if (dangling.exitCode !== 0 || dangling.stdout.trim() !== '') {
+      await session.exec(`rm -rf -- ${quoted}`, { cwd: to });
+      return false;
+   }
+   return true;
+}
+
+/** Each node_modules of a checkout, relative to it: the root's, then workspace packages' (two levels down at most). */
+async function dependencyFolders(checkout: string): Promise<string[]> {
+   const found: string[] = [];
+   if (await lstat(join(checkout, 'node_modules')).then((i) => i.isDirectory(), () => false)) found.push('node_modules');
+   const walk = async (relative: string, depth: number): Promise<void> => {
+      if (depth > 2) return;
+      const entries = await readdir(join(checkout, relative), { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+         if (!entry.isDirectory() || entry.name === 'node_modules' || entry.name.startsWith('.')) continue;
+         const child = relative ? `${relative}/${entry.name}` : entry.name;
+         if (await lstat(join(checkout, child, 'node_modules')).then((i) => i.isDirectory(), () => false)) found.push(`${child}/node_modules`);
+         await walk(child, depth + 1);
+      }
+   };
+   await walk('', 1);
+   return found;
 }
 
 /** The command that installs from a committed lockfile without changing it. */

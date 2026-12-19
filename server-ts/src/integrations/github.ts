@@ -574,6 +574,14 @@ export class GitHubClient {
       };
    }
 
+   /**
+    * A pull request as GitHub's REST API returns it: the same object a
+    * `pull_request` webhook carries, so the webhook's handler can read it.
+    */
+   async pullRequestObject(owner: string, name: string, number: number): Promise<Record<string, unknown>> {
+      return this.#json<Record<string, unknown>>('GET', `/repos/${encode(owner)}/${encode(name)}/pulls/${number}`);
+   }
+
    /** Parent commits, oldest first. A merge's first parent is the branch that received it. */
    async commitParents(owner: string, name: string, sha: string): Promise<string[]> {
       const commit = await this.#json<{ parents?: Array<{ sha?: unknown }> }>(

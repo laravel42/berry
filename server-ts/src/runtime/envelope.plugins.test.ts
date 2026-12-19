@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import { nullRunMemory } from '../agentcore/memory.ts';
@@ -8,7 +9,7 @@ import { parsePackage } from '../plugins/manifest.ts';
 import { PluginRepository, type PluginInstallation } from '../plugins/repository.ts';
 import { PluginRuntimeStore } from '../plugins/runtime-store.ts';
 import { enqueueTask } from '../runs/queue.ts';
-import { redactEnvelope, taskEnvelopeSchema, type TaskEnvelope } from './envelope.ts';
+import { CLAUDE_CLI_LOGIN, redactEnvelope, taskEnvelopeSchema, type TaskEnvelope } from './envelope.ts';
 import { formatMention } from '../work/mentions.ts';
 import { EnvelopeBuilder, loadTask } from './envelope-builder.ts';
 import { cleanupFixture, createIssue, seedFixture, type Fixture } from './test-fixture.ts';
@@ -80,6 +81,8 @@ describe('the envelope carries approved plugin MCP tools', { skip: url ? false :
          memory: nullRunMemory(),
          sealer: null,
          github: (token) => new GitHubClient({ token }),
+         // The fixture's Claude connection runs on the workstation's own login.
+         runtimeCredential: async () => ({ type: 'oauth', token: CLAUDE_CLI_LOGIN, accountId: null, accountName: null }),
          plugins: { plugins, runtime, ttlMs: 60_000 },
       });
       relay = await install(mine, RELAY, ['say_hello']);

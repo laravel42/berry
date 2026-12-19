@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, afterEach, before, describe, test } from 'node:test';
 import { nullRunMemory } from '../agentcore/memory.ts';
-import { ScriptedModel, say, type ScriptedTurn } from '../agents/runtime/scripted-model.ts';
+import { ScriptedModel, call, say, type ScriptedTurn } from '../agents/runtime/scripted-model.ts';
 import { inProcessTransport } from '../agents/runtime/container/in-process-transport.ts';
 import { SessionRegistry } from '../agents/runtime/container/sessions.ts';
 import { closeDatabase, openDatabase, type Sql } from '../db/pool.ts';
@@ -31,6 +31,27 @@ function scripted(events: LifecycleEvent[], stopped: string[] = []): RuntimeTran
    };
 }
 
+/** The sealed token an API runtime's run is sent with; never a real one. */
+const API_TOKEN = { type: 'api_key' as const, token: 'sk-ant-test', accountId: null, accountName: null };
+
+/**
+ * Moves the fixture onto an API-token runtime. A subscription CLI (the
+ * fixture's Claude) runs on this workstation, never through the transport;
+ * an API-token runtime is the work that runs on the compute host, which is
+ * what these tests drive.
+ */
+async function onComputeHost(sql: Sql, fixture: Fixture): Promise<void> {
+   await sql`
+      UPDATE ai_runtime_connections SET runtime_key = 'anthropic', auth_method = 'api_token'
+       WHERE workspace_id = ${fixture.workspaceId}`;
+   await sql`
+      UPDATE workspace_tier_models
+         SET berry_max = ARRAY['anthropic/claude-test'], berry_xhigh = ARRAY['anthropic/claude-test'],
+             berry_high = ARRAY['anthropic/claude-test'], berry_mid = ARRAY['anthropic/claude-test'],
+             berry_low = ARRAY['anthropic/claude-test']
+       WHERE workspace_id = ${fixture.workspaceId}`;
+}
+
 describe('runtime task executor', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not set' }, () => {
    let sql: Sql;
    let fixture: Fixture | null = null;
@@ -40,6 +61,7 @@ describe('runtime task executor', { skip: url ? false : 'BERRY_TEST_DATABASE_URL
    before(async () => {
       sql = openDatabase({ url: url! });
       fixture = await seedFixture(sql, 'executor');
+      await onComputeHost(sql, fixture);
    });
    afterEach(async () => {
       usage.length = 0;
@@ -54,6 +76,7 @@ describe('runtime task executor', { skip: url ? false : 'BERRY_TEST_DATABASE_URL
       new EnvelopeBuilder({
          sql, publicUrl: 'https://berry.test', defaultModel: 'scripted', memory: nullRunMemory(), sealer: null,
          github: (token) => new GitHubClient({ token }),
+         runtimeCredential: async () => API_TOKEN,
       });
    const executor = (transport: RuntimeTransport) =>
       new RuntimeTaskExecutor({ sql, transport, builder: builder(), defaultTarget: TARGET, recordUsage, memory: nullRunMemory() });
@@ -70,7 +93,8 @@ describe('runtime task executor', { skip: url ? false : 'BERRY_TEST_DATABASE_URL
       const { runId, issueId } = await issueTask();
       const transport = inProcessTransport({
          registry: new SessionRegistry(),
-         modelFactory: () => new ScriptedModel([say('The fix is in.')] as ScriptedTurn[]),
+         // A task run must show work: one completed tool call, then the report.
+         modelFactory: () => new ScriptedModel([call('run_command', { command: 'true' }), say('The fix is in.')] as ScriptedTurn[]),
          region: 'us-east-1',
          workRoot: mkdtempSync(join(tmpdir(), 'berry-exec-')),
          loadTools: async () => [],
@@ -84,8 +108,9 @@ describe('runtime task executor', { skip: url ? false : 'BERRY_TEST_DATABASE_URL
       assert.match(run!.runtime_session_id as string, /^berry-[0-9a-f]{64}$/);
       const types = (await sql`SELECT event_type FROM run_events WHERE run_id = ${runId} ORDER BY sequence`).map((r) => r.event_type);
       assert.ok(types.includes('run.started') && types.includes('run.output.delta') && types.includes('run.completed'));
-      assert.equal(usage.length, 1);
-      assert.equal(usage[0]!.agentId, fixture!.agentId);
+      // Usage is recorded per model call: the tool call's turn and the report's.
+      assert.equal(usage.length, 2);
+      assert.ok(usage.every((entry) => entry.agentId === fixture!.agentId));
       const [issue] = await sql`SELECT status, active_run_id FROM issues WHERE id = ${issueId}`;
       assert.deepEqual({ ...issue }, { status: 'in_review', active_run_id: null });
       const tokens = await sql`SELECT revoked_at FROM task_tokens WHERE run_id = ${runId}`;
@@ -294,10 +319,19 @@ describe('runtime task executor', { skip: url ? false : 'BERRY_TEST_DATABASE_URL
       assert.ok(kept.every((entry) => !Number.isNaN(Date.parse(entry.at))));
    });
 
-   test('an agent task keeps no exchange', async () => {
+   test('an agent task keeps its envelope and the shape of its stream, not its output deltas', async () => {
       const { runId } = await issueTask();
-      await executor(scripted([{ type: 'task.failed', failure: { code: 'X', message: 'no', retryable: false } }])).execute(runId);
-      assert.equal((await sql`SELECT 1 FROM run_exchanges WHERE run_id = ${runId}`).length, 0);
+      await executor(scripted([
+         { type: 'task.started' },
+         { type: 'task.message', message: { kind: 'output', channel: 'assistant', text: 'thinking aloud' } },
+         { type: 'task.failed', failure: { code: 'X', message: 'no', retryable: false } },
+      ])).execute(runId);
+      const [row] = await sql`SELECT payload, events FROM run_exchanges WHERE run_id = ${runId}`;
+      assert.ok(row, 'the envelope is kept for the Logs page');
+      assert.equal((row.payload as { berry: { token: string } }).berry.token, '[redacted]');
+      // The run's own transcript holds the text; the log keeps only the shape.
+      const kept = row.events as Array<{ event: { type: string } }>;
+      assert.deepEqual(kept.map((entry) => entry.event.type), ['task.started', 'task.failed']);
    });
 });
 

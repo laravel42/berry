@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 // Cross-tenant guarantees for every work-tracking mount (spec §11): a member of
 // W1 reading or writing W2's work-tracking resources gets the same 404 as a
 // random id, W2 is unchanged, and an anonymous caller is refused first.

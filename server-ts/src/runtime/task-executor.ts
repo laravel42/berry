@@ -612,19 +612,29 @@ export class RuntimeTaskExecutor implements Executor {
     */
    async resume(runId: string, signal: AbortSignal): Promise<TaskOutcome | null> {
       const { sql, transport } = this.#o;
-      if (!transport.resume) return null;
       const [row] = await sql<Array<{ status: string; kind: string; runtime_session_id: string | null; runtime_cursor: number; runtime_resume: Resumable | null }>>`
          SELECT status, kind, runtime_session_id, runtime_cursor, runtime_resume FROM runs WHERE id = ${runId}`;
       if (!row || row.status !== 'running' || row.kind !== 'agent' || !row.runtime_session_id || !row.runtime_resume) return null;
       const task = await loadTask(sql, runId);
-      if (runsOnWorkstation(task.aiRuntimeId)) return null;
-      const target = await resolveTarget(sql, task.workspaceId, task.runtimeId, this.#hosts());
+      // A workstation run's process outlives the server that started it
+      // (workstation-runs.ts): this server follows its events from the cursor.
+      const workstation = runsOnWorkstation(task.aiRuntimeId) ? this.#o.workstation : undefined;
+      if (runsOnWorkstation(task.aiRuntimeId) && !workstation) return null;
+      if (!workstation && !transport.resume) return null;
+      const target = workstation
+         ? ((await resolveTarget(sql, task.workspaceId, task.runtimeId, this.#hosts())) ?? WORKSTATION_TARGET)
+         : await resolveTarget(sql, task.workspaceId, task.runtimeId, this.#hosts());
       if (!target) return null;
       const session = row.runtime_session_id;
       const recorder: TaskRecorder = task.issueId ? ledgerRecorder(this.#ledger, runId, true) : directRecorder(sql, runId, this.#ledger);
       const usage: Usage = { ...ZERO };
       const idle = new AbortController();
-      const stream = transport.resume({ target, runtimeSessionId: session, runId, after: row.runtime_cursor, signal: AbortSignal.any([signal, idle.signal]) })[Symbol.asyncIterator]();
+      const resumeSignal = AbortSignal.any([signal, idle.signal]);
+      const stream = (
+         workstation
+            ? workstation.resume(runId, row.runtime_cursor, resumeSignal)
+            : transport.resume!({ target, runtimeSessionId: session, runId, after: row.runtime_cursor, signal: resumeSignal })
+      )[Symbol.asyncIterator]();
       let first: IteratorResult<LifecycleEvent>;
       try {
          first = await stream.next();
@@ -1097,6 +1107,11 @@ export class RuntimeTaskExecutor implements Executor {
          await this.#o.transport
             .stop({ target, runtimeSessionId: session })
             .catch((error: unknown) => this.#o.onCancelError?.(error));
+      }
+      // A workstation run may be a process another server started; the
+      // stream's own stop reaches only one this server follows.
+      if (runsOnWorkstation(task.aiRuntimeId)) {
+         await this.#o.workstation?.stop(task.runId).catch((error: unknown) => this.#o.onCancelError?.(error));
       }
       await recorder.cancelled(usage);
       return { runId: task.runId, status: 'cancelled', summary: null, usage };

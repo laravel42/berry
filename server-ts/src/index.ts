@@ -170,6 +170,7 @@ import { GitHubClient } from './integrations/github.ts';
 import { AgentRepository } from './agents/repository.ts';
 import type { ModelSource } from './agents/catalog.ts';
 import { createLogger } from './observability/log.ts';
+import { linkDeliveredPullRequests } from './scm/delivered-pull-requests.ts';
 import { startRuntimeDoctorMonitor } from './runtime/runtime-doctor.ts';
 import { AgentCoreRunMemory, nullRunMemory } from './agentcore/memory.ts';
 import { registerMilestoneTool } from './runtime/agent-tools/milestone-tool.ts';
@@ -494,6 +495,7 @@ const scmSync = scm.sync;
 const githubSettings = new GitHubSettingsRepository(sql);
 const gitlabSettings = new GitLabSettingsRepository(sql);
 const pullRequests = new PullRequestStore({ sql, issues });
+let githubEvents: GitHubEvents;
 const workspaceForInstallation = async (installationId: number): Promise<string | null> =>
    githubApp ? githubApp.claimedBy(installationId) : null;
 const scmInbound = new ScmInbound({
@@ -503,7 +505,7 @@ const scmInbound = new ScmInbound({
    // Reviews and runs are matched by branch, which only one workspace's
    // installation may reach.
    workspaceForInstallation,
-   github: new GitHubEvents({
+   github: (githubEvents = new GitHubEvents({
       workspaceForInstallation,
       settings: githubSettings,
       pullRequests,
@@ -517,7 +519,16 @@ const scmInbound = new ScmInbound({
             aggregateId: workspaceId,
             payload: { installed: false },
          }),
-   }),
+   })),
+});
+// The pull request a run delivered is linked to its task from the delivery,
+// not only from GitHub's webhook, which a server GitHub cannot reach never
+// gets (scm/delivered-pull-requests.ts).
+linkDeliveredPullRequests({
+   sql,
+   github: async (workspaceId, owner) => new GitHubClient({ token: (await scm.gitCredential(workspaceId, owner)).password }),
+   events: githubEvents,
+   log: logger,
 });
 
 /**

@@ -15,6 +15,7 @@ import {
    rotatedConnectedPlacement,
    rotatedTierModel,
 } from './ai-runtimes.ts';
+import type { AiRuntimeId } from './ai-runtime-catalog.ts';
 import { cleanupFixture, createIssue, seedFixture, type Fixture } from './test-fixture.ts';
 
 const url = process.env.BERRY_TEST_DATABASE_URL;
@@ -256,20 +257,25 @@ describe('personal AI runtime connections', { skip: url ? false : 'BERRY_TEST_DA
       });
    });
 
-   test('a catalog stub cannot be connected as if it worked', async () => {
+   test('a runtime outside the catalog cannot be connected as if it worked', async () => {
+      // Every catalogued runtime, Cursor included, now runs; what is not in the
+      // catalog has no adapter, and connecting it is refused before any row is written.
       const world = current();
       await assert.rejects(
          repository.connect({
             workspaceId: world.workspaceId,
             userId: world.userId,
-            runtimeId: 'cursor',
+            runtimeId: 'copilot' as AiRuntimeId,
             authMethod: 'local_login',
             accountId: null,
             accountName: null,
          }),
          (error: unknown) =>
-            error instanceof AiRuntimeSelectionError && error.code === 'AI_RUNTIME_UNAVAILABLE'
+            error instanceof AiRuntimeSelectionError && error.code === 'AI_RUNTIME_UNKNOWN'
       );
+      const [row] = await sql`
+         SELECT 1 FROM ai_runtime_connections WHERE workspace_id = ${world.workspaceId} AND runtime_key = 'copilot'`;
+      assert.equal(row, undefined);
    });
 });
 

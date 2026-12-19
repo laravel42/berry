@@ -312,3 +312,48 @@ test('with a dependency cache, another session of the same repository and lockfi
    const delivery = await repository.deliver({ envelope, session: second, directory: other, summary: 'done', emit: () => {} });
    assert.deepEqual(delivery?.candidate, [], 'restored dependencies are not the work');
 });
+
+test('a workspace carries every package’s node_modules, and links into the old checkout are pointed at the new one', async (t) => {
+   // 2026-12-19: only the root's node_modules moved, and links an agent had
+   // made absolute pointed into the deleted checkout; every run spent its
+   // first minute repairing them.
+   const root = await mkdtemp(join(tmpdir(), 'berry-snapshot-test-'));
+   t.after(() => rm(root, { recursive: true, force: true }));
+   const workspace = join(root, 'workspace');
+   const session = new LocalSession({ id: 'test', root: workspace });
+   await mkdir(join(root, 'source', 'server-ts'), { recursive: true });
+   await writeFile(join(root, 'source', 'package.json'), '{"workspaces":["server-ts"]}');
+   await writeFile(join(root, 'source', 'package-lock.json'), '{"lockfileVersion":3}');
+   await writeFile(join(root, 'source', 'server-ts', 'package.json'), '{"name":"server"}');
+   const archive = join(root, 'archive.tar.gz');
+   assert.equal((await session.exec(`tar -czf ${shellQuote(archive)} -C ${shellQuote(root)} source`)).exitCode, 0);
+   const bytes = await readFile(archive);
+   const repository = snapshotRepository({ fetch: (async () => new Response(bytes)) as typeof fetch });
+   const envelope = sampleEnvelope({ berry: { apiUrl: 'https://berry.test', token: 'scoped-task-token' }, repo: {
+      fullName: 'berry/app', branch: 'agent/task', baseBranch: 'main', snapshotCommit: 'a'.repeat(40),
+      credential: { username: '', password: '' }, verifyCommands: [], issueReference: 'B-1', issueTitle: 'Test',
+   } });
+
+   const first = await repository.prepare({ envelope, session, warm: false, emit: () => {} });
+   assert.ok(first);
+   await mkdir(join(first, 'node_modules', '.store', 'zod'), { recursive: true });
+   await writeFile(join(first, 'node_modules', '.store', 'zod', 'index.js'), 'zod');
+   // One link relative, as a package manager makes it; one absolute into this checkout.
+   assert.equal((await session.exec(`ln -s .store/zod ${shellQuote(join(first, 'node_modules', 'zod'))}`)).exitCode, 0);
+   await mkdir(join(first, 'server-ts', 'node_modules'), { recursive: true });
+   assert.equal((await session.exec(`ln -s ${shellQuote(join(first, 'node_modules', '.store', 'zod'))} ${shellQuote(join(first, 'server-ts', 'node_modules', 'zod'))}`)).exitCode, 0);
+
+   const second = await repository.prepare({ envelope, session, warm: false, emit: () => {} });
+   assert.ok(second);
+   assert.equal(await readFile(join(second, 'node_modules', 'zod', 'index.js'), 'utf8'), 'zod', 'the relative link still resolves');
+   assert.equal(await readFile(join(second, 'server-ts', 'node_modules', 'zod', 'index.js'), 'utf8'), 'zod', 'the package’s node_modules came too, its link pointed here');
+   assert.match(await repository.describe!({ session, directory: second }), /in place from this task's previous run/);
+
+   // A link that points nowhere drops the carried dependencies: a clean install beats a broken one.
+   assert.equal((await session.exec(`ln -s /nonexistent/berry-test ${shellQuote(join(second, 'server-ts', 'node_modules', 'gone'))}`)).exitCode, 0);
+   const third = await repository.prepare({ envelope, session, warm: false, emit: () => {} });
+   assert.ok(third);
+   await assert.rejects(readdir(join(third, 'node_modules')), 'broken dependencies are not carried');
+   await assert.rejects(readdir(join(third, 'server-ts', 'node_modules')));
+   assert.match(await repository.describe!({ session, directory: third }), /Dependencies: not installed/);
+});

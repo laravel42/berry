@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
@@ -138,6 +139,16 @@ describe('acting on named tasks', { skip: url ? false : 'BERRY_TEST_DATABASE_URL
       const [comment] = await sql`
          SELECT author_type::text AS author_type, body FROM comments WHERE issue_id = ${target.id}`;
       assert.equal(comment?.author_type, 'agent');
+      // Blocked is a hold Berry can release, not a parking place: with nothing
+      // holding the task it is refused, and an unfinished prerequisite allows it.
+      await assert.rejects(
+         run('set_status', unbound('orchestrator'), { task: target.key, status: 'blocked' }),
+         /Blocked is waiting on another task/
+      );
+      const prerequisite = await task(mine, 'Agree the scope', 'todo');
+      await sql`
+         INSERT INTO issue_dependencies (workspace_id, issue_id, depends_on_issue_id, created_by)
+         VALUES (${mine.workspaceId}, ${target.id}, ${prerequisite.id}, ${mine.userId})`;
       await ok('set_status', unbound('orchestrator'), { task: target.key, status: 'blocked' });
       const [row] = await sql`SELECT status::text AS status FROM issues WHERE id = ${target.id}`;
       assert.equal(row?.status, 'blocked');
@@ -148,12 +159,14 @@ describe('acting on named tasks', { skip: url ? false : 'BERRY_TEST_DATABASE_URL
    test('list_tasks shows this workspace from chat, not another, and hides done by default', async () => {
       const open = await task(mine, 'Summarize incoming work', 'todo');
       const done = await task(mine, 'Already shipped', 'done');
-      const foreign = await task(theirs, 'Not yours', 'todo');
+      // Both fixtures share the RTM prefix, so a key can name a task in each:
+      // the other workspace's task is told apart by its title.
+      await task(theirs, 'Only in the other workspace', 'todo');
       const listed = await ok('list_tasks', unbound('orchestrator'), {});
       const tasks = listed.tasks as Array<{ identifier: string; title: string; status: string }>;
       assert.equal(tasks.some((row) => row.identifier === open.key), true);
       assert.equal(tasks.some((row) => row.identifier === done.key), false);
-      assert.equal(tasks.some((row) => row.identifier === foreign.key), false);
+      assert.equal(tasks.some((row) => row.title === 'Only in the other workspace'), false);
       const all = await ok('list_tasks', unbound('orchestrator'), { status: 'all' });
       const allTasks = all.tasks as Array<{ identifier: string }>;
       assert.equal(allTasks.some((row) => row.identifier === done.key), true);
@@ -164,8 +177,8 @@ describe('acting on named tasks', { skip: url ? false : 'BERRY_TEST_DATABASE_URL
          INSERT INTO projects (workspace_id, name, created_by)
          VALUES (${mine.workspaceId}, 'Workspace visibility', ${mine.userId}) RETURNING id`;
       await sql`
-         INSERT INTO milestones (workspace_id, title, status, source, created_by)
-         VALUES (${mine.workspaceId}, 'See the board', 'active', 'manual', ${mine.userId})`;
+         INSERT INTO milestones (workspace_id, project_id, title, status, source, created_by)
+         VALUES (${mine.workspaceId}, ${project!.id}, 'See the board', 'active', 'manual', ${mine.userId})`;
       const [foreign] = await sql`
          INSERT INTO projects (workspace_id, name, created_by)
          VALUES (${theirs.workspaceId}, 'Other workspace', ${theirs.userId}) RETURNING id`;

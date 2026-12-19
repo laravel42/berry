@@ -1,3 +1,4 @@
+// db-only: every test here needs BERRY_TEST_DATABASE_URL; scripts/test.ts leaves this file out without one.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, before, beforeEach, describe, test } from 'node:test';
@@ -22,6 +23,8 @@ const url = process.env.BERRY_TEST_DATABASE_URL;
 
 /** Nothing is scheduled: every test drives the dispatcher a beat at a time. */
 const MANUAL = { pollMs: 3_600_000, heartbeatMs: 3_600_000 };
+/** A run whose executor never settles is not waited for at stop(): it would cost the full grace. */
+const HANGING = 50;
 
 /** This file's own workspace. Every dispatcher built here is confined to it. */
 const fixture = { workspaceId: '', boardId: '', agentId: '', userId: '' };
@@ -157,8 +160,13 @@ describe('run dispatcher', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
             { concurrency: 4 }
          );
 
-         // The process has room for four; the agent is set to one.
+         // The process has room for four; the agent is set to one. An earlier
+         // test's run may hold that slot for a moment after its stop().
          await tick(dispatcher);
+         for (let round = 0; round < 40 && dispatcher.inflight === 0; round += 1) {
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            await tick(dispatcher);
+         }
          assert.equal(dispatcher.inflight, 1);
          await tick(dispatcher);
          assert.equal(dispatcher.inflight, 1, 'the others wait while the first is running');
@@ -179,6 +187,14 @@ describe('run dispatcher', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
       try {
          for (let index = 0; index < 3; index += 1) await admit(runs, fixture, await createIssue(sql, fixture));
          await Promise.all([first.tick(), second.tick()]);
+         // Two claims racing for the one slot can both step aside (SKIP
+         // LOCKED) under a loaded suite, and an earlier test's run may hold it
+         // for a moment; what matters is never more than one.
+         assert.ok(first.inflight + second.inflight <= 1);
+         for (let round = 0; round < 40 && first.inflight + second.inflight === 0; round += 1) {
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            await Promise.all([first.tick(), second.tick()]);
+         }
          assert.equal(first.inflight + second.inflight, 1);
          await Promise.all([first.tick(), second.tick()]);
          assert.equal(first.inflight + second.inflight, 1, 'committed leases reserve the shared capacity');
@@ -208,7 +224,11 @@ describe('run dispatcher', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
       );
 
       await drive(dispatcher);
-      await drive(dispatcher);
+      // Under load the first run's slot can still read as taken for a moment.
+      for (let round = 0; round < 40 && executed.length < 2; round += 1) {
+         await new Promise((resolve) => setTimeout(resolve, 25));
+         await drive(dispatcher);
+      }
       assert.deepEqual(executed, [older.id, newer.id]);
    });
 
@@ -276,9 +296,14 @@ describe('run dispatcher', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
 
    test('a lease is renewed while the work goes on', async () => {
       const run = await admit(runs, fixture, issueId);
-      const dispatcher = build(sql, { execute: () => new Promise<unknown>(() => {}) });
+      const dispatcher = build(sql, { execute: () => new Promise<unknown>(() => {}) }, { detachGraceMs: HANGING });
 
       await tick(dispatcher);
+      // Under load an earlier test's run can hold the slot for a moment.
+      for (let round = 0; round < 40 && dispatcher.inflight === 0; round += 1) {
+         await new Promise((resolve) => setTimeout(resolve, 25));
+         await tick(dispatcher);
+      }
       const [before] = await sql`SELECT dispatch_lease_until FROM runs WHERE id = ${run.id}`;
 
       await sql`UPDATE runs SET status = 'running', dispatch_state = 'streaming' WHERE id = ${run.id}`;
@@ -372,7 +397,7 @@ describe('run dispatcher', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
                 last_event_at = NULL,
                 dispatch_lease_until = now() + interval '1 minute'
           WHERE id = ${run.id}`;
-      const dispatcher = build(sql, { execute: () => new Promise<unknown>(() => {}) }, { silentMs: 5 * 60_000 });
+      const dispatcher = build(sql, { execute: () => new Promise<unknown>(() => {}) }, { silentMs: 5 * 60_000, detachGraceMs: HANGING });
       await dispatcher.sweep();
       const failed = await runs.get(run.id);
       assert.equal(failed.status, 'failed');
@@ -391,7 +416,7 @@ describe('run dispatcher', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
       await sql`
          INSERT INTO run_events (run_id, board_id, issue_id, sequence, event_type, payload, occurred_at)
          VALUES (${run.id}, ${fixture.boardId}, ${issueId}, 1, 'run.output.delta', '{}'::jsonb, now())`;
-      const dispatcher = build(sql, { execute: () => new Promise<unknown>(() => {}) }, { silentMs: 5 * 60_000 });
+      const dispatcher = build(sql, { execute: () => new Promise<unknown>(() => {}) }, { silentMs: 5 * 60_000, detachGraceMs: HANGING });
       await dispatcher.sweep();
       assert.equal((await runs.get(run.id)).status, 'running');
       await dispatcher.stop();
@@ -409,10 +434,11 @@ describe('run dispatcher', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
                 dispatch_lease_until = now() + interval '1 minute'
           WHERE id = ${run.id}`;
       await new RunLedger({ sql }).appendProgress(run.id);
-      const dispatcher = build(sql, { execute: () => new Promise<unknown>(() => {}) }, { silentMs: 5 * 60_000 });
+      const dispatcher = build(sql, { execute: () => new Promise<unknown>(() => {}) }, { silentMs: 5 * 60_000, detachGraceMs: HANGING });
       await dispatcher.sweep();
       assert.equal((await runs.get(run.id)).status, 'running');
-      const [events] = await sql`SELECT count(*)::int AS n FROM run_events WHERE run_id = ${run.id} AND event_type <> 'run.queued'`;
+      // Nothing beyond the `run.created` admitting wrote: the beat is not an event.
+      const [events] = await sql`SELECT count(*)::int AS n FROM run_events WHERE run_id = ${run.id} AND event_type <> 'run.created'`;
       assert.equal(events?.n, 0);
       await dispatcher.stop();
    });
@@ -423,7 +449,7 @@ describe('run dispatcher', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
       const run = await admit(runs, fixture, issueId);
       await sql`UPDATE runs SET dispatch_lease_until = now() - interval '1 hour' WHERE id = ${run.id}`;
 
-      const dispatcher = build(sql, { execute: () => new Promise<unknown>(() => {}) });
+      const dispatcher = build(sql, { execute: () => new Promise<unknown>(() => {}) }, { detachGraceMs: HANGING });
       await dispatcher.sweep();
 
       assert.equal((await runs.get(run.id)).status, 'queued');
@@ -432,7 +458,7 @@ describe('run dispatcher', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
 
    test('a run this process is executing is never swept', async () => {
       const run = await admit(runs, fixture, issueId);
-      const dispatcher = build(sql, { execute: () => new Promise<unknown>(() => {}) });
+      const dispatcher = build(sql, { execute: () => new Promise<unknown>(() => {}) }, { detachGraceMs: HANGING });
       await tick(dispatcher);
 
       // Its lease expires — a beat was missed, not the process. It is still
@@ -517,7 +543,7 @@ describe('run dispatcher', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
 function build(
    sql: Sql,
    executor: Executor,
-   options: { concurrency?: number; silentMs?: number } = {}
+   options: { concurrency?: number; silentMs?: number; detachGraceMs?: number } = {}
 ): Dispatcher {
    return new Dispatcher({
       sql,
@@ -525,6 +551,7 @@ function build(
       logger: { info: () => undefined, warn: () => undefined, error: () => undefined },
       concurrency: options.concurrency ?? 4,
       ...(options.silentMs !== undefined ? { silentMs: options.silentMs } : {}),
+      ...(options.detachGraceMs !== undefined ? { detachGraceMs: options.detachGraceMs } : {}),
       // This file's workspace and no other. See `beforeEach`.
       workspaceIds: [fixture.workspaceId],
       ...MANUAL,
@@ -568,13 +595,24 @@ async function drain(sql: Sql, fixture: Record<string, string>): Promise<void> {
          AND board_id IN (SELECT id FROM boards WHERE workspace_id = ${fixture.workspaceId!})`;
 }
 
-/** Moves a run out of `queued` the way the ledger would. */
+/**
+ * Moves a run out of `queued` the way the ledger would: one transaction, and a
+ * task whose run succeeded goes to review. Left in todo with no run, the
+ * dispatcher's pickup (`pickup.ts`) rightly admits it again on the next beat;
+ * a failed run's task stays in todo, and pickup leaves it for a person.
+ */
 async function settle(sql: Sql, runId: string, status: string): Promise<void> {
-   await sql`
-      UPDATE runs SET status = ${status}::run_status, dispatch_state = ${status},
-                      completed_at = now()
-       WHERE id = ${runId}`;
-   await sql`UPDATE issues SET active_run_id = NULL WHERE active_run_id = ${runId}`;
+   await sql.begin(async (tx) => {
+      await tx`
+         UPDATE runs SET status = ${status}::run_status, dispatch_state = ${status},
+                         completed_at = now()
+          WHERE id = ${runId}`;
+      await tx`
+         UPDATE issues
+            SET active_run_id = NULL,
+                status = CASE WHEN ${status === 'succeeded'} THEN 'in_review'::issue_status ELSE status END
+          WHERE active_run_id = ${runId}`;
+   });
 }
 
 function admit(runs: RunRepository, fixture: Record<string, string>, issueId: string) {

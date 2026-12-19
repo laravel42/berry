@@ -162,6 +162,9 @@ export const EMPTIED_TABLES: readonly string[] = [
    'project_preview_env',
    'project_updates',
    'projects',
+   // The knowledge base (migration 264) is content people wrote, not setup;
+   // its Trash goes with it. Child pages cascade from their parent.
+   'knowledge_pages',
    // Catalogues a person made while trying things out. Starter labels are
    // put back afterwards.
    'issue_labels',

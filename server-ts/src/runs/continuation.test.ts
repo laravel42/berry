@@ -176,8 +176,11 @@ describe('continuation after a step limit', { skip: url ? false : 'BERRY_TEST_DA
    test('a person can restart an agent task the automatic retry already gave up on', async () => {
       const issueId = await task();
       await ended(issueId, { code: 'RUNTIME_UNAVAILABLE', commit: 'aaaaaaa1', retryable: true, prompt: 'Build the page' });
+      // A real fault right after the first one: that was the retry, and the
+      // budget is spent. (Abandoned after a fault would be Berry restarting
+      // under that retry, which still has its own allowance; see retryBudgetLeft.)
       const again = await ended(issueId, {
-         code: 'DISPATCH_ABANDONED',
+         code: 'RUNTIME_UNAVAILABLE',
          commit: 'bbbbbbb2',
          retryable: true,
          prompt: 'Build the page',
