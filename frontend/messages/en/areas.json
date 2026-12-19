@@ -433,6 +433,13 @@
       "connecting": "Connecting…",
       "disconnect": "Disconnect",
       "disconnecting": "Disconnecting…",
+      "checkNow": "Check now",
+      "checking": "Checking…",
+      "checkPassed": "{name} works with Berry’s tools.",
+      "checkFailed": "{name} failed the check. {reason}",
+      "checkedOk": "Checked: works with Berry’s tools. {version}",
+      "checkedFailed": "Last check failed: {reason}",
+      "pausedReason": "Paused: Berry stopped sending it tasks after repeated failures. {reason}",
       "drawer": {
          "connection": "Connection",
          "status": "Status",

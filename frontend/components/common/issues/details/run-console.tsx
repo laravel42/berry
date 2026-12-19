@@ -23,6 +23,7 @@ import {
    DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { BerryApiError } from '@/lib/api';
+import { getRunQueue, type RunQueue } from '@/lib/runs';
 import {
    cancelRun,
    formatRunDuration,
@@ -370,6 +371,7 @@ export function RunConsole({ issueId }: { issueId: string }) {
             aria-labelledby={`run-tab-${run.id}`}
             className="flex min-h-0 flex-1 flex-col"
          >
+            {run.status === 'queued' ? <RunQueueNotice runId={run.id} /> : null}
             <RunTranscript
                key={run.id}
                runId={run.id}
@@ -428,5 +430,45 @@ function PastRunChoice({ run, runs }: { run: RunRecord; runs: readonly RunRecord
             {formatRunDuration(duration)}
          </span>
       </span>
+   );
+}
+
+/** How often a waiting run's place in line is read again. */
+const QUEUE_REFRESH_MS = 10_000;
+
+/**
+ * Says a run is waiting, and for what: before it starts its log is empty, and
+ * the task looked worked on with nothing happening.
+ */
+function RunQueueNotice({ runId }: { runId: string }) {
+   const t = useTranslations('issueDetail.log');
+   const [queue, setQueue] = useState<RunQueue | null>(null);
+   useEffect(() => {
+      let alive = true;
+      const read = () =>
+         getRunQueue(runId)
+            .then((next) => alive && setQueue(next))
+            .catch(() => undefined);
+      void read();
+      const timer = setInterval(() => void read(), QUEUE_REFRESH_MS);
+      return () => {
+         alive = false;
+         clearInterval(timer);
+      };
+   }, [runId]);
+   if (!queue?.queued) return null;
+   return (
+      <p
+         role="status"
+         className={cn(
+            'border-b px-4 py-2',
+            queue.paused ? 'text-status-danger' : 'text-muted-foreground'
+         )}
+         data-settings-type="caption"
+      >
+         {queue.paused
+            ? t('queuePaused', { reason: queue.paused.reason ?? '' })
+            : t('queueWaiting', { position: queue.position, running: queue.running })}
+      </p>
    );
 }

@@ -225,6 +225,23 @@ export async function loadBoardRuns(
    }
 }
 
+const runQueueSchema = z.object({
+   queued: z.boolean(),
+   position: z.number(),
+   running: z.number(),
+   paused: z
+      .object({ reason: z.string().nullable(), retryAfter: z.string().nullable() })
+      .nullable(),
+});
+export type RunQueue = z.infer<typeof runQueueSchema>;
+
+/** Where a queued run stands in line; `queued` is false once it has started. */
+export async function getRunQueue(runId: string): Promise<RunQueue> {
+   const parsed = runQueueSchema.safeParse(await apiFetch(`/api/v1/runs/${runId}/queue`));
+   if (!parsed.success) throw new Error('Run queue response was not recognized');
+   return parsed.data;
+}
+
 export async function getRun(runId: string): Promise<RunRecord> {
    const json: unknown = await apiFetch(`/api/v1/runs/${runId}`);
    const parsed = runSchema.safeParse(json);

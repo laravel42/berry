@@ -24,6 +24,7 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import Header from '@/components/layout/headers/settings/header';
 import MainLayout from '@/components/layout/main-layout';
 import {
+   checkAiRuntime,
    connectAiRuntime,
    disconnectAiRuntime,
    loadAiRuntimeCatalog,
@@ -162,6 +163,24 @@ export default function RuntimesList() {
       }
    };
 
+   const check = async (runtime: AiRuntimeDefinition) => {
+      setBusy(runtime.id);
+      try {
+         const result = await checkAiRuntime(runtime.id);
+         if (result.passed) toast.success(t('checkPassed', { name: runtime.name }));
+         else toast.error(t('checkFailed', { name: runtime.name, reason: result.message ?? '' }));
+         catalog.reload();
+      } catch (error) {
+         toast.error(
+            error instanceof Error
+               ? error.message
+               : t('checkFailed', { name: runtime.name, reason: '' })
+         );
+      } finally {
+         setBusy(null);
+      }
+   };
+
    const askConnect = (runtime: AiRuntimeDefinition) => {
       if (directInference(runtime)) {
          setToken('');
@@ -286,6 +305,9 @@ export default function RuntimesList() {
             }}
             onDisconnect={(runtime) => {
                if (busy === null) setDisconnecting(runtime);
+            }}
+            onCheck={(runtime) => {
+               if (busy === null) void check(runtime);
             }}
          />
 
@@ -430,6 +452,9 @@ function RuntimeCard({
    unavailable?: boolean;
    busy: boolean;
 }) {
+   const t = useTranslations('areas.runtimes');
+   // Berry stopped sending it tasks after repeated failures (runtime-health.ts).
+   const paused = runtime.health?.state === 'tripped';
    const identity = (
       <>
          <SettingsTile size="lg" className={titleHeight}>
@@ -450,9 +475,14 @@ function RuntimeCard({
             </div>
             <p
                data-settings-type="caption"
-               className="mt-1.5 line-clamp-3 min-h-[3lh] leading-[1.55] text-muted-foreground"
+               className={cn(
+                  'mt-1.5 line-clamp-3 min-h-[3lh] leading-[1.55]',
+                  paused ? 'text-destructive' : 'text-muted-foreground'
+               )}
             >
-               {runtime.unavailableReason ?? runtime.description}
+               {paused
+                  ? t('pausedReason', { reason: runtime.health?.lastFailure?.message ?? '' })
+                  : (runtime.unavailableReason ?? runtime.description)}
             </p>
          </div>
       </>

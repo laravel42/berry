@@ -242,6 +242,25 @@ const aiRuntimeConnectionSchema = z.object({
    lastCheckedAt: z.string().nullable(),
    lastError: z.string().nullable(),
 });
+/**
+ * Whether Berry has paused a runtime after repeated failures, and its last
+ * real check (`POST …/doctor`). Absent for a runtime with no record yet.
+ */
+const aiRuntimeHealthSchema = z.object({
+   runtimeKey: z.string(),
+   state: z.enum(['healthy', 'tripped']),
+   consecutiveFailures: z.number(),
+   lastFailure: z.object({ code: z.string(), message: z.string(), at: z.string() }).nullable(),
+   retryAfter: z.string().nullable(),
+   version: z.string().nullable(),
+   doctor: z
+      .object({
+         status: z.enum(['passed', 'failed']),
+         message: z.string().nullable(),
+         checkedAt: z.string(),
+      })
+      .nullable(),
+});
 const aiRuntimeDefinitionSchema = z.object({
    id: z.string(),
    name: z.string(),
@@ -272,6 +291,7 @@ const aiRuntimeDefinitionSchema = z.object({
    unavailableReason: z.string().nullable(),
    officialSources: z.array(z.string()),
    connection: aiRuntimeConnectionSchema.nullable(),
+   health: aiRuntimeHealthSchema.nullable().optional(),
 });
 const aiRuntimePreferenceSchema = z.object({
    runtimeId: z.string().nullable(),
@@ -487,6 +507,31 @@ export async function connectAiRuntime(
          send('POST', body)
       ),
       'AI runtime connection'
+   );
+}
+
+export type AiRuntimeHealth = z.infer<typeof aiRuntimeHealthSchema>;
+
+/** Runs a real check of the runtime now; a pass resumes a paused runtime. */
+export async function checkAiRuntime(runtimeId: string): Promise<{
+   passed: boolean;
+   message: string | null;
+   version: string | null;
+   health: AiRuntimeHealth | null;
+}> {
+   const schema = z.object({
+      passed: z.boolean(),
+      message: z.string().nullable(),
+      version: z.string().nullable(),
+      health: aiRuntimeHealthSchema.nullable(),
+   });
+   return parse(
+      schema,
+      await apiFetch<unknown>(
+         `/api/v1/runtimes/connections/${encodeURIComponent(runtimeId)}/doctor`,
+         send('POST', {})
+      ),
+      'AI runtime check'
    );
 }
 
