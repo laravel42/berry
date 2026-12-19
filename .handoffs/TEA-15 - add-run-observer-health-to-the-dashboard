@@ -1,0 +1,34 @@
+.handoffs/TEA-15 - add-run-observer-health-to-the-dashboard
+
+# Handoff from TEA-15
+
+Add run observer health to the dashboard
+
+All six review findings from Andrea's comment on PR #79 are fixed in the working tree, and the handoff is written.
+
+**Fixes**
+
+1. `frontend/components/common/usage/usage-work.tsx` — the learning fetch is now `getWorkspaceLearning(workspaceId).catch(() => null)`, so a 404 or transient failure can no longer replace the whole Usage work tab with an error; the observer renders only when it succeeded.
+2. `frontend/lib/usage.ts` — `learningActionSchema.runId` is now `z.string().nullable()`, matching the `ON DELETE SET NULL` on `learning_actions.run_id`.
+3. `frontend/components/common/usage/usage-observer.tsx` — model stat rows are keyed by `` `${row.runtime}/${row.model}` `` and a Runtime column shows the runtime, so the same model on two runtimes no longer produces duplicate keys.
+4. `usage-work.tsx` — the observer panel is computed before the empty-window early return and rendered in both branches, so it shows even when the window has no runs.
+5. `usage-observer.tsx` + `frontend/messages/en/areas.json` — known action kinds and stall reasons map to catalogue strings (`stall_auto_restart`, `stall_not_restarted`, `reasonTaskMovedOn`, `reasonBusy`, `reasonOther`); unknown kinds get a generic "other" label. No raw codes reach the screen.
+6. `areas.json` — the models hint now says the worst gap is the all-time ("ever") maximum, since `max_gap_seconds` only grows.
+
+**Checks**
+
+- `python3 scripts/check-locale-catalogues.py` — OK (1 locale, 19 namespaces).
+- `cd frontend && bun run lint` — 0 errors (7 pre-existing warnings in untouched files).
+- `cd frontend && bunx tsc --noEmit` — exit 0.
+- `bun run build:check` fails in `prepare:marketing` (bunx fetching astro@latest, no network); I verified via `git stash` that the pristine base fails identically, so it is environmental, not caused by this change.
+
+Handoff written at `.handoffs/TEA-15 - add-run-observer-health-to-the-dashboard` (first line is the path), naming the four changed files and the checks. Temporary patch scripts were removed.
+
+## Files
+- frontend/components/common/usage/usage-observer.tsx
+- frontend/components/common/usage/usage-work.tsx
+- frontend/lib/usage.ts
+- frontend/messages/en/areas.json
+
+Repository: laravel42/berry
+Branch: frontend-engineer/tea-15-add-run-observer-health-to-the
