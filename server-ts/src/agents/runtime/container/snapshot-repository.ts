@@ -145,7 +145,8 @@ export function snapshotRepository(options: {
          if (!checkpoint) {
             const report = await verify({
                session, directory, commands: await commandsFor(repo.verifyCommands, packages.get(session), directory),
-               env: baseCommitEnv(repo.snapshotCommit),
+               // The checkout's own baseline commit: the provider's is not in this repository.
+               env: baseCommitEnv(baseline),
                // A quiet suite must not read as a dead stream.
                onProgress: () => emit({ type: 'task.progress' }),
             });

@@ -352,7 +352,14 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
          workstationConnected: deps.allowLocalServices ?? false,
       });
       if (servicesStarted.note) await emitterSink(emit).appendOutput(envelope.runId, 'setup', servicesStarted.note);
-      const commandEnv = { ...baseCommitEnv(envelope.repo?.snapshotCommit), ...servicesStarted.env };
+      // The commit the run starts from, as this checkout knows it. A snapshot
+      // checkout is a fresh repository with one local commit: the provider's
+      // commit (repo.snapshotCommit) is not in it, so `git diff` against that
+      // failed and every changed-only test run fell back to the whole suite.
+      const localBase = directory
+         ? await workspace.exec('git rev-parse --verify -q HEAD', { cwd: directory }).then((result) => (result.exitCode === 0 ? result.stdout.trim() : null), () => null)
+         : null;
+      const commandEnv = { ...baseCommitEnv(localBase), ...servicesStarted.env };
       // The agent must know the per-run services exist and which env vars
       // carry them: the run log note alone is not something it reads.
       if (envelope.kind === 'agent' && Object.keys(servicesStarted.env).length > 0) {
