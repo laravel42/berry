@@ -101,6 +101,7 @@ import { RunLedger, RunTerminal } from './runs/ledger.ts';
 import { Dispatcher } from './runs/dispatcher.ts';
 import { FollowupWorker } from './runs/followups.ts';
 import { listenForRunEvents } from './runs/event-stream.ts';
+import { RunObserver } from './runs/observer.ts';
 import { snapshotCache } from './runtime/agent-tools/snapshot-cache.ts';
 import { publishRunArtifacts } from './runs/publish-artifacts.ts';
 import {
@@ -1704,6 +1705,12 @@ const dispatcher = new Dispatcher({
    ...(defaultTarget ? {} : { onlyAiRuntimeKeys: [...WORKSTATION_RUNTIME_KEYS] }),
 });
 dispatcher.start();
+
+// The auto-improve observer: watches every running run (companion ones too,
+// which the dispatcher's sweep skips) and restarts the silent ones, logging
+// each action to learning_actions.
+const runObserver = new RunObserver({ sql, markCancelled: (runId) => loopLedger.markCancelled(runId), logger });
+runObserver.start();
 
 // The canary: doctors each connected AI runtime daily and when its CLI version
 // changes, so a CLI release that breaks Berry pauses the runtime before tasks

@@ -114,6 +114,8 @@ export const EMPTIED_TABLES: readonly string[] = [
    'run_events',
    // Learned per-model stats: derived from runs, emptied with them.
    'run_model_stats',
+   // The observer's audit trail: derived from runs, emptied with them.
+   'learning_actions',
    'run_exchanges',
    'run_followups',
    'run_provider_events',
