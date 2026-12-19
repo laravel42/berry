@@ -207,6 +207,12 @@ export async function recordRunLearning(sql: Sql, runId: string): Promise<void> 
        WHERE run_id = ${runId} ORDER BY sequence`) as unknown as RunEventRow[];
    const summary = summarizeRunEvents(events);
    const findings = detectFindings(events);
+   // What the provider served from its cache, against everything the run sent.
+   const [usage] = await sql`
+      SELECT COALESCE(SUM(input_tokens), 0)::bigint AS input, COALESCE(SUM(cache_read_tokens), 0)::bigint AS cached
+        FROM task_usage WHERE run_id = ${runId}`;
+   const inputTokens = Number(usage?.input ?? 0);
+   const cachedTokens = Number(usage?.cached ?? 0);
    const durationMs =
       run.started_at && run.completed_at ? Math.max(0, new Date(run.completed_at as string).getTime() - new Date(run.started_at as string).getTime()) : 0;
    const model = (run.ai_model_id as string | null) ?? '';
@@ -217,10 +223,10 @@ export async function recordRunLearning(sql: Sql, runId: string): Promise<void> 
       const tx = transaction as unknown as Sql;
       const inserted = await tx`
          INSERT INTO run_insights (run_id, workspace_id, repository, model, runtime_key, status, duration_ms, steps, commands,
-                                   command_ms, max_gap_seconds, thinking_chars, findings)
+                                   command_ms, max_gap_seconds, thinking_chars, findings, input_tokens, cache_read_tokens)
          VALUES (${runId}, ${workspaceId}, ${repository}, ${model}, ${runtime}, ${status}, ${durationMs}, ${summary.steps},
                  ${summary.commands}, ${summary.commandMs}, ${Math.round(summary.maxGapSeconds)}, ${summary.thinkingChars},
-                 ${tx.json(findings as never)})
+                 ${tx.json(findings as never)}, ${inputTokens}, ${cachedTokens})
          ON CONFLICT (run_id) DO NOTHING
          RETURNING run_id`;
       // Already recorded: a cancel's notification can repeat.
@@ -229,9 +235,9 @@ export async function recordRunLearning(sql: Sql, runId: string): Promise<void> 
       const gap = Math.round(summary.maxGapSeconds);
       await tx`
          INSERT INTO run_model_stats (workspace_id, model, runtime_key, runs, total_tokens, max_gap_seconds, total_command_ms,
-                                      thinking_chars, succeeded, failed, cancelled, total_duration_ms, updated_at)
+                                      thinking_chars, succeeded, failed, cancelled, total_duration_ms, input_tokens, cache_read_tokens, updated_at)
          VALUES (${workspaceId}, ${model}, ${runtime}, 1, ${tokens}, ${gap}, ${summary.commandMs}, ${summary.thinkingChars},
-                 ${status === 'succeeded' ? 1 : 0}, ${status === 'failed' ? 1 : 0}, ${status === 'cancelled' ? 1 : 0}, ${durationMs}, now())
+                 ${status === 'succeeded' ? 1 : 0}, ${status === 'failed' ? 1 : 0}, ${status === 'cancelled' ? 1 : 0}, ${durationMs}, ${inputTokens}, ${cachedTokens}, now())
          ON CONFLICT (workspace_id, model, runtime_key) DO UPDATE SET
             runs = run_model_stats.runs + 1,
             total_tokens = run_model_stats.total_tokens + EXCLUDED.total_tokens,
@@ -242,6 +248,8 @@ export async function recordRunLearning(sql: Sql, runId: string): Promise<void> 
             failed = run_model_stats.failed + EXCLUDED.failed,
             cancelled = run_model_stats.cancelled + EXCLUDED.cancelled,
             total_duration_ms = run_model_stats.total_duration_ms + EXCLUDED.total_duration_ms,
+            input_tokens = run_model_stats.input_tokens + EXCLUDED.input_tokens,
+            cache_read_tokens = run_model_stats.cache_read_tokens + EXCLUDED.cache_read_tokens,
             updated_at = now()`;
       if (!repository) return;
       for (const finding of findings) {

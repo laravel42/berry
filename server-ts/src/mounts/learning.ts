@@ -48,7 +48,7 @@ function learningRoute(options: LearningMountOptions): Hono<{ Variables: ScopedV
       const [models, lessons, insights, actions] = await Promise.all([
          db.list(async (q) => q.sql`
             SELECT model, runtime_key, runs, succeeded, failed, cancelled, total_tokens, total_duration_ms,
-                   total_command_ms, thinking_chars, max_gap_seconds, updated_at
+                   total_command_ms, thinking_chars, max_gap_seconds, input_tokens, cache_read_tokens, updated_at
               FROM run_model_stats WHERE workspace_id = ${q.workspaceId}
              ORDER BY runs DESC, model ASC LIMIT 50`),
          db.list(async (q) => q.sql`
@@ -57,7 +57,7 @@ function learningRoute(options: LearningMountOptions): Hono<{ Variables: ScopedV
              ORDER BY hits DESC, last_seen_at DESC LIMIT 200`),
          db.list(async (q) => q.sql`
             SELECT n.run_id, n.repository, n.model, n.runtime_key, n.status, n.duration_ms, n.steps, n.commands,
-                   n.command_ms, n.max_gap_seconds, n.thinking_chars, n.findings, n.created_at,
+                   n.command_ms, n.max_gap_seconds, n.thinking_chars, n.findings, n.created_at, n.input_tokens, n.cache_read_tokens,
                    b.settings->>'issuePrefix' AS prefix, i.number AS issue_number, i.title AS issue_title
               FROM run_insights n
               JOIN runs r ON r.id = n.run_id
@@ -86,6 +86,7 @@ function learningRoute(options: LearningMountOptions): Hono<{ Variables: ScopedV
                averageCommandMs: runs > 0 ? Math.round(Number(row.total_command_ms) / runs) : null,
                averageThinkingChars: runs > 0 ? Math.round(Number(row.thinking_chars) / runs) : null,
                worstSilenceSeconds: Number(row.max_gap_seconds),
+               ...cacheShare(Number(row.input_tokens), Number(row.cache_read_tokens)),
                updatedAt: row.updated_at,
             };
          }),
@@ -114,6 +115,7 @@ function learningRoute(options: LearningMountOptions): Hono<{ Variables: ScopedV
             commandMs: Number(row.command_ms),
             worstSilenceSeconds: row.max_gap_seconds,
             thinkingChars: Number(row.thinking_chars),
+            ...cacheShare(Number(row.input_tokens), Number(row.cache_read_tokens)),
             findings: row.findings,
             recordedAt: row.created_at,
          })),
@@ -134,4 +136,20 @@ function learningRoute(options: LearningMountOptions): Hono<{ Variables: ScopedV
    });
 
    return route;
+}
+
+/** Below this much input, a cache share says nothing yet. */
+const CACHE_EVIDENCE_TOKENS = 100_000;
+
+/**
+ * How much of the prompt the provider served from its cache. A runtime that
+ * does not cache resends the whole conversation on every step, so its steps
+ * slow down as a run goes on: `notCaching` says so once there is enough input
+ * to tell.
+ */
+export function cacheShare(inputTokens: number, cachedTokens: number): { cachedShare: number | null; notCaching: boolean } {
+   const total = inputTokens + cachedTokens;
+   if (total <= 0) return { cachedShare: null, notCaching: false };
+   const share = cachedTokens / total;
+   return { cachedShare: Math.round(share * 1000) / 1000, notCaching: total >= CACHE_EVIDENCE_TOKENS && share < 0.1 };
 }

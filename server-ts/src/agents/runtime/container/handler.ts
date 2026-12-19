@@ -18,6 +18,7 @@ import { buildRunAgent, pinnedUserMessage, unpinAll } from '../agent.ts';
 import { baseCommitEnv, verify } from '../../verification.ts';
 import { startTestServices, type RunningServices } from '../test-services.ts';
 import { plannedChecks, readPackageChecks, runChecks } from './package-checks.ts';
+import { repositoryGuide } from './repository-guide.ts';
 import { logRuntimePrompt } from '../prompt-log.ts';
 import { classify } from '../failure.ts';
 import { nativeModelUnavailable, type ModelFactory } from '../model.ts';
@@ -455,7 +456,9 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
             ? plannedChecks(configured, configured.length === 0 ? await readPackageChecks(directory).catch(() => null) : null)
             : [];
          // No step-budget contract: nothing on this path counts steps or opens summarize.
-         const prompt = envelope.task.prompt + restoredNote(restored) + toolchain + checksNote(checks, false);
+         // The repository's own guide for agents, unless this CLI loads it itself.
+         const guide = directory ? await repositoryGuide(directory, envelope.runtime?.id).catch(() => '') : '';
+         const prompt = envelope.task.prompt + restoredNote(restored) + toolchain + guide + checksNote(checks, false);
          const processEnvelope: TaskEnvelope = {
             ...envelope,
             task: { ...envelope.task, prompt },
@@ -556,8 +559,9 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
       const configured = envelope.repo?.verifyCommands ?? [];
       const found = delivers && directory && configured.length === 0 ? await readPackageChecks(directory).catch(() => null) : null;
       const planned = delivers ? plannedChecks(configured, found) : [];
+      const guide = delivers && directory ? await repositoryGuide(directory, null).catch(() => '') : '';
       const prompt =
-         envelope.task.prompt + restoredNote(restored) + toolchain + checksNote(planned, true);
+         envelope.task.prompt + restoredNote(restored) + toolchain + guide + checksNote(planned, true);
       logRuntimePrompt(emit, 'system', systemPrompt);
       logRuntimePrompt(emit, 'user', prompt);
       // The task message is pinned: when the window cuts the conversation, the

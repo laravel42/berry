@@ -35,8 +35,8 @@ describe('learning mount', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
       theirs = await seedUsageWorld(sql, 'learning-other');
       token = await issueTestToken(sql, mine.userId);
       await sql`
-         INSERT INTO run_model_stats (workspace_id, model, runtime_key, runs, succeeded, failed, total_tokens, total_duration_ms)
-         VALUES (${mine.workspaceId}, 'mistral-5-0-flash', 'mistral', 4, 3, 1, 4000, 400000)`;
+         INSERT INTO run_model_stats (workspace_id, model, runtime_key, runs, succeeded, failed, total_tokens, total_duration_ms, input_tokens, cache_read_tokens)
+         VALUES (${mine.workspaceId}, 'mistral-5-0-flash', 'mistral', 4, 3, 1, 4000, 400000, 3800000, 0)`;
       await sql`
          INSERT INTO repository_lessons (workspace_id, repository, kind, lesson, hits) VALUES
             (${mine.workspaceId}, 'acme/app', 'piped_output', 'Run commands unpiped.', 3),
@@ -69,6 +69,8 @@ describe('learning mount', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
       assert.equal(body.models[0]?.successRate, 0.75);
       assert.equal(body.models[0]?.averageTokens, 1000);
       assert.equal(body.models[0]?.averageDurationMs, 100000);
+      // Nothing served from a cache across 3.8M input tokens: flagged.
+      assert.equal((body.models[0] as unknown as { notCaching: boolean }).notCaching, true);
       const byKind = Object.fromEntries(body.lessons.map((lesson) => [lesson.kind, lesson]));
       assert.equal(byKind.piped_output?.givenToRuns, true);
       // Seen once: kept, not yet told to runs.
