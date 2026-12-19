@@ -405,12 +405,17 @@
          "actionsEmpty": "No stalled runs; the observer has had nothing to do.",
          "stallAutoRestart": "stalled run auto-restarted",
          "stallNotRestarted": "stalled run not restarted",
+         "otherAction": "observer action",
          "silentFor": "silent for {span}",
+         "reasonTaskMovedOn": "the task moved on",
+         "reasonBusy": "another run was already live",
+         "reasonOther": "another reason",
          "at": "{age} ago",
          "modelsTitle": "Worst silence per model",
-         "modelsHint": "the longest gap between events in any run on that model",
+         "modelsHint": "the longest gap between events in any run on that model, ever",
          "modelsEmpty": "No model has run yet.",
          "model": "Model",
+         "runtime": "Runtime",
          "runs": "Runs",
          "worstSilence": "Worst silence"
       }

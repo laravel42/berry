@@ -39,10 +39,18 @@ export default function UsageObserver({
                      const silentMs = Number(
                         (action.detail as { silentForMs?: number } | null)?.silentForMs ?? NaN
                      );
-                     const reason =
+                     const rawReason =
                         action.detail && 'reason' in action.detail
                            ? String((action.detail as { reason?: unknown }).reason ?? '')
-                           : null;
+                           : '';
+                     const reason =
+                        rawReason === 'task_moved_on'
+                           ? t('reasonTaskMovedOn')
+                           : rawReason === 'busy'
+                             ? t('reasonBusy')
+                             : rawReason
+                               ? t('reasonOther')
+                               : null;
                      return (
                         <li key={action.id} className="flex flex-wrap items-baseline gap-x-2 py-2">
                            <span className="font-medium">
@@ -50,7 +58,7 @@ export default function UsageObserver({
                                  ? t('stallAutoRestart')
                                  : action.kind === 'stall_not_restarted'
                                    ? t('stallNotRestarted')
-                                   : action.kind}
+                                     : t('otherAction')}
                            </span>
                            {Number.isFinite(silentMs) ? (
                               <span className="text-muted-foreground">
@@ -80,15 +88,19 @@ export default function UsageObserver({
                      <thead className="text-left text-muted-foreground">
                         <tr>
                            <th className="py-1 pr-4 font-normal">{t('model')}</th>
+                           <th className="py-1 pr-4 font-normal">{t('runtime')}</th>
                            <th className="py-1 pr-4 text-right font-normal">{t('runs')}</th>
                            <th className="py-1 text-right font-normal">{t('worstSilence')}</th>
                         </tr>
                      </thead>
                      <tbody>
                         {worst.map((row) => (
-                           <tr key={row.model} className="border-t">
-                              <td className="max-w-[16rem] truncate py-1.5 pr-4" title={row.model}>
+                           <tr key={`${row.runtime}/${row.model}`} className="border-t">
+                              <td className="max-w-[14rem] truncate py-1.5 pr-4" title={row.model}>
                                  {row.model}
+                              </td>
+                              <td className="max-w-[8rem] truncate py-1.5 pr-4" title={row.runtime}>
+                                 {row.runtime}
                               </td>
                               <td className="py-1.5 pr-4 text-right tabular-nums">{row.runs}</td>
                               <td className="py-1.5 text-right tabular-nums">

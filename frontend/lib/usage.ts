@@ -312,7 +312,7 @@ const learningModelSchema = z.object({
 
 const learningActionSchema = z.object({
    id: z.string(),
-   runId: z.string(),
+   runId: z.string().nullable(),
    kind: z.string(),
    detail: z.record(z.string(), z.unknown()).nullable(),
    at: z.string(),
