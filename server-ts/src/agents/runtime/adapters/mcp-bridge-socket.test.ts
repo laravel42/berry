@@ -5,7 +5,7 @@ import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { BerryMcpHost } from './kiro-mcp.ts';
+import { BerryMcpHost, bridgeLaunch } from './kiro-mcp.ts';
 import { bridgeLogPath } from './mcp-bridge-socket.ts';
 import { RuntimeAdapterError } from './types.ts';
 
@@ -139,6 +139,43 @@ describe('BerryMcpHost connection supervision', () => {
          assert.equal(host.toolsListed, true);
          assert.equal(stopped, false);
          host.throwIfToolsUnreachable();
+      } finally {
+         await host.close();
+      }
+   });
+});
+
+describe('BerryMcpHost.verifyBridge', () => {
+   for (const kind of ['line', 'framed'] as const) {
+      it(`accepts the ${kind} bridge as every adapter launches it`, async () => {
+         const path = socketPath();
+         const host = new BerryMcpHost(path, [], process.cwd(), new AbortController().signal);
+         await host.listen();
+         try {
+            const launch = bridgeLaunch(kind, path);
+            assert.equal(launch.command, process.execPath);
+            assert.ok(!launch.args.includes(process.execPath), 'args never repeat the interpreter');
+            await host.verifyBridge(launch, 'Test CLI');
+            assert.equal(host.toolsListed, false, 'the check is not the CLI listing tools');
+         } finally {
+            await host.close();
+         }
+      });
+   }
+
+   it('refuses a command line that repeats the interpreter, before the CLI runs', async () => {
+      const path = socketPath();
+      const host = new BerryMcpHost(path, [], process.cwd(), new AbortController().signal);
+      await host.listen();
+      try {
+         const good = bridgeLaunch('line', path);
+         await assert.rejects(
+            host.verifyBridge({ command: good.command, args: [good.command, ...good.args] }, 'Test CLI'),
+            (error: unknown) =>
+               error instanceof RuntimeAdapterError &&
+               error.code === 'RUNTIME_PROTOCOL' &&
+               /Berry could not start its tools for Test CLI/.test(error.message)
+         );
       } finally {
          await host.close();
       }

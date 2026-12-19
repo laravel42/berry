@@ -8,7 +8,7 @@ import type { LifecycleEvent } from '../../../runtime/lifecycle.ts';
 import { ledgerToolName } from '../runtime-aliases.ts';
 import { logRuntimePrompt } from '../prompt-log.ts';
 import { runtimeTurnNoteFor } from '../tool-note.ts';
-import { BerryMcpHost } from './kiro-mcp.ts';
+import { BerryMcpHost, bridgeLaunch } from './kiro-mcp.ts';
 import {
    RuntimeAdapterError,
    type AgentProcessAdapter,
@@ -21,11 +21,6 @@ import {
    type RuntimePrincipalIsolation,
 } from './types.ts';
 
-// Vibe's embedded MCP client uses the standard MCP stdio transport:
-// newline-delimited JSON-RPC, one message per line. The plain line
-// passthrough bridge is the same one the Kiro, Kimi, Grok, and Qoder
-// adapters use.
-const BRIDGE = fileURLToPath(new URL('./kiro-mcp-bridge.ts', import.meta.url));
 
 /**
  * The only tools a Vibe run may have: Berry's MCP server's. Vibe names an MCP
@@ -373,6 +368,10 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
       const socketPath = join(process.platform === 'win32' ? tmpdir() : '/tmp', `berry-vibe-${randomSuffix()}.sock`);
       const host = new BerryMcpHost(socketPath, input.tools, input.workingDirectory, input.signal);
       await host.listen();
+      await host.verifyBridge(bridgeLaunch('line', socketPath), 'Mistral Vibe').catch(async (cause: unknown) => {
+         await host.close();
+         throw cause;
+      });
       // Vibe reads MCP server config from the project's `.vibe/config.toml`
       // (with --trust) or the user's `~/.vibe/config.toml`. Berry must not
       // touch the user's real config, so it writes `.vibe/config.toml` into
@@ -478,7 +477,11 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
     */
    async #writeProjectConfig(dir: string, path: string, socketPath: string): Promise<void> {
       await mkdir(dir, { recursive: true, mode: 0o700 });
-      const argv = tomlArray([process.execPath, '--experimental-strip-types', BRIDGE, socketPath]);
+      // `command` is the interpreter and `args` follow it, as in argv[1..]:
+      // repeating the interpreter here makes node run its own binary as a
+      // script, the bridge never starts, and Vibe reports mcp_transport_failed.
+      const launch = bridgeLaunch('line', socketPath);
+      const argv = tomlArray(launch.args);
       // Vibe expects [[mcp_servers]] with a `transport` discriminator field.
       // The allowlist is written here as well as passed as flags, so a Vibe
       // build that reads one and not the other still runs only Berry's tools.
@@ -489,7 +492,7 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
          '[[mcp_servers]]',
          'name = "berry"',
          'transport = "stdio"',
-         `command = ${tomlString(process.execPath)}`,
+         `command = ${tomlString(launch.command)}`,
          `args = ${argv}`,
          '',
       ].join('\n');

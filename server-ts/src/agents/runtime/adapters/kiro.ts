@@ -10,7 +10,7 @@ import { KiroAcpClient, classifyKiroText, redactSecret, spawnKiroProcess, type K
 import { acpToolName, ledgerToolName } from '../runtime-aliases.ts';
 import { logRuntimePrompt } from '../prompt-log.ts';
 import { runtimeToolNote, runtimeTurnNoteFor } from '../tool-note.ts';
-import { BerryMcpHost } from './kiro-mcp.ts';
+import { BerryMcpHost, bridgeLaunch } from './kiro-mcp.ts';
 import type {
    AgentProcessAdapter,
    AgentProcessResult,
@@ -29,7 +29,6 @@ const DEFAULT_DEADLINE_MS = 2 * 60 * 60 * 1000;
 /** Boardless chat has no checkout; two hours of silence is a stuck CLI, not a long task. */
 const CHAT_PROMPT_MS = 90_000;
 const HANDSHAKE_MS = 20_000;
-const BRIDGE = fileURLToPath(new URL('./kiro-mcp-bridge.ts', import.meta.url));
 
 /**
  * macOS `sockaddr_un.sun_path` is 104 bytes, including the trailing NUL, so a
@@ -242,6 +241,10 @@ export class KiroAgentAdapter implements AgentProcessAdapter {
       const socketPath = kiroMcpSocketPath();
       const host = new BerryMcpHost(socketPath, sessionTools, input.workingDirectory, input.signal);
       await host.listen();
+      await host.verifyBridge(bridgeLaunch('line', socketPath), 'Kiro CLI').catch(async (cause: unknown) => {
+         await host.close();
+         throw cause;
+      });
       const client = await this.#open(input.stateDirectory, handlers);
       let sessionId = '';
       let timedOut = false;
@@ -511,8 +514,7 @@ export function kiroCallAllowed(params: unknown, allowed: ReadonlySet<string>): 
 function berryMcpServer(socketPath: string): unknown {
    return {
       name: 'berry',
-      command: process.execPath,
-      args: ['--experimental-strip-types', BRIDGE, socketPath],
+      ...bridgeLaunch('line', socketPath),
       env: [],
    };
 }

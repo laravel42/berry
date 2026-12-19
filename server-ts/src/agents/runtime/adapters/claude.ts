@@ -10,7 +10,7 @@ import { leakedInvokes, MAX_LEAKED_TOOL_ROUNDS, proseBesideInvokes, resumeAfterL
 import { ledgerToolName } from '../runtime-aliases.ts';
 import { logRuntimePrompt } from '../prompt-log.ts';
 import { runtimeTurnNoteFor } from '../tool-note.ts';
-import { BerryMcpHost } from './kiro-mcp.ts';
+import { BerryMcpHost, bridgeLaunch } from './kiro-mcp.ts';
 import {
    RuntimeAdapterError,
    type AgentProcessAdapter,
@@ -23,7 +23,6 @@ import {
    type RuntimePrincipalIsolation,
 } from './types.ts';
 
-const BRIDGE = fileURLToPath(new URL('./claude-mcp-bridge.ts', import.meta.url));
 
 /** Aliases `claude --model` accepts. The CLI maps each one to its current model. */
 const MODELS: readonly RuntimeModel[] = [
@@ -232,6 +231,10 @@ export class ClaudeAgentAdapter implements AgentProcessAdapter {
       const socketPath = join(process.platform === 'win32' ? tmpdir() : '/tmp', `berry-claude-${randomBytes(8).toString('hex')}.sock`);
       const host = new BerryMcpHost(socketPath, input.tools, input.workingDirectory, input.signal);
       await host.listen();
+      await host.verifyBridge(bridgeLaunch('framed', socketPath), 'Claude Code').catch(async (cause: unknown) => {
+         await host.close();
+         throw cause;
+      });
       const configPath = join(input.stateDirectory, 'mcp.json');
       const instructionsPath = join(input.stateDirectory, 'instructions.txt');
       await writeFile(
@@ -239,8 +242,7 @@ export class ClaudeAgentAdapter implements AgentProcessAdapter {
          `${JSON.stringify({
             mcpServers: {
                berry: {
-                  command: process.execPath,
-                  args: ['--experimental-strip-types', BRIDGE, socketPath],
+                  ...bridgeLaunch('framed', socketPath),
                },
             },
          })}\n`

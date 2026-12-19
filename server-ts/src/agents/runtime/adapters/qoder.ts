@@ -9,7 +9,7 @@ import { KiroAcpClient, spawnKiroProcess, type KiroChild, type KiroSpawn } from 
 import { acpToolName, ledgerToolName } from '../runtime-aliases.ts';
 import { logRuntimePrompt } from '../prompt-log.ts';
 import { runtimeTurnNoteFor } from '../tool-note.ts';
-import { BerryMcpHost } from './kiro-mcp.ts';
+import { BerryMcpHost, bridgeLaunch } from './kiro-mcp.ts';
 import {
    RuntimeAdapterError,
    type AgentProcessAdapter,
@@ -26,7 +26,6 @@ export type QoderLauncher = (spec: KiroSpawn) => KiroChild;
 
 const DEFAULT_DEADLINE_MS = 2 * 60 * 60 * 1000;
 const HANDSHAKE_MS = 20_000;
-const BRIDGE = fileURLToPath(new URL('./kiro-mcp-bridge.ts', import.meta.url));
 
 /**
  * `sockaddr_un.sun_path` on macOS is 104 bytes including the trailing NUL, so
@@ -257,6 +256,10 @@ export class QoderAgentAdapter implements AgentProcessAdapter {
       const socketPath = qoderMcpSocketPath();
       const host = new BerryMcpHost(socketPath, input.tools, input.workingDirectory, input.signal);
       await host.listen();
+      await host.verifyBridge(bridgeLaunch('line', socketPath), 'Qoder CLI').catch(async (cause: unknown) => {
+         await host.close();
+         throw cause;
+      });
       const client = this.#open(input.workingDirectory, handlers);
       let sessionId = '';
       let timedOut = false;
@@ -421,8 +424,7 @@ function initializeParams(): unknown {
 function berryMcpServer(socketPath: string): unknown {
    return {
       name: 'berry',
-      command: process.execPath,
-      args: ['--experimental-strip-types', BRIDGE, socketPath],
+      ...bridgeLaunch('line', socketPath),
       env: [],
    };
 }

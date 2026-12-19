@@ -9,7 +9,7 @@ import type { LifecycleEvent } from '../../../runtime/lifecycle.ts';
 import { ledgerToolName } from '../runtime-aliases.ts';
 import { logRuntimePrompt } from '../prompt-log.ts';
 import { runtimeTurnNoteFor } from '../tool-note.ts';
-import { BerryMcpHost } from './kiro-mcp.ts';
+import { BerryMcpHost, bridgeLaunch } from './kiro-mcp.ts';
 import {
    RuntimeAdapterError,
    type AgentProcessAdapter,
@@ -22,7 +22,6 @@ import {
    type RuntimePrincipalIsolation,
 } from './types.ts';
 
-const BRIDGE = fileURLToPath(new URL('./claude-mcp-bridge.ts', import.meta.url));
 
 const INHERITED = [
    'PATH',
@@ -224,6 +223,10 @@ export class CodexAgentAdapter implements AgentProcessAdapter {
       const catalog = await this.#catalogWithoutApplyPatch(input.stateDirectory);
       const host = new BerryMcpHost(socketPath, input.tools, input.workingDirectory, input.signal);
       await host.listen();
+      await host.verifyBridge(bridgeLaunch('framed', socketPath), 'Codex CLI').catch(async (cause: unknown) => {
+         await host.close();
+         throw cause;
+      });
       const model = runtime.model;
       const args = [
          'exec',
@@ -249,9 +252,9 @@ export class CodexAgentAdapter implements AgentProcessAdapter {
          '--config',
          `model_catalog_json=${tomlString(catalog)}`,
          '--config',
-         `mcp_servers.berry.command=${tomlString(process.execPath)}`,
+         `mcp_servers.berry.command=${tomlString(bridgeLaunch('framed', socketPath).command)}`,
          '--config',
-         `mcp_servers.berry.args=${tomlArray(['--experimental-strip-types', BRIDGE, socketPath])}`,
+         `mcp_servers.berry.args=${tomlArray(bridgeLaunch('framed', socketPath).args)}`,
          // `codex exec` asks for nothing, so an MCP call is refused unless
          // the server is pre-approved.
          '--config',

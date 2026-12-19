@@ -9,7 +9,7 @@ import type { LifecycleEvent } from '../../../runtime/lifecycle.ts';
 import { ledgerToolName } from '../runtime-aliases.ts';
 import { logRuntimePrompt } from '../prompt-log.ts';
 import { runtimeTurnNoteFor } from '../tool-note.ts';
-import { BerryMcpHost } from './kiro-mcp.ts';
+import { BerryMcpHost, bridgeLaunch } from './kiro-mcp.ts';
 import {
    RuntimeAdapterError,
    type AgentProcessAdapter,
@@ -22,7 +22,6 @@ import {
    type RuntimePrincipalIsolation,
 } from './types.ts';
 
-const BRIDGE = fileURLToPath(new URL('./claude-mcp-bridge.ts', import.meta.url));
 
 const INHERITED = [
    'PATH',
@@ -225,6 +224,10 @@ export class CursorAgentAdapter implements AgentProcessAdapter {
       const socketPath = join(process.platform === 'win32' ? tmpdir() : '/tmp', `berry-cursor-${randomBytes(8).toString('hex')}.sock`);
       const host = new BerryMcpHost(socketPath, input.tools, input.workingDirectory, input.signal);
       await host.listen();
+      await host.verifyBridge(bridgeLaunch('framed', socketPath), 'Cursor CLI').catch(async (cause: unknown) => {
+         await host.close();
+         throw cause;
+      });
       const model = runtime.model;
       const args = [
          '--print',
@@ -399,8 +402,7 @@ function mcpConfig(socketPath: string): string {
    return JSON.stringify({
       mcpServers: {
          berry: {
-            command: process.execPath,
-            args: ['--experimental-strip-types', BRIDGE, socketPath],
+            ...bridgeLaunch('framed', socketPath),
          },
       },
    });

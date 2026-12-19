@@ -105,6 +105,16 @@ describe('Mistral Vibe adapter', () => {
          assert.match(config, /^enabled_tools = \["berry_\*", "mcp_berry\*"\]$/m);
          assert.match(config, /^disabled_tools = \[.*"bash".*"process_start".*\]$/m);
          assert.match(config, /\[\[mcp_servers\]\]\nname = "berry"/);
+         // The bridge's argv after the interpreter: the interpreter itself
+         // must not be repeated, or node runs its binary as a script.
+         const command = /^command = (".*")$/m.exec(config)?.[1];
+         const bridgeArgs = /^args = (\[.*\])$/m.exec(config)?.[1];
+         assert.ok(command && bridgeArgs);
+         const argv = JSON.parse(bridgeArgs) as string[];
+         assert.equal(JSON.parse(command), process.execPath);
+         assert.equal(argv[0], '--experimental-strip-types');
+         assert.match(argv[1] ?? '', /kiro-mcp-bridge\.ts$/);
+         assert.ok(!argv.includes(process.execPath));
       } finally {
          await rm(directory, { recursive: true, force: true });
       }

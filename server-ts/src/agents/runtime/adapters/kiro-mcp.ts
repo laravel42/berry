@@ -1,5 +1,7 @@
+import { spawn } from 'node:child_process';
 import { chmod, readFile, rm } from 'node:fs/promises';
 import { createServer, type Server, type Socket } from 'node:net';
+import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import type { Tool, ToolContext } from '@strands-agents/sdk';
 import { WORKDIR_KEY } from '../command-tool.ts';
@@ -15,6 +17,34 @@ import { RuntimeAdapterError } from './types.ts';
  */
 const DEFAULT_CONNECT_TIMEOUT_MS = 90_000;
 const BRIDGE_LOG_POLL_MS = 500;
+
+const BRIDGES = {
+   /** One JSON-RPC message per line: Kiro, Kimi, Grok, Qoder, Mistral Vibe. */
+   line: fileURLToPath(new URL('./kiro-mcp-bridge.ts', import.meta.url)),
+   /** Lines or Content-Length frames: Claude Code, Codex, Cursor. */
+   framed: fileURLToPath(new URL('./claude-mcp-bridge.ts', import.meta.url)),
+} as const;
+
+export type BridgeKind = keyof typeof BRIDGES;
+
+/** How a CLI starts Berry's MCP bridge: an interpreter and the arguments after it. */
+export interface BridgeLaunch {
+   command: string;
+   args: string[];
+}
+
+/**
+ * The one place a bridge command line is built. Every adapter writes this
+ * into its CLI's MCP config, in whatever shape that CLI reads, and the host
+ * checks it with `verifyBridge` before the CLI starts. `args` never repeat
+ * `command`: a CLI runs `command args...`, and node handed its own binary as
+ * the script never reaches the bridge.
+ */
+export function bridgeLaunch(kind: BridgeKind, socketPath: string): BridgeLaunch {
+   return { command: process.execPath, args: ['--experimental-strip-types', BRIDGES[kind], socketPath] };
+}
+
+const VERIFY_TIMEOUT_MS = 10_000;
 
 function connectTimeout(): number {
    const configured = Number(process.env.BERRY_MCP_CONNECT_TIMEOUT_MS);
@@ -76,6 +106,55 @@ export class BerryMcpHost {
       await new Promise<void>((resolve) => this.#server.close(() => resolve()));
       await rm(this.#socketPath, { force: true });
       await rm(bridgeLogPath(this.#socketPath), { force: true });
+   }
+
+   /**
+    * Starts the bridge exactly as the CLI will and asks it one question. A
+    * command line that cannot reach Berry's tools fails here, before the CLI
+    * runs: every CLI otherwise starts without the server, works without
+    * Berry's tools, and may even finish and report success.
+    */
+   async verifyBridge(launch: BridgeLaunch, runtimeName: string): Promise<void> {
+      const problem = await new Promise<string | null>((resolve) => {
+         let settled = false;
+         let stderr = '';
+         let stdout = '';
+         const child = spawn(launch.command, launch.args, { stdio: ['pipe', 'pipe', 'pipe'] });
+         const finish = (value: string | null) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            child.kill();
+            resolve(value);
+         };
+         const timer = setTimeout(() => finish(`the bridge did not answer within ${VERIFY_TIMEOUT_MS / 1000}s`), VERIFY_TIMEOUT_MS);
+         child.on('error', (cause) => finish(`the bridge could not start: ${cause.message}`));
+         child.stderr.on('data', (chunk: Buffer) => {
+            stderr += chunk.toString('utf8');
+         });
+         child.stdout.on('data', (chunk: Buffer) => {
+            stdout += chunk.toString('utf8');
+            const newline = stdout.indexOf('\n');
+            if (newline === -1) return;
+            try {
+               const reply = JSON.parse(stdout.slice(0, newline)) as { id?: unknown; result?: unknown };
+               finish(reply.id === 0 && reply.result ? null : 'the bridge sent an unexpected reply');
+            } catch {
+               finish('the bridge wrote something that is not JSON-RPC');
+            }
+         });
+         child.on('exit', (code) => finish(`the bridge exited ${code ?? 'on a signal'}${stderr.trim() ? `: ${stderr.trim().slice(-300)}` : ''}`));
+         child.stdin.on('error', () => undefined);
+         child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'ping' })}\n`);
+      });
+      await rm(bridgeLogPath(this.#socketPath), { force: true });
+      if (problem) {
+         throw new RuntimeAdapterError(
+            'RUNTIME_PROTOCOL',
+            `Berry could not start its tools for ${runtimeName} (${launch.command} ${launch.args.join(' ')}): ${problem}`,
+            true
+         );
+      }
    }
 
    /** Whether the CLI has listed Berry's tools on this run. */

@@ -8,7 +8,7 @@ import type { LifecycleEvent } from '../../../runtime/lifecycle.ts';
 import { acpToolName, ledgerToolName } from '../runtime-aliases.ts';
 import { logRuntimePrompt } from '../prompt-log.ts';
 import { runtimeTurnNoteFor } from '../tool-note.ts';
-import { BerryMcpHost } from './kiro-mcp.ts';
+import { BerryMcpHost, bridgeLaunch } from './kiro-mcp.ts';
 import {
    RuntimeAdapterError,
    type AgentProcessAdapter,
@@ -263,6 +263,10 @@ export class GrokAgentAdapter implements AgentProcessAdapter {
       const socketPath = join(process.platform === 'win32' ? tmpdir() : '/tmp', `berry-grok-${randomSuffix()}.sock`);
       const host = new BerryMcpHost(socketPath, input.tools, input.workingDirectory, input.signal);
       await host.listen();
+      await host.verifyBridge(bridgeLaunch('line', socketPath), 'Grok CLI').catch(async (cause: unknown) => {
+         await host.close();
+         throw cause;
+      });
       // Grok reads MCP servers only from a `config.toml` in the cwd, the git
       // root, or `$GROK_HOME`. Writing one into the working directory would put
       // the socket path and bridge command into the tree Berry commits, so
@@ -368,11 +372,14 @@ export class GrokAgentAdapter implements AgentProcessAdapter {
       for (const name of LINKED_FROM_REAL_HOME) {
          await symlink(join(realHome, name), join(grokHome, name)).catch(() => undefined);
       }
-      const argv = tomlArray([process.execPath, '--experimental-strip-types', BRIDGE, socketPath]);
+      // `args` follow `command` (the interpreter); repeating the interpreter
+      // here makes node run its own binary and the bridge never starts.
+      const launch = bridgeLaunch('line', socketPath);
+      const argv = tomlArray(launch.args);
       // `[mcp_servers]` is read from this private home. The session login lives
       // in the symlinked `auth.json`, not in `config.toml`, so a Berry-only
       // config.toml here does not drop the user's login.
-      const toml = `[mcp_servers.berry]\ncommand = ${tomlString(process.execPath)}\nargs = ${argv}\nenabled = true\n`;
+      const toml = `[mcp_servers.berry]\ncommand = ${tomlString(launch.command)}\nargs = ${argv}\nenabled = true\n`;
       await writeFile(join(grokHome, 'config.toml'), toml);
    }
 
