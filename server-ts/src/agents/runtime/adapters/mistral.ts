@@ -725,7 +725,15 @@ function vibeThinkingLine(override: string | null | undefined, levels: readonly 
 export const VIBE_TOOL_NOTE =
    '\nBerry tools on Vibe\n' +
    "Berry's tools are `tools.mcp_berry.<name>` inside run_typescript, for example `tools.mcp_berry.run_command`. " +
-   "Vibe's own file, shell, process and sub-agent tools are switched off; use Berry's. " +
+   // Vibe always puts its own file_system namespace in the program, and no
+   // setting removes it: on 2026-12-19 a run spent four steps on refused
+   // file_system.bash and file_system.edit calls, then edited by writing
+   // Python patch scripts. Said by name, so the first call is the right one.
+   '`tools.file_system.bash`, `tools.file_system.edit`, `tools.file_system.write_file`, `tools.file_system.read_file` ' +
+   'and `tools.process.*` are visible in the program, but every call to them is refused here. ' +
+   'Edit with `tools.mcp_berry.edit_file`, create files with `tools.mcp_berry.write_file`, read with ' +
+   '`tools.mcp_berry.read_repository_file`, and run commands with `tools.mcp_berry.run_command`. ' +
+   'Do not write scripts that edit files: edit_file does it in one call. ' +
    'Each step costs a full model round, so do independent work in one program: read several files, or run several ' +
    'quick commands, with `await Promise.all([...])`, and look at all the results before the next step. ' +
    'read_repository_file takes fromLine and toLine to read just a range. ' +

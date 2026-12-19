@@ -22,6 +22,21 @@ interface Rule {
 
 const RULES: readonly Rule[] = [
    {
+      // The CLI could not read its own sign-in because the system keyring is
+      // locked or waiting on an unlock prompt. Retrying cannot help until a
+      // person unlocks it: on 2026-12-19 one locked keyring cost a failed run
+      // and two retries within a minute. Not retryable; the runtime pauses
+      // (runs/runtime-health.ts) and the message says what to do.
+      code: 'AI_RUNTIME_KEYRING_LOCKED',
+      retryable: false,
+      patterns: [
+         /keyring has not answered/i,
+         /can'?t read your [\w .-]*sign-?in from the credential store/i,
+         /unlock the (system |os )?keyring/i,
+         /(secret service|keyring)[^.]*\b(is )?locked\b/i,
+      ],
+   },
+   {
       // The CLI refused its own configuration: Berry's per-run config, or a
       // setting a new CLI release no longer accepts.
       code: 'RUNTIME_PROTOCOL',

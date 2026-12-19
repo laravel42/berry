@@ -33,3 +33,17 @@ describe('classifyRuntimeFailure', () => {
       assert.equal(quota.code, 'QUOTA_EXHAUSTED');
    });
 });
+
+test('a locked system keyring is its own non-retryable failure, whatever the CLI calls it', () => {
+   const vibe = classifyRuntimeFailure({
+      code: 'RUNTIME_ERROR',
+      message:
+         "Reading API keys from the system keyring (set them as environment variables to skip this)\nError: Can't read your Mistral sign-in from the credential store (The OS keyring has not answered for OIDC credentials). Unlock the system keyring or approve its prompt.",
+      retryable: true,
+   });
+   assert.equal(vibe.code, 'AI_RUNTIME_KEYRING_LOCKED');
+   assert.equal(vibe.retryable, false);
+   assert.equal(classifyRuntimeFailure({ code: 'RUNTIME_ERROR', message: 'The keyring is locked.', retryable: true }).code, 'AI_RUNTIME_KEYRING_LOCKED');
+   // Unrelated failures are left alone.
+   assert.equal(classifyRuntimeFailure({ code: 'RUNTIME_ERROR', message: 'socket hang up', retryable: true }).code, 'RUNTIME_ERROR');
+});

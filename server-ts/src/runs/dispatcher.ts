@@ -1,3 +1,4 @@
+import { recordRunLearning } from './learning.ts';
 import { withinTx, type Sql } from '../db/pool.ts';
 import type { Logger } from '../observability/log.ts';
 import { retryAfterFault } from './continuation.ts';
@@ -517,6 +518,11 @@ export class Dispatcher {
    async #giveUp(runId: string, owned: boolean, failure: AbandonReason = ABANDONED): Promise<void> {
       try {
          if (!(await this.#abandon(runId, owned, failure))) return;
+         // Written straight to the row, so the end-of-run hooks never fired
+         // and the learning loop missed exactly the runs that went wrong.
+         void recordRunLearning(this.#sql, runId).catch((error: unknown) =>
+            this.#logger.error('could not record what an abandoned run taught', { runId, error: message(error) })
+         );
          const retry = await retryAfterFault(this.#sql, { runId });
          this.#logger.info('recorded an abandoned run', {
             runId,

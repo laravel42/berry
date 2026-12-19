@@ -346,6 +346,14 @@ describe('run dispatcher', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is not
       // And it reaches the stream a person watches.
       const events = await runs.events(run.id, null, 10);
       assert.equal(events.at(-1)?.type, 'run.failed');
+
+      // And the learning loop records it, though no end-of-run hook fired.
+      let insight: unknown;
+      for (let wait = 0; wait < 40 && !insight; wait += 1) {
+         [insight] = await sql`SELECT status FROM run_insights WHERE run_id = ${run.id}`;
+         if (!insight) await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.equal((insight as { status?: string } | undefined)?.status, 'failed');
    });
 
    test('a run whose owner is gone is collected from its runtime when the runtime still holds it', async () => {
