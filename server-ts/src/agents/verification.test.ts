@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { baseCommitEnv, isReadOnlyCheck, summarise, verify } from './verification.ts';
+import { LocalSession } from './runtime/container/local-session.ts';
 import type { ExecOptions, ExecResult, ExecutionSession } from '../execution/driver.ts';
 
 /**
@@ -50,6 +55,7 @@ test('every command runs in the checkout, in the order given', async () => {
       session,
       directory: 'frontend',
       commands: ['pnpm lint', 'pnpm test'],
+      reuse: false,
    });
 
    assert.equal(report.passed, true);
@@ -103,6 +109,7 @@ test('a set cut short by the budget says so and does not report as passed', asyn
       commands: ['first', 'second', 'third'],
       totalBudgetMs: 150,
       clock: tickingClock(100),
+      reuse: false,
    });
 
    assert.equal(report.complete, false);
@@ -119,6 +126,7 @@ test('no command may outlast what is left of the budget', async () => {
       commandTimeoutMs: 60_000,
       totalBudgetMs: 10_000,
       clock: tickingClock(1_000),
+      reuse: false,
    });
    for (const call of calls) {
       assert.ok((call.timeoutMs ?? Infinity) <= 10_000, `unbounded: ${call.timeoutMs}`);
@@ -137,7 +145,7 @@ test('no commands means no evidence, which is not a pass', async () => {
 
 test('blank entries are skipped rather than run as empty commands', async () => {
    const { session, calls } = fakeSession(() => ({ exitCode: 0 }));
-   const report = await verify({ session, directory: 'f', commands: ['  ', 'pnpm test', ''] });
+   const report = await verify({ session, directory: 'f', commands: ['  ', 'pnpm test', ''], reuse: false });
    assert.equal(calls.length, 1);
    assert.equal(report.results.length, 1);
 });
@@ -232,7 +240,7 @@ test('every check gets the base commit, so a test runner can run only what the c
       },
    };
    const base = 'a'.repeat(40);
-   await verify({ session, directory: '/work', commands: ['pnpm test', 'pnpm lint'], env: baseCommitEnv(base) });
+   await verify({ session, directory: '/work', commands: ['pnpm test', 'pnpm lint'], env: baseCommitEnv(base), reuse: false });
    assert.deepEqual(seen, [{ BERRY_BASE_COMMIT: base }, { BERRY_BASE_COMMIT: base }]);
 });
 
@@ -242,3 +250,108 @@ test('a missing or malformed base commit sets nothing', () => {
    assert.deepEqual(baseCommitEnv('main; rm -rf /'), {});
    assert.deepEqual(baseCommitEnv('4f2a9c1'), { BERRY_BASE_COMMIT: '4f2a9c1' });
 });
+
+/** A real temporary git repository, so the tree fingerprint is real. */
+function gitWorkspace(git = true): { dir: string; session: LocalSession; cleanup: () => void } {
+   const dir = mkdtempSync(join(tmpdir(), 'berry-verify-'));
+   if (git) execFileSync('git', ['init', '-q'], { cwd: dir });
+   writeFileSync(join(dir, 'file.txt'), 'one\n');
+   const session = new LocalSession({ id: 'verify', root: dir });
+   return { dir, session, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+test('a pass on the same tree is not run again', async () => {
+   const { session, cleanup } = gitWorkspace();
+   try {
+      await session.open();
+      const first = await verify({ session, directory: '.', commands: ['true'] });
+      assert.equal(first.passed, true);
+      assert.equal(first.results[0]?.reused, undefined);
+      const second = await verify({ session, directory: '.', commands: ['true'] });
+      assert.equal(second.results[0]?.reused, true);
+      assert.match(summarise(second), /not run again on the same tree/);
+   } finally {
+      cleanup();
+   }
+});
+
+test('a change under an installed folder is still the same tree', async () => {
+   const { dir, session, cleanup } = gitWorkspace();
+   try {
+      await session.open();
+      await verify({ session, directory: '.', commands: ['true'] });
+      mkdirSync(join(dir, 'node_modules', 'some-pkg'), { recursive: true });
+      writeFileSync(join(dir, 'node_modules', 'some-pkg', 'index.js'), 'x');
+      const second = await verify({ session, directory: '.', commands: ['true'] });
+      assert.equal(second.results[0]?.reused, true);
+   } finally {
+      cleanup();
+   }
+});
+
+test('an edited file runs the check again', async () => {
+   const { dir, session, cleanup } = gitWorkspace();
+   try {
+      await session.open();
+      await verify({ session, directory: '.', commands: ['true'] });
+      writeFileSync(join(dir, 'file.txt'), 'two\n');
+      const second = await verify({ session, directory: '.', commands: ['true'] });
+      assert.equal(second.results[0]?.reused, undefined);
+      assert.equal(second.passed, true);
+   } finally {
+      cleanup();
+   }
+});
+
+test('a failure is never reused', async () => {
+   const { session, cleanup } = gitWorkspace();
+   try {
+      await session.open();
+      const first = await verify({ session, directory: '.', commands: ['false'] });
+      assert.equal(first.passed, false);
+      const second = await verify({ session, directory: '.', commands: ['false'] });
+      assert.equal(second.results[0]?.reused, undefined);
+      assert.equal(second.passed, false);
+   } finally {
+      cleanup();
+   }
+});
+
+test('reuse: false runs every command again', async () => {
+   const { session, cleanup } = gitWorkspace();
+   try {
+      await session.open();
+      await verify({ session, directory: '.', commands: ['true'] });
+      const second = await verify({ session, directory: '.', commands: ['true'], reuse: false });
+      assert.equal(second.results[0]?.reused, undefined);
+   } finally {
+      cleanup();
+   }
+});
+
+test('the real index is untouched by the fingerprint', async () => {
+   const { dir, session, cleanup } = gitWorkspace();
+   try {
+      await session.open();
+      const before = execFileSync('git', ['status', '--porcelain'], { cwd: dir, encoding: 'utf8' });
+      await verify({ session, directory: '.', commands: ['true'] });
+      const after = execFileSync('git', ['status', '--porcelain'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(after, before);
+      assert.match(after, /\?\? file\.txt/);
+   } finally {
+      cleanup();
+   }
+});
+
+test('outside a repository nothing is reused', async () => {
+   const { session, cleanup } = gitWorkspace(false);
+   try {
+      await session.open();
+      await verify({ session, directory: '.', commands: ['true'] });
+      const second = await verify({ session, directory: '.', commands: ['true'] });
+      assert.equal(second.results[0]?.reused, undefined);
+   } finally {
+      cleanup();
+   }
+});
+

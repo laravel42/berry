@@ -1,0 +1,34 @@
+.handoffs/TEA-18 - berry-runs-the-checks-once-at-end-of-turn-agents-stop-running-tests-themselves
+
+# Handoff from TEA-18
+
+Berry runs the checks once at end of turn; agents stop running tests themselves
+
+TEA-18 is complete and committed as `ca0e941` on master.
+
+**What was built (server-ts only):**
+
+1. **`src/agents/runtime/test-commands.ts`** (new) — `isTestCommand()` splits a command on `&&`, `||`, `;`, `|`, and newlines, skips env assignments and wrappers (`timeout`, `env`, `npx`, `uv run`, `bundle exec`, `cd x && …`), and matches all the runners in the spec while leaving builds, `tsc --noEmit`, greps, and installs alone.
+
+2. **`command-tool.ts`** — `CommandToolScope` gains `checks?: () => readonly string[]`; when non-empty and the command is a test run, `run_command` refuses without executing and tells the agent Berry runs the checks at end of turn. Description updated; without checks the old advice stands.
+
+3. **`container/handler.ts`** — both paths feed an `enforced` holder into `runCommandTool`. On the CLI path, a sessions-capable adapter gets `checksNote(checks, true)` (reworded: install dependencies, do not run the checks or any tests yourself), and after `adapter.start` a loop of up to `MAX_REPAIR_ROUNDS` runs `runChecks` + `verify` with the standard env/timeouts/progress events and resumes the CLI in its own session with the `repairMessage` output, stopping on abort, blocked budget, or empty sessionId. Non-resumable CLIs keep the old note and no refusal.
+
+4. **`verification.ts`** — passing results are cached per `ExecutionSession` (WeakMap) keyed by a git `write-tree` fingerprint (temp index copy in the git dir, installed dirs excluded via the new shared `installed-directories.ts`), `BERRY_BASE_COMMIT`, and command; reused passes are marked `reused: true`, failures never reused, `reuse: false` opts out.
+
+**Verification:** `bun run typecheck:server` passes; the six named test files pass (128 tests, 0 fail), including the new handler tests (failing check resumes the CLI once in its own session with the failure output, then delivers; passing CLI not resumed; non-resumable CLI keeps old advice) and the temp-git-repo reuse tests. The handoff is written at `.handoffs/TEA-18 - berry-runs-the-checks-once-at-end-of-turn-agents-stop-running-tests-themselves`.
+
+## Files
+- server-ts/src/agents/installed-directories.ts
+- server-ts/src/agents/runtime/command-tool.test.ts
+- server-ts/src/agents/runtime/command-tool.ts
+- server-ts/src/agents/runtime/container/handler.test.ts
+- server-ts/src/agents/runtime/container/handler.ts
+- server-ts/src/agents/runtime/container/snapshot-repository.ts
+- server-ts/src/agents/runtime/test-commands.test.ts
+- server-ts/src/agents/runtime/test-commands.ts
+- server-ts/src/agents/verification.test.ts
+- server-ts/src/agents/verification.ts
+
+Repository: laravel42/berry
+Branch: software-engineer/tea-18-berry-runs-the-checks-once-at

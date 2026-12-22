@@ -679,3 +679,46 @@ test('every run_command executes with pipefail, while the ledger keeps the comma
    assert.equal(started?.command, 'false | true', 'the ledger records what the agent wrote');
    assert.equal(result.exitCode, 0, 'the fake session decides the exit code; the pipefail prefix is what the real shell runs');
 });
+
+
+test('a test command is refused while Berry runs the checks at the end of the turn', async () => {
+   const { ledger, events } = fakeLedger();
+   const session = fakeSession([{ type: 'exit', seq: 0, exitCode: 0 }]);
+   const t = runCommandTool({
+      ledger,
+      runId: 'run-1',
+      session: async () => session,
+      newId: () => 'cmd-1',
+      clock: tickingClock(),
+      checks: () => ['bun run test:server'],
+   });
+   const result = await call(t, { command: 'bun test' });
+   assert.equal(result.exitCode, null);
+   assert.match(String(result.error), /Do not run tests/);
+   assert.match(String(result.error), /bun run test:server/);
+   assert.equal(events.length, 0);
+});
+
+test('without checks a test command still runs', async () => {
+   const { ledger, events } = fakeLedger();
+   const session = fakeSession([{ type: 'exit', seq: 0, exitCode: 0 }]);
+   const result = await call(tool(session, ledger), { command: 'bun test' });
+   assert.equal(result.exitCode, 0);
+   assert.ok(events.some((event) => event.type === 'started'));
+});
+
+test('a build still runs while the checks are enforced', async () => {
+   const { ledger, events } = fakeLedger();
+   const session = fakeSession([{ type: 'exit', seq: 0, exitCode: 0 }]);
+   const t = runCommandTool({
+      ledger,
+      runId: 'run-1',
+      session: async () => session,
+      newId: () => 'cmd-1',
+      clock: tickingClock(),
+      checks: () => ['bun run test:server'],
+   });
+   const result = await call(t, { command: 'npm run build' });
+   assert.equal(result.exitCode, 0);
+   assert.ok(events.some((event) => event.type === 'started'));
+});

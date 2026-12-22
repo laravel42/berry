@@ -389,12 +389,15 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
             ...(checkpoint ? { delivery: checkpoint } : {}),
          });
       };
+      // The checks Berry runs itself at the end of this turn. While they are
+      // listed, the agent's own test runs are refused (command-tool.ts).
+      const enforced: { current: readonly string[] } = { current: [] };
       // A runtime that cancels a tool call at its own limit gets commands
       // that answer before it and run on (command-jobs.ts).
       const replyWindow = envelope.runtime?.executionMode === 'agent_process' ? commandReplyWindowMs(envelope.runtime.id) : null;
       const jobs = replyWindow === null ? undefined : new CommandJobs(replyWindow);
       const tools: Tool[] = [
-         runCommandTool({ ledger: sink, runId: envelope.runId, session, newId: randomUUID, env: commandEnv, ...(jobs ? { jobs } : {}) }),
+         runCommandTool({ ledger: sink, runId: envelope.runId, session, newId: randomUUID, env: commandEnv, checks: () => enforced.current, ...(jobs ? { jobs } : {}) }),
          ...(jobs ? [waitForCommandTool(jobs)] : []),
          summarizeTool(handoff),
          ...(dependsOn.length ? [reportBlockedTool(handoff, dependsOn)] : []),
@@ -459,18 +462,22 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
                ? await deps.repository.describe({ session: workspace, directory }).catch(() => '')
                : '';
          const configured = envelope.repo?.verifyCommands ?? [];
-         const checks = delivers && directory
-            ? plannedChecks(configured, configured.length === 0 ? await readPackageChecks(directory).catch(() => null) : null)
-            : [];
+         const found = delivers && directory && configured.length === 0 ? await readPackageChecks(directory).catch(() => null) : null;
+         const checks = delivers && directory ? plannedChecks(configured, found) : [];
+         enforced.current = checks;
+         // A CLI that can resume its session is told Berry runs the checks at
+         // the end of the turn and sends any failure back to it; one that
+         // cannot keeps the old advice and runs them itself.
+         const resumable = checks.length > 0 && adapter.identity.capabilities.sessions;
          // No step-budget contract: nothing on this path counts steps or opens summarize.
          // The repository's own guide for agents, unless this CLI loads it itself.
          const guide = directory ? await repositoryGuide(directory, envelope.runtime?.id).catch(() => '') : '';
-         const prompt = envelope.task.prompt + restoredNote(restored) + toolchain + guide + checksNote(checks, false);
+         const prompt = envelope.task.prompt + restoredNote(restored) + toolchain + guide + checksNote(checks, resumable);
          const processEnvelope: TaskEnvelope = {
             ...envelope,
             task: { ...envelope.task, prompt },
          };
-         const result = await adapter.start({
+         let result = await adapter.start({
             envelope: processEnvelope,
             credential: envelope.runtime.credential,
             workingDirectory: directory ?? workspace.root,
@@ -479,6 +486,39 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
             emit,
             signal,
          });
+         // Berry runs the checks once, here at the end of the turn. A failure
+         // goes back to a CLI that can resume its session, while it still has
+         // the context to fix it; a CLI that cannot keeps running them itself.
+         if (resumable && directory) {
+            for (let round = 1; round <= MAX_REPAIR_ROUNDS; round += 1) {
+               if (signal.aborted || budget.blocked() || result.sessionId === '') break;
+               const commands = await runChecks(directory, configured, found).catch(() => []);
+               if (commands.length === 0) break;
+               const report = await verify({
+                  session: workspace,
+                  directory,
+                  commands,
+                  env: commandEnv,
+                  commandTimeoutMs: IN_RUN_CHECK_COMMAND_MS,
+                  totalBudgetMs: IN_RUN_CHECK_TOTAL_MS,
+                  onProgress: () => emit({ type: 'task.progress' }),
+               });
+               signal.throwIfAborted();
+               const repair = repairMessage(report.results, round);
+               if (repair === null) break;
+               logRuntimePrompt(emit, 'user', repair);
+               result = await adapter.resume({
+                  envelope: { ...processEnvelope, task: { ...processEnvelope.task, prompt: repair } },
+                  credential: envelope.runtime.credential,
+                  workingDirectory: directory ?? workspace.root,
+                  stateDirectory: deps.processStateDirectory ?? join(workspace.root, '.runtime-state', envelope.runtime.id),
+                  tools: sessionTools(envelope.runtime.id, [declaration, ...callable]),
+                  emit,
+                  signal,
+                  sessionId: result.sessionId,
+               });
+            }
+         }
          await ledger.flush();
          const blocked = budget.blocked();
          if (blocked) {
@@ -566,6 +606,7 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
       const configured = envelope.repo?.verifyCommands ?? [];
       const found = delivers && directory && configured.length === 0 ? await readPackageChecks(directory).catch(() => null) : null;
       const planned = delivers ? plannedChecks(configured, found) : [];
+      enforced.current = planned;
       const guide = delivers && directory ? await repositoryGuide(directory, null).catch(() => '') : '';
       const prompt =
          envelope.task.prompt + restoredNote(restored) + toolchain + guide + checksNote(planned, true);
@@ -719,10 +760,10 @@ export function checksNote(commands: readonly string[], enforced: boolean): stri
       '\n\nChecks\n' +
       "The repository's checks are:\n" +
       commands.map((command) => `- ${command}`).join('\n') +
-      '\nInstall the dependencies first, run them before you finish, and fix what fails. ' +
+      '\nInstall the dependencies first. ' +
       (enforced
-         ? 'When you end your turn Berry runs them in your checkout and sends you any failure to fix.\n'
-         : 'They run again when your work is delivered, and a reviewer sees the result.\n')
+         ? 'Do not run the checks or any tests yourself: when you end your turn Berry runs them once in your checkout and sends you any failure to fix.\n'
+         : 'Run them before you finish, and fix what fails. They run again when your work is delivered, and a reviewer sees the result.\n')
    );
 }
 
