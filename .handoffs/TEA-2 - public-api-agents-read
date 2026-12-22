@@ -1,0 +1,36 @@
+.handoffs/TEA-2 - public-api-agents-read
+
+# Handoff from TEA-2
+
+Public API: agents read
+
+## Report — TEA-2: Public API: agents read
+
+**State I found.** Contrary to the run instructions, this checkout was not on branch `backend-engineer/tea-2-public-api-agents-read` at commit 46f3f64 — it was a clean `master` at the snapshot `d6e10d0`, with no task branch, no reflog history, no remote, no stash, and no files saved on the task. No earlier work existed here, so I implemented TEA-2 from scratch rather than resuming. The task itself had one comment ("Review: sent back. Create a PR") and no review findings; Berry opens the PR when this run finishes.
+
+**What I built.** `GET /v1/agents?workspaceId=` and `GET /v1/agents/:id` under a new `agents:read` scope, read-only:
+
+- `server-ts/src/public-api/scopes.ts` — `agents:read` added to `API_SCOPES` (plugin manifests validate against this list, so it is grantable automatically); mirrored in `frontend/lib/settings.ts` (token-creation UI) and `packages/plugin-sdk/src/types.ts` (SDK `ApiScope` union).
+- `server-ts/src/agents/repository.ts` — `listAll()` (live + archived, name/id order) and an optional `includeArchived` flag on `get()` (default preserves existing behavior).
+- `server-ts/src/mounts/public-api.ts` — new required `agents` option, wired in `index.ts` and the two other test call sites. The list route UUID-validates `workspaceId` (malformed → 422, not a Postgres 500), reuses `resolveWorkspace` (plugin tokens pinned to their own workspace, cross-tenant → 404); the get route reads a non-UUID id as 404, authorizes via `authorizeAgent` as the caller (the installing member for plugins) plus the plugin workspace pin, and includes archived agents. The serializer emits exactly the seven task-named keys; `isOrchestrator` uses `agent.protected`, the same discriminator the product serializer uses (the trigger-seeded Orchestrator has `role_key` NULL, which I confirmed empirically).
+- Tests: five new cases in `public-api.test.ts` (scope enforcement, exact seven-key shape with live + archived rows, get-by-id 404 cases, workspace validation, plugin tenancy with a dedicated `agents:read`-only plugin token). Docs updated in `docs/api/gateway-v1.md` and `server-ts/ROUTING.md`.
+
+**Verification (all executed this run).** Server typecheck clean; `public-api.test.ts` 16/16; 137 further tests across the touched and adjacent files (cross-tenant leakage, plugins cross-tenant, agents repository/lifecycle/roster/profile/config/env-audit, agent-builder, organization, scopes, auth, secrets.scopes, manifest) all pass against a fresh migrated Postgres (`berry_tea2_run`); plugin-sdk 8/8 + typecheck clean; frontend eslint 0 errors; `check-locale-catalogues.py` exit 0.
+
+**Caveats.** `check-no-model-in-server.py` exits 1 on the pristine snapshot too (pre-existing offence in `test-support/berry-tools-client.ts`, untouched by this change — verified by stashing). This workspace's root `node_modules/.bin` is nearly empty, so `bun run lint` cannot find eslint; I ran it directly via `node ../node_modules/eslint/bin/eslint.js` (0 errors, 7 pre-existing warnings in untouched files). The handoff is at `.handoffs/TEA-2 - public-api-agents-read`.
+
+## Files
+- docs/api/gateway-v1.md
+- frontend/lib/settings.ts
+- packages/plugin-sdk/src/types.ts
+- server-ts/ROUTING.md
+- server-ts/src/agents/repository.ts
+- server-ts/src/index.ts
+- server-ts/src/mounts/cross-tenant-leakage.test.ts
+- server-ts/src/mounts/plugins.cross-tenant.test.ts
+- server-ts/src/mounts/public-api.test.ts
+- server-ts/src/mounts/public-api.ts
+- server-ts/src/public-api/scopes.ts
+
+Repository: laravel42/berry
+Branch: backend-engineer/tea-2-public-api-agents-read
