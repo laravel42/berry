@@ -1,0 +1,33 @@
+.handoffs/TEA-17 - test-the-run-observer-view-and-disabled-native-tools-tea-15-tea-16
+
+# Handoff from TEA-17
+
+Test the run observer view and disabled native tools (TEA-15, TEA-16)
+
+Handoff written. Here is the full report.
+
+## TEA-17 verification results
+
+**Automated checks (all executed here):**
+
+| Check | Result |
+|---|---|
+| `bun run typecheck:server` | pass, exit 0 |
+| The five named `node --test` files with `BERRY_TEST_DATABASE_URL` set | 37 tests, 37 pass, 0 fail, 0 skipped — including the DB-backed learning test |
+| `cd frontend && bun run lint` | 0 errors, 7 pre-existing warnings |
+| `bun run build:check` | Next build passes (`/[orgId]/usage` builds); see caveat below |
+| Extra: `observer.test.ts` + `mounts/learning.test.ts` | 6 pass, 0 fail |
+
+Two environment caveats, not code failures:
+- The DB-backed learning test needs a **migrated** database; on a fresh one it fails with `relation "users" does not exist`. I created scratch DB `berry_tea17` on the local Postgres, ran `bun run db:migrate`, and the test passed.
+- `bun run build:check` runs `prepare:marketing` first, which builds `apps/web` via `bun x astro`; `apps/web` has no `node_modules` in this sandbox and installs are blocked, so that step cannot run here. I ran the Next half directly (`NEXT_DIST_DIR=.next-verify next build`) — it passes. Also note `scripts/check-no-model-in-server.py` reports one pre-existing offence in `test-support/berry-tools-client.ts` on the untouched snapshot; not from this task.
+
+**Behavioral checklist** — no live agent runtime exists in this sandbox, so the "on a running Berry" items were verified against the implementation:
+
+1. **Observer view** — `usage-work.tsx` renders `UsageObserver` only when learning has models or actions (hidden otherwise); the learning fetch uses its own key (`learning:<workspaceId>`), so changing the 7/30/90 window does not refetch `/api/v1/learning/...`, only `agent.*` events do; the fetch is `.catch(() => null)`, so a failed learning call leaves the work charts rendering. `usage-observer.tsx` sorts models by `worstSilenceSeconds` desc, top 8, rows keyed `runtime/model` (same model on two runtimes = two rows, with runtime and run count). `toRows()` merges each `stall_auto_restart`/`stall_not_restarted` pair into one "cancelled, not restarted" line with the reason — no duplicate "auto-restarted" line; a successful restart shows "auto-restarted · silent for …".
+2. **Disabled native tools** — `disabledNativeToolsNote('mistral')` lists only `removal === 'refused'` entries: exactly `file_system.bash`, `file_system.edit`, `file_system.write_file`, `file_system.read_file`, `process.*`, each pointing to `tools.mcp_berry.<tool>`. `learning.ts` records `refused_native_tool` only for failed `run.tool.completed` events whose name is in `refusedNativeLedgerNames`, so a failed Berry `write_file` produces no finding; the repository lesson is gated by `LESSON_MIN_HITS`. `runtime-aliases.ts` `refusalFor` adds the "Call … instead" hint only when the run actually has the Berry tool, so a role without `run_command` gets a bare "run_command is not on this run".
+
+No code changes were needed; nothing failed. The handoff is at `.handoffs/TEA-17 - test-the-run-observer-view-and-disabled-native-tools-tea-15-tea-16`.
+
+Repository: laravel42/berry
+Branch: software-engineer/tea-17-test-the-run-observer-view-and
