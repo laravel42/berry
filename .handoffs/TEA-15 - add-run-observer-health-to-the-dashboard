@@ -4,30 +4,20 @@
 
 Add run observer health to the dashboard
 
-All six review findings from Andrea's comment on PR #79 are fixed in the working tree, and the handoff is written.
+All four items from Andrea's latest comment on TEA-15 are implemented and verified.
 
-**Fixes**
+**What changed**
 
-1. `frontend/components/common/usage/usage-work.tsx` — the learning fetch is now `getWorkspaceLearning(workspaceId).catch(() => null)`, so a 404 or transient failure can no longer replace the whole Usage work tab with an error; the observer renders only when it succeeded.
-2. `frontend/lib/usage.ts` — `learningActionSchema.runId` is now `z.string().nullable()`, matching the `ON DELETE SET NULL` on `learning_actions.run_id`.
-3. `frontend/components/common/usage/usage-observer.tsx` — model stat rows are keyed by `` `${row.runtime}/${row.model}` `` and a Runtime column shows the runtime, so the same model on two runtimes no longer produces duplicate keys.
-4. `usage-work.tsx` — the observer panel is computed before the empty-window early return and rendered in both branches, so it shows even when the window has no runs.
-5. `usage-observer.tsx` + `frontend/messages/en/areas.json` — known action kinds and stall reasons map to catalogue strings (`stall_auto_restart`, `stall_not_restarted`, `reasonTaskMovedOn`, `reasonBusy`, `reasonOther`); unknown kinds get a generic "other" label. No raw codes reach the screen.
-6. `areas.json` — the models hint now says the worst gap is the all-time ("ever") maximum, since `max_gap_seconds` only grows.
+1. **Stall pairs merged** (`usage-observer.tsx`) — `toRows()` groups `learning_actions` by `runId` and merges each `stall_auto_restart` + `stall_not_restarted` pair into a single "stalled run cancelled, not restarted" line, taking the silent-for span from the auto-restart row and the reason from the not-restarted row. I tested the merge against both possible row orders; unpaired rows and unknown kinds still render as before.
+2. **Learning fetch decoupled from the window** (`usage-work.tsx`) — `getWorkspaceLearning` moved out of the windowed `useUsage` into its own hook keyed `learning:${workspaceId}` with refresh limited to `agent.*` events, so window changes and `issue.*`/`usage.recorded` events no longer refetch the heavy endpoint. It still fails soft via `.catch(() => null)`.
+3. **Nits** — ternaries replaced with `KIND_LABEL`/`REASON_LABEL` lookup maps typed as literal unions to satisfy the strict next-intl key typing; `bunx prettier --write` run on both components.
+4. **Copy** (`areas.json`) — `actionsHint` now "cancelled, and restarted when it could be"; `modelsHint` notes "the 50 most-run models, whatever the window"; added the `stallCancelledNotRestarted` string.
 
-**Checks**
-
-- `python3 scripts/check-locale-catalogues.py` — OK (1 locale, 19 namespaces).
-- `cd frontend && bun run lint` — 0 errors (7 pre-existing warnings in untouched files).
-- `cd frontend && bunx tsc --noEmit` — exit 0.
-- `bun run build:check` fails in `prepare:marketing` (bunx fetching astro@latest, no network); I verified via `git stash` that the pristine base fails identically, so it is environmental, not caused by this change.
-
-Handoff written at `.handoffs/TEA-15 - add-run-observer-health-to-the-dashboard` (first line is the path), naming the four changed files and the checks. Temporary patch scripts were removed.
+**Checks** — `tsc --noEmit` clean, `bun run lint` 0 errors (7 pre-existing warnings in untouched files), locale catalogue check OK, prettier clean. `build:check` still fails in `prepare:marketing` (network fetch), pre-existing on main. Handoff written to `.handoffs/TEA-15 - add-run-observer-health-to-the-dashboard`.
 
 ## Files
 - frontend/components/common/usage/usage-observer.tsx
 - frontend/components/common/usage/usage-work.tsx
-- frontend/lib/usage.ts
 - frontend/messages/en/areas.json
 
 Repository: laravel42/berry

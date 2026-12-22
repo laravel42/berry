@@ -54,17 +54,23 @@ export default function UsageWork({
    const { data, error, loading, lastUpdated, reload } = useUsage(
       workspaceId
          ? async () => {
-              const [work, usage, learning] = await Promise.all([
+              const [work, usage] = await Promise.all([
                  getWorkspaceWork(workspaceId, query),
                  getWorkspaceUsage(workspaceId, query),
-                 // Optional: an older server or a transient failure must not take the work charts down with it.
-                 getWorkspaceLearning(workspaceId).catch(() => null),
               ]);
-              return { work, costMicros: usage.totals.costMicros, learning };
+              return { work, costMicros: usage.totals.costMicros };
            }
          : null,
       `work:${workspaceId}:${usageQueryKey(query)}`,
       refreshOnWork
+   );
+   // The observer panel is not windowed, so it loads on its own key: changing
+   // the window must not refetch the heaviest endpoint. Optional: an older
+   // server or a transient failure must not take the work charts down with it.
+   const { data: learning } = useUsage(
+      workspaceId ? () => getWorkspaceLearning(workspaceId).catch(() => null) : null,
+      `learning:${workspaceId}`,
+      (type) => /^agent\./.test(type)
    );
 
    useEffect(() => {
@@ -74,7 +80,7 @@ export default function UsageWork({
    if (error) return <p className="px-6 py-8 text-muted-foreground">{error}</p>;
    if (!data) return <EmptyStateLoading label={t('loading')} />;
 
-   const { work, costMicros, learning } = data;
+   const { work, costMicros } = data;
    // Not windowed, so it shows even when the window itself has no runs.
    const observer =
       learning && (learning.models.length > 0 || learning.actions.length > 0) ? (
