@@ -170,7 +170,18 @@ async function* follow(
    parse: (line: string) => LifecycleEvent,
    signal: AbortSignal
 ): AsyncGenerator<LifecycleEvent> {
-   const handle = await open(files.events, 'r');
+   // No file handle is held between reads: this generator can be dropped
+   // without being finished (a detach, a caller that stops reading), and a
+   // handle left to garbage collection is a fatal error on Node 26, which took
+   // the whole server down on 2026-12-19.
+   const readAt = async (buffer: Buffer, position: number): Promise<number> => {
+      const handle = await open(files.events, 'r');
+      try {
+         return (await handle.read(buffer, 0, buffer.length, position)).bytesRead;
+      } finally {
+         await handle.close().catch(() => undefined);
+      }
+   };
    let offset = 0;
    let buffer = '';
    let skipped = 0;
@@ -184,7 +195,7 @@ async function* follow(
             throw signal.reason instanceof Error ? signal.reason : new Error('stopped');
          }
          const chunk = Buffer.alloc(64 * 1024);
-         const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset);
+         const bytesRead = await readAt(chunk, offset);
          if (bytesRead > 0) {
             offset += bytesRead;
             buffer += chunk.subarray(0, bytesRead).toString('utf8');
@@ -211,7 +222,7 @@ async function* follow(
          const pid = await pidOf(files.pid);
          if (pid !== null && !alive(pid)) {
             // Read once more: the last lines may have landed after the read above.
-            const { bytesRead: late } = await handle.read(chunk, 0, chunk.length, offset);
+            const late = await readAt(chunk, offset);
             if (late > 0) continue;
             const stderr = (await readFile(files.stderr, 'utf8').catch(() => ''))
                .replace(/ksk_[A-Za-z0-9_-]+/g, '[redacted]')
@@ -222,7 +233,6 @@ async function* follow(
          await new Promise((resolve) => setTimeout(resolve, FOLLOW_MS));
       }
    } finally {
-      await handle.close().catch(() => undefined);
       if (ended) {
          // The run is recorded; its files are not needed again.
          await Promise.all([rm(files.events, { force: true }), rm(files.stderr, { force: true }), rm(files.pid, { force: true }), rm(files.workspace, { force: true })]);

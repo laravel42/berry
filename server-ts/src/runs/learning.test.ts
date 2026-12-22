@@ -144,3 +144,13 @@ test('a finished run is recorded once; a pattern two runs hit becomes a lesson f
    await sql`UPDATE repository_lessons SET dismissed_at = now() WHERE workspace_id = ${fixture.workspaceId}`;
    assert.deepEqual(await lessonsForRepository(sql, fixture.workspaceId, repository), []);
 });
+
+test('reading an installed tool is not wandering outside the workspace or hunting dependencies', () => {
+   const site = '/home/me/.local/share/uv/tools/mistral-vibe/lib/python3.14/site-packages';
+   // A task that inspects a CLI reads its install, under the home folder's tool paths.
+   assert.deepEqual(kinds([...command(`sed -n '1,80p' ${site}/vibe/app_server/_runtime.py`), ...command(`ls ${site}/vibe/`), ...command(`ls ${site}/vibe/core`)]), []);
+   // The person's own work is still outside the workspace.
+   assert.deepEqual(kinds(command('cp -a /home/me/Code/app/node_modules node_modules')), ['outside_workspace']);
+   // The checkout's own install folders are still dependency hunting when repeated.
+   assert.deepEqual(kinds([...command('ls node_modules/.bin'), ...command('find ./node_modules -maxdepth 2 -type l')]), ['dependency_hunt']);
+});

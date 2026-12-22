@@ -57,7 +57,16 @@ child.on('exit', (code, signal) => process.exit(code ?? (signal ? 1 : 0)));
 
 /** The test files (relative to server-ts) a change since `ref` can affect; every one when that cannot be told. */
 function affected(ref: string, tests: string[]): string[] {
-   const root = git(['rev-parse', '--show-toplevel']).trim();
+   // Outside a repository, or with a base this checkout does not have (a
+   // provider commit in a snapshot checkout, a branch never fetched), the
+   // change cannot be told: run everything rather than fail.
+   let root: string;
+   try {
+      root = git(['rev-parse', '--show-toplevel']).trim();
+      if ((process.env.BERRY_TEST_CHANGED_FILES ?? '').trim() === '') git(['rev-parse', '--verify', '-q', `${ref}^{commit}`]);
+   } catch {
+      return everything(`${ref} is not a commit in this checkout`, tests);
+   }
    // BERRY_TEST_CHANGED_FILES (repository paths, comma-separated) stands in
    // for the diff, to see what a change would select without making it.
    const stated = (process.env.BERRY_TEST_CHANGED_FILES ?? '').trim();

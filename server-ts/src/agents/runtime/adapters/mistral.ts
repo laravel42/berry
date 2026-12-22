@@ -422,6 +422,15 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
       const started = new Set<string>();
       const stop = () => child.kill();
       input.signal.addEventListener('abort', stop, { once: true });
+      // Usage exists only in export.json, written as Vibe exits. A run that
+      // fails or is cancelled still spent those tokens: every path reads it once.
+      let usageRead = false;
+      const emitExportedUsage = async () => {
+         if (usageRead) return;
+         usageRead = true;
+         const exported = await readVibeExport(exportDirectory, model ?? 'vibe');
+         if (exported) input.emit(exported);
+      };
       try {
          for await (const line of child.lines()) {
             const parsed = readEvent(line, model ?? 'vibe');
@@ -466,8 +475,7 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
             }
          }
          const exit = await child.exited;
-         const exported = await readVibeExport(exportDirectory, model ?? 'vibe');
-         if (exported) input.emit(exported);
+         await emitExportedUsage();
          host.throwIfToolsUnreachable();
          if (input.signal.aborted) {
             throw new RuntimeAdapterError('RUNTIME_CANCELLED', 'The Vibe CLI was stopped.', false);
@@ -478,6 +486,11 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
          host.assertToolsReached();
       } finally {
          input.signal.removeEventListener('abort', stop);
+         if (!usageRead) {
+            // Stopped or failed: give the killed CLI a moment to write its export.
+            await Promise.race([child.exited, new Promise((resolve) => setTimeout(resolve, VIBE_EXPORT_GRACE_MS).unref())]).catch(() => undefined);
+            await emitExportedUsage().catch(() => undefined);
+         }
          this.#active.delete(tracked);
          await restoreProjectConfig(projectVibeDir, projectConfigPath, hadVibeDir, priorConfig);
          await rm(exportDirectory, { recursive: true, force: true }).catch(() => undefined);
@@ -725,7 +738,15 @@ function vibeThinkingLine(override: string | null | undefined, levels: readonly 
 export const VIBE_TOOL_NOTE =
    '\nBerry tools on Vibe\n' +
    "Berry's tools are `tools.mcp_berry.<name>` inside run_typescript, for example `tools.mcp_berry.run_command`. " +
-   "Vibe's own file, shell, process and sub-agent tools are switched off; use Berry's. " +
+   // Vibe always puts its own file_system namespace in the program, and no
+   // setting removes it: on 2026-12-19 a run spent four steps on refused
+   // file_system.bash and file_system.edit calls, then edited by writing
+   // Python patch scripts. Said by name, so the first call is the right one.
+   '`tools.file_system.bash`, `tools.file_system.edit`, `tools.file_system.write_file`, `tools.file_system.read_file` ' +
+   'and `tools.process.*` are visible in the program, but every call to them is refused here. ' +
+   'Edit with `tools.mcp_berry.edit_file`, create files with `tools.mcp_berry.write_file`, read with ' +
+   '`tools.mcp_berry.read_repository_file`, and run commands with `tools.mcp_berry.run_command`. ' +
+   'Do not write scripts that edit files: edit_file does it in one call. ' +
    'Each step costs a full model round, so do independent work in one program: read several files, or run several ' +
    'quick commands, with `await Promise.all([...])`, and look at all the results before the next step. ' +
    'read_repository_file takes fromLine and toLine to read just a range. ' +
@@ -901,6 +922,9 @@ function effectFailureReason(state: Record<string, unknown>, detail: Record<stri
    }
    return null;
 }
+
+/** How long a stopped Vibe CLI gets to write export.json before Berry stops waiting. */
+const VIBE_EXPORT_GRACE_MS = 5_000;
 
 /**
  * The run's token usage from the export.json Vibe writes on exit

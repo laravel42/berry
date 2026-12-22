@@ -35,7 +35,18 @@ const RUNTIME_FAULTS: ReadonlySet<string> = new Set([
    'AI_RUNTIME_AUTH_REQUIRED',
    'AI_RUNTIME_AUTH_EXPIRED',
    'NETWORK_ERROR',
+   'AI_RUNTIME_KEYRING_LOCKED',
 ]);
+
+/**
+ * Failures that pause the runtime at once instead of after TRIP_AFTER in a
+ * row, for a short first pause: nothing on the runtime can work until a
+ * person acts (unlocks the keyring), and the next probe after the pause shows
+ * whether they did.
+ */
+const TRIP_AT_ONCE: ReadonlySet<string> = new Set(['AI_RUNTIME_KEYRING_LOCKED']);
+/** The first pause for a failure that trips at once: long enough to unlock, short enough not to wait. */
+export const AT_ONCE_COOLDOWN_SECONDS = 2 * 60;
 
 export function isRuntimeFault(code: string): boolean {
    return RUNTIME_FAULTS.has(code);
@@ -89,11 +100,20 @@ export async function recordRuntimeOutcome(tx: Sql, runId: string, outcome: RunO
    // healthy one trips on the third failure in a row.
    if (tripped || failures >= TRIP_AFTER) {
       await tripRuntime(tx, workspaceId, runtimeKey, Number(row?.cooldown_seconds ?? 0), now);
+   } else if (TRIP_AT_ONCE.has(outcome.code)) {
+      await tripRuntime(tx, workspaceId, runtimeKey, Number(row?.cooldown_seconds ?? 0), now, AT_ONCE_COOLDOWN_SECONDS);
    }
 }
 
-export async function tripRuntime(tx: Sql, workspaceId: string, runtimeKey: string, previousCooldown: number, now: string): Promise<void> {
-   const cooldown = cooldownAfter(previousCooldown);
+export async function tripRuntime(
+   tx: Sql,
+   workspaceId: string,
+   runtimeKey: string,
+   previousCooldown: number,
+   now: string,
+   firstCooldown?: number
+): Promise<void> {
+   const cooldown = previousCooldown <= 0 && firstCooldown !== undefined ? firstCooldown : cooldownAfter(previousCooldown);
    await tx`
       INSERT INTO ai_runtime_health (workspace_id, runtime_key, state, tripped_at, retry_after, cooldown_seconds, updated_at)
       VALUES (${workspaceId}, ${runtimeKey}, 'tripped', ${now}, ${now}::timestamptz + make_interval(secs => ${cooldown}), ${cooldown}, ${now})

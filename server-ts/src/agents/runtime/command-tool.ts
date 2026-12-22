@@ -199,6 +199,11 @@ export function runCommandTool(scope: CommandToolScope): Tool {
          'is kept only if you collect_file it. ' +
          'A non-zero exit code is a result you should read and act on, not an error. ' +
          'Pipelines are truthful (the command runs with `set -o pipefail`): a failing stage fails the command even when the last one succeeds. ' +
+         // Plain grep reads `a|b` as one literal string and `--x` as an
+         // option: on 2026-12-19 three runs searched every adapter that way,
+         // found nothing, and nearly built on "there is nothing there".
+         'Search with `rg` or `grep -E` when a pattern has alternatives (`a|b`): plain grep treats `|` as a literal character and finds nothing. ' +
+         'A pattern that starts with `-` needs `-e` (`grep -e "--flag"`). An empty search result means no match for what you typed, not that the thing is absent. ' +
          'Do not run a web server here to look at a page: use check_page, or check_performance, which serve a ' +
          'folder themselves — a server you start in the background ends with the command that started it. ' +
          'Playwright with Chromium is already installed for anything else. ' +
