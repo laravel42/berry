@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { detectFindings, LESSONS, LESSON_MIN_HITS, lessonsForRepository, recordRunLearning, summarizeRunEvents, type RunEventRow } from './learning.ts';
+import { refusedNativeLedgerNames } from '../agents/runtime/adapters/disabled-native-tools.ts';
 
 const ev = (sequence: number, occurredAt: string, type: string, payload: unknown = {}): RunEventRow => ({
    sequence,
@@ -146,12 +147,33 @@ test('a finished run is recorded once; a pattern two runs hit becomes a lesson f
 });
 
 test('a refused call to a declared native tool is a finding with a lesson', () => {
+   // Vibe reports its grouped built-ins to the ledger without the `tools.` prefix.
    const events: RunEventRow[] = [
-      ev(++seq, '2026-12-19T04:00:00Z', 'run.tool.started', { toolCallId: 't9', name: 'tools.file_system.bash' }),
-      ev(++seq, '2026-12-19T04:00:01Z', 'run.tool.completed', { toolCallId: 't9', name: 'tools.file_system.bash', status: 'failed' }),
+      ev(++seq, '2026-12-19T04:00:00Z', 'run.tool.started', { toolCallId: 't9', name: 'file_system.bash' }),
+      ev(++seq, '2026-12-19T04:00:01Z', 'run.tool.completed', { toolCallId: 't9', name: 'file_system.bash', status: 'failed' }),
+      ev(++seq, '2026-12-19T04:00:02Z', 'run.tool.started', { toolCallId: 't10', name: 'process.start' }),
+      ev(++seq, '2026-12-19T04:00:03Z', 'run.tool.completed', { toolCallId: 't10', name: 'process.start', status: 'failed' }),
    ];
-   assert.deepEqual(detectFindings(events, ['tools.file_system.bash']).map((finding) => finding.kind), ['refused_native_tool']);
-   assert.deepEqual(detectFindings(events).map((finding) => finding.kind), []);
+   const refused = refusedNativeLedgerNames('mistral');
+   const findings = detectFindings(events, refused);
+   assert.deepEqual(findings.map((f) => f.kind), ['refused_native_tool']);
+   assert.equal(findings[0]!.count, 2);
+   // A failed Berry tool of the same bare name is not a refused native call.
+   const berryFailure: RunEventRow[] = [
+      ev(++seq, '2026-12-19T04:00:04Z', 'run.tool.started', { toolCallId: 't11', name: 'write_file' }),
+      ev(++seq, '2026-12-19T04:00:05Z', 'run.tool.completed', { toolCallId: 't11', name: 'write_file', status: 'failed' }),
+   ];
+   assert.deepEqual(detectFindings(berryFailure, refused).map((f) => f.kind), []);
+   assert.deepEqual(detectFindings(events).map((f) => f.kind), []);
    assert.match(LESSONS.refused_native_tool, /built-in tools/);
 });
 
+test('reading an installed tool is not wandering outside the workspace or hunting dependencies', () => {
+   const site = '/home/me/.local/share/uv/tools/mistral-vibe/lib/python3.14/site-packages';
+   // A task that inspects a CLI reads its install, under the home folder's tool paths.
+   assert.deepEqual(kinds([...command(`sed -n '1,80p' ${site}/vibe/app_server/_runtime.py`), ...command(`ls ${site}/vibe/`), ...command(`ls ${site}/vibe/core`)]), []);
+   // The person's own work is still outside the workspace.
+   assert.deepEqual(kinds(command('cp -a /home/me/Code/app/node_modules node_modules')), ['outside_workspace']);
+   // The checkout's own install folders are still dependency hunting when repeated.
+   assert.deepEqual(kinds([...command('ls node_modules/.bin'), ...command('find ./node_modules -maxdepth 2 -type l')]), ['dependency_hunt']);
+});

@@ -1,7 +1,7 @@
 import type { Sql } from '../db/pool.ts';
 import type { Run } from './ledger.ts';
 import { onRunTerminal } from './terminal-hooks.ts';
-import { disabledNativeToolsFor } from '../agents/runtime/adapters/disabled-native-tools.ts';
+import { refusedNativeLedgerNames } from '../agents/runtime/adapters/disabled-native-tools.ts';
 
 /**
  * What finished runs teach, for any repository and any runtime.
@@ -134,11 +134,21 @@ export function summarizeRunEvents(events: readonly RunEventRow[]): RunSummary {
 
 /** System folders a command may name without leaving its task. */
 const SYSTEM_PATH = /^\/(?:tmp|usr|bin|sbin|lib|lib64|etc|dev|proc|sys|opt|var|run|nix)(?:\/|$)/;
+/**
+ * Where tools and their settings live in a home folder. Reading these is how
+ * a task inspects an installed CLI (TEA-16 read Mistral Vibe's own source to
+ * find a setting), not a run wandering into the person's work.
+ */
+const TOOL_HOME_PATH = /^\/(?:home\/[^/]+|Users\/[^/]+|root)\/\.(?:local|cache|config|nvm|cargo|rustup|npm|bun|pnpm|deno|vibe|codex|claude|cursor|kiro|kimi|grok|qoder|berry)(?:\/|$)/;
+/** An install folder named in a command, with whatever path leads to it. */
+const DEPENDENCY_TOKEN = /(?:^|[\s'"=(])(\S*?)\b(node_modules|site-packages|\.venv|vendor)\b/g;
 
 /** The waste patterns a run's own commands show. Pure, so each rule is testable. */
 export function detectFindings(events: readonly RunEventRow[], refusedNativeTools: readonly string[] = []): Finding[] {
    const ordered = [...events].sort((a, b) => a.sequence - b.sequence);
    const refusedNative = new Set(refusedNativeTools);
+   // A `.*` entry (Vibe's `process.*` namespace) matches by prefix; the rest are exact.
+   const isRefusedNative = (name: string) => refusedNative.has(name) || refusedNativeTools.some((entry) => entry.endsWith('.*') && name.startsWith(entry.slice(0, -1)));
    const hits = new Map<FindingKind, { count: number; evidence: string[] }>();
    const add = (kind: FindingKind, evidence: string) => {
       const entry = hits.get(kind) ?? { count: 0, evidence: [] };
@@ -152,7 +162,7 @@ export function detectFindings(events: readonly RunEventRow[], refusedNativeTool
    for (const event of ordered) {
       const payload = (event.payload ?? {}) as Record<string, unknown>;
       if (event.type === 'run.tool.started' && payload.name === 'wait_for_command') waits += 1;
-      if (event.type === 'run.tool.completed' && typeof payload.name === 'string' && payload.status === 'failed' && refusedNative.has(payload.name)) {
+      if (event.type === 'run.tool.completed' && typeof payload.name === 'string' && payload.status === 'failed' && isRefusedNative(payload.name)) {
          add('refused_native_tool', String(payload.name));
       }
       if (event.type === 'run.tool.started' && payload.name === 'read_repository_file' && typeof payload.path === 'string') {
@@ -166,12 +176,23 @@ export function detectFindings(events: readonly RunEventRow[], refusedNativeTool
          if (/\b(?:psql|pg_isready|mysqladmin|redis-cli)\b|\/dev\/tcp\/[^/\s]+\/(?:5432|3306|6379|27017)\b|\becho\s+["']?\$?\{?\w*DATABASE_URL/.test(command)) {
             add('database_hunt', command);
          }
-         if (/\b(?:ls|find|readlink|du|diff)\b[^|;&]*\b(?:node_modules|site-packages|\.venv|vendor)\b/.test(command)) add('dependency_hunt', command);
+         // Inspecting the checkout's own install folders, not an installed
+         // tool's (an absolute path outside the checkout is a tool being read).
+         if (/\b(?:ls|find|readlink|du|diff)\b/.test(command)) {
+            for (const match of command.matchAll(DEPENDENCY_TOKEN)) {
+               const lead = match[1] ?? '';
+               const root = cwd ? cwd.split('/').slice(0, 5).join('/') : null;
+               if (!lead.startsWith('/') || (root && lead.startsWith(root))) {
+                  add('dependency_hunt', command);
+                  break;
+               }
+            }
+         }
          // Absolute paths outside the run's own checkout and the system folders.
          const root = cwd ? cwd.split('/').slice(0, 5).join('/') : null;
          for (const match of command.matchAll(/(?:^|[\s'"=(<>])(\/[A-Za-z0-9._\-/]+)/g)) {
             const path = match[1]!;
-            if (SYSTEM_PATH.test(path) || path === '/') continue;
+            if (SYSTEM_PATH.test(path) || TOOL_HOME_PATH.test(path) || path === '/') continue;
             if (root && (path === root || path.startsWith(`${root}/`))) continue;
             if (path.startsWith('/home/') || path.startsWith('/Users/') || path.startsWith('/root')) {
                add('outside_workspace', command);
@@ -214,7 +235,7 @@ export async function recordRunLearning(sql: Sql, runId: string): Promise<void> 
       SELECT sequence, occurred_at, event_type AS type, payload FROM run_events
        WHERE run_id = ${runId} ORDER BY sequence`) as unknown as RunEventRow[];
    const summary = summarizeRunEvents(events);
-   const findings = detectFindings(events, disabledNativeToolsFor((run.ai_runtime_key as string | null) ?? '').map((tool) => tool.native));
+   const findings = detectFindings(events, refusedNativeLedgerNames((run.ai_runtime_key as string | null) ?? ''));
    // What the provider served from its cache, against everything the run sent.
    const [usage] = await sql`
       SELECT COALESCE(SUM(input_tokens), 0)::bigint AS input, COALESCE(SUM(cache_read_tokens), 0)::bigint AS cached

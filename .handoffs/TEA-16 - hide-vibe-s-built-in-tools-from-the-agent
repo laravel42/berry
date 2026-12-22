@@ -4,16 +4,18 @@
 
 Hide Vibe's built-in tools from the agent
 
-Done. TEA-16 is implemented across all runtimes and verified.
+All review points from Andrea's comment are addressed, the merge with main is reconciled, and the checks pass.
 
-**What was fixed in this session:** four test fakes had `disabledNativeTools` nested inside the `identity` object (typecheck error) — moved to a sibling field; the new learning test now passes the declared native names to `detectFindings`; the contract test regex now matches the `readonly disabledNativeTools` class field.
+**Merge reconciliation.** `learning.test.ts` was the only file still conflicted; I kept both sides — this task's `refused_native_tool` test and main's "reading an installed tool" test. No conflict markers remain anywhere under `server-ts/src`.
 
-**Final state:**
-- `bun run typecheck:server` — passes.
-- Touched-file tests (disabled-native-tools, tool-note, learning, berry-tools-contract) — 24 pass, 0 fail.
-- Full server suite — 1191 pass, 0 fail, 3 DB-backed skips (expected without `BERRY_TEST_DATABASE_URL`). The `mail/send-test.ts` failure and the `check-no-model-in-server.py` offence both reproduce on the clean tree via `git stash`, so they are pre-existing and unrelated.
+**Review fixes applied:**
+1. **Learning matcher no longer counts Berry failures** — `recordRunLearning` now passes `refusedNativeLedgerNames(runtimeId)` (new helper in `disabled-native-tools.ts`): only `removal === 'refused'` entries, and only namespaced/wildcarded names, so a failed Berry `write_file` (recorded bare by `stripBerryQualifier`) never matches.
+2. **Vibe names as the ledger records them** — declarations use `file_system.bash` etc. and `process.*`; `detectFindings` supports the `.*` prefix wildcard. The test uses real-shaped events (`file_system.bash`, `process.start`) and asserts a bare `write_file` failure yields no finding.
+3. **Generated note lists only refused entries**, and Berry tools are written per runtime via `berryToolPath` (`tools.mcp_berry.run_command` on Vibe, bare elsewhere); no more "`write_file` is removed. Use `write_file` instead."
+4. **Refusals name only tools the run has** — `refusalFor` takes the run's `available` set and adds the "Call X instead" hint only when `available.has(declared.replaces)`.
+5. **Nits** — `tool-note.ts` module doc sits directly above `runtimeToolNote`; `refusalFor` reformatted off its one long line with the stray blank line removed; `web_fetch` now replaces with `fetch_url`.
 
-**Delivered per the issue:** every adapter declares `disabledNativeTools` with native → Berry replacement → removed/refused (required on the `AgentProcessAdapter` contract, enforced by typecheck plus a source-scanning contract test); the agent-facing note is generated from that declaration (`tool-note.ts`, used by `VIBE_TOOL_NOTE`); Berry-controlled refusals in `runtime-aliases.ts` name the replacement; `refused_native_tool` is a learning finding with a lesson. Vibe report: no supported option removes `tools.file_system.*`/`tools.process.*` — they stay visible and are refused by approval policy (runs 37c2f3d3, 174501d6); only the named built-ins are removable via `--disabled-tools`. Handoff written to `.handoffs/TEA-16 - hide-vibe-s-built-in-tools-from-the-agent`.
+**Verification.** `bun run typecheck:server` passes; touched-file tests 25 pass / 0 fail; full `bun run test:server` 0 failures (only the expected `BERRY_TEST_DATABASE_URL` skips). Handoff updated at `.handoffs/TEA-16 - hide-vibe-s-built-in-tools-from-the-agent`.
 
 ## Files
 - server-ts/src/agents/runtime/adapters/claude.ts

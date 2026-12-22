@@ -424,6 +424,15 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
       const started = new Set<string>();
       const stop = () => child.kill();
       input.signal.addEventListener('abort', stop, { once: true });
+      // Usage exists only in export.json, written as Vibe exits. A run that
+      // fails or is cancelled still spent those tokens: every path reads it once.
+      let usageRead = false;
+      const emitExportedUsage = async () => {
+         if (usageRead) return;
+         usageRead = true;
+         const exported = await readVibeExport(exportDirectory, model ?? 'vibe');
+         if (exported) input.emit(exported);
+      };
       try {
          for await (const line of child.lines()) {
             const parsed = readEvent(line, model ?? 'vibe');
@@ -468,8 +477,7 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
             }
          }
          const exit = await child.exited;
-         const exported = await readVibeExport(exportDirectory, model ?? 'vibe');
-         if (exported) input.emit(exported);
+         await emitExportedUsage();
          host.throwIfToolsUnreachable();
          if (input.signal.aborted) {
             throw new RuntimeAdapterError('RUNTIME_CANCELLED', 'The Vibe CLI was stopped.', false);
@@ -480,6 +488,11 @@ export class MistralAgentAdapter implements AgentProcessAdapter {
          host.assertToolsReached();
       } finally {
          input.signal.removeEventListener('abort', stop);
+         if (!usageRead) {
+            // Stopped or failed: give the killed CLI a moment to write its export.
+            await Promise.race([child.exited, new Promise((resolve) => setTimeout(resolve, VIBE_EXPORT_GRACE_MS).unref())]).catch(() => undefined);
+            await emitExportedUsage().catch(() => undefined);
+         }
          this.#active.delete(tracked);
          await restoreProjectConfig(projectVibeDir, projectConfigPath, hadVibeDir, priorConfig);
          await rm(exportDirectory, { recursive: true, force: true }).catch(() => undefined);
@@ -907,6 +920,9 @@ function effectFailureReason(state: Record<string, unknown>, detail: Record<stri
    }
    return null;
 }
+
+/** How long a stopped Vibe CLI gets to write export.json before Berry stops waiting. */
+const VIBE_EXPORT_GRACE_MS = 5_000;
 
 /**
  * The run's token usage from the export.json Vibe writes on exit

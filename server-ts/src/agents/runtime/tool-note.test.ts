@@ -65,9 +65,10 @@ test('a chat is told not to list tools or the workspace before answering', () =>
 
 test('disabledNativeToolsNote is generated from the runtime declaration', () => {
    const mistral = disabledNativeToolsNote('mistral');
-   assert.match(mistral, /tools\.file_system\.bash.*refused/s);
-   assert.match(mistral, /Use `run_command` instead/);
-   assert.match(mistral, /`bash` is removed/);
+   assert.match(mistral, /file_system\.bash.*refused/s);
+   assert.match(mistral, /Use `tools\.mcp_berry\.run_command` instead/);
+   // Removed built-ins are not visible to the agent, so the note does not name them.
+   assert.doesNotMatch(mistral, /`bash` is removed/);
    assert.equal(disabledNativeToolsNote('no-such-runtime'), '');
 });
 

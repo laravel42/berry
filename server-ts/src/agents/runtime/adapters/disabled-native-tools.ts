@@ -47,17 +47,20 @@ export const KIRO_DISABLED_NATIVE_TOOLS: readonly DisabledNativeTool[] = [
    { native: 'edit_file', replaces: 'edit_file', removal: 'refused', mechanism: 'refused at the permission prompt (selectKiroPermission)' },
 ];
 
+// Vibe reports its grouped built-ins to the ledger without the `tools.` harness
+// prefix (`file_system.bash`, `process.start`), so the declaration names them
+// as the ledger records them; `process.*` covers the whole namespace.
 export const MISTRAL_DISABLED_NATIVE_TOOLS: readonly DisabledNativeTool[] = [
-   { native: 'tools.file_system.bash', replaces: 'run_command', removal: 'refused', mechanism: 'no supported option removes the run_typescript harness namespace; calls are refused by approval policy' },
-   { native: 'tools.file_system.edit', replaces: 'edit_file', removal: 'refused', mechanism: 'no supported option removes the run_typescript harness namespace; calls are refused by approval policy' },
-   { native: 'tools.file_system.write_file', replaces: 'write_file', removal: 'refused', mechanism: 'no supported option removes the run_typescript harness namespace; calls are refused by approval policy' },
-   { native: 'tools.file_system.read_file', replaces: 'read_repository_file', removal: 'refused', mechanism: 'no supported option removes the run_typescript harness namespace; calls are refused by approval policy' },
-   { native: 'tools.process.*', replaces: 'run_command', removal: 'refused', mechanism: 'no supported option removes the run_typescript harness namespace; calls are refused by approval policy' },
+   { native: 'file_system.bash', replaces: 'run_command', removal: 'refused', mechanism: 'no supported option removes the run_typescript harness namespace; calls are refused by approval policy' },
+   { native: 'file_system.edit', replaces: 'edit_file', removal: 'refused', mechanism: 'no supported option removes the run_typescript harness namespace; calls are refused by approval policy' },
+   { native: 'file_system.write_file', replaces: 'write_file', removal: 'refused', mechanism: 'no supported option removes the run_typescript harness namespace; calls are refused by approval policy' },
+   { native: 'file_system.read_file', replaces: 'read_repository_file', removal: 'refused', mechanism: 'no supported option removes the run_typescript harness namespace; calls are refused by approval policy' },
+   { native: 'process.*', replaces: 'run_command', removal: 'refused', mechanism: 'no supported option removes the run_typescript harness namespace; calls are refused by approval policy' },
    { native: 'bash', replaces: 'run_command', removal: 'removed', mechanism: '--disabled-tools / disabled_tools' },
    { native: 'edit', replaces: 'edit_file', removal: 'removed', mechanism: '--disabled-tools / disabled_tools' },
    { native: 'write_file', replaces: 'write_file', removal: 'removed', mechanism: '--disabled-tools / disabled_tools' },
    { native: 'read_file', replaces: 'read_repository_file', removal: 'removed', mechanism: '--disabled-tools / disabled_tools' },
-   { native: 'web_fetch', replaces: 'web_search', removal: 'removed', mechanism: '--disabled-tools / disabled_tools' },
+   { native: 'web_fetch', replaces: 'fetch_url', removal: 'removed', mechanism: '--disabled-tools / disabled_tools' },
 ];
 
 export const QODER_DISABLED_NATIVE_TOOLS: readonly DisabledNativeTool[] = [
@@ -80,4 +83,27 @@ const DISABLED_NATIVE_TOOLS_BY_RUNTIME: Record<string, readonly DisabledNativeTo
 /** The declared disabled built-ins for a runtime id; empty when the runtime is unknown. */
 export function disabledNativeToolsFor(runtimeId: string): readonly DisabledNativeTool[] {
    return DISABLED_NATIVE_TOOLS_BY_RUNTIME[runtimeId] ?? [];
+}
+
+/**
+ * How the running runtime writes a call to a Berry tool: Vibe's harness names
+ * them `tools.mcp_berry.<name>` inside run_typescript, the other runtimes take
+ * the bare name (Claude and Codex run with every built-in removed, so a bare
+ * name is always Berry's).
+ */
+export function berryToolPath(runtimeId: string, name: string): string {
+   return runtimeId === 'mistral' ? `tools.mcp_berry.${name}` : name;
+}
+
+/**
+ * The refused native names the learning loop may match against ledger tool
+ * names. Only `refused` entries (a `removed` tool cannot be called), and only
+ * namespaced or wildcarded names: a bare name such as `write_file` is also a
+ * Berry tool name, and `stripBerryQualifier` records Berry's own calls by that
+ * bare name, so matching it would count real Berry tool failures.
+ */
+export function refusedNativeLedgerNames(runtimeId: string): readonly string[] {
+   return disabledNativeToolsFor(runtimeId)
+      .filter((tool) => tool.removal === 'refused' && /[.(*]/.test(tool.native))
+      .map((tool) => tool.native);
 }
