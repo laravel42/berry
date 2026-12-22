@@ -100,7 +100,10 @@ export function berryToolPath(runtimeId: string, name: string): string {
  * names. Only `refused` entries (a `removed` tool cannot be called), and only
  * namespaced or wildcarded names: a bare name such as `write_file` is also a
  * Berry tool name, and `stripBerryQualifier` records Berry's own calls by that
- * bare name, so matching it would count real Berry tool failures.
+ * bare name, so matching it would count real Berry tool failures. In practice
+ * this yields the Vibe namespaced names: Cursor's `Shell(*)` entries are deny-rule
+ * patterns rather than ledger names, and the bare Kimi/Kiro/Qoder names are left out
+ * on purpose for the reason above.
  */
 export function refusedNativeLedgerNames(runtimeId: string): readonly string[] {
    return disabledNativeToolsFor(runtimeId)

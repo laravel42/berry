@@ -4,40 +4,21 @@
 
 Hide Vibe's built-in tools from the agent
 
-All review points from Andrea's comment are addressed, the merge with main is reconciled, and the checks pass.
+All points from Andrea's latest comment are done.
 
-**Merge reconciliation.** `learning.test.ts` was the only file still conflicted; I kept both sides — this task's `refused_native_tool` test and main's "reading an installed tool" test. No conflict markers remain anywhere under `server-ts/src`.
+**What changed this round:**
+- `server-ts/src/agents/runtime/tool-note.ts` — rewritten with the original 3-space indentation restored; `git diff -w` against the pre-feature content is empty, so the only real change is the new import and `disabledNativeToolsNote`.
+- `server-ts/src/agents/runtime/runtime-aliases.ts` — the `'error' in translated` branch now returns the bare translation error (a bad-input message, not a refusal); the "Call X instead" hint is added only in the `!target` branch via `refusalFor`, with a blank line after the function.
+- `server-ts/src/agents/runtime/adapters/disabled-native-tools.ts` — doc comment on `refusedNativeLedgerNames` now notes that in practice it yields the Vibe namespaced names: Cursor's `Shell(*)` are deny-rule patterns, and the bare Kimi/Kiro/Qoder names are excluded on purpose because a bare name is also a Berry tool name.
 
-**Review fixes applied:**
-1. **Learning matcher no longer counts Berry failures** — `recordRunLearning` now passes `refusedNativeLedgerNames(runtimeId)` (new helper in `disabled-native-tools.ts`): only `removal === 'refused'` entries, and only namespaced/wildcarded names, so a failed Berry `write_file` (recorded bare by `stripBerryQualifier`) never matches.
-2. **Vibe names as the ledger records them** — declarations use `file_system.bash` etc. and `process.*`; `detectFindings` supports the `.*` prefix wildcard. The test uses real-shaped events (`file_system.bash`, `process.start`) and asserts a bare `write_file` failure yields no finding.
-3. **Generated note lists only refused entries**, and Berry tools are written per runtime via `berryToolPath` (`tools.mcp_berry.run_command` on Vibe, bare elsewhere); no more "`write_file` is removed. Use `write_file` instead."
-4. **Refusals name only tools the run has** — `refusalFor` takes the run's `available` set and adds the "Call X instead" hint only when `available.has(declared.replaces)`.
-5. **Nits** — `tool-note.ts` module doc sits directly above `runtimeToolNote`; `refusalFor` reformatted off its one long line with the stray blank line removed; `web_fetch` now replaces with `fetch_url`.
+**On the squash-merge request:** merging is not mine to do — Berry merges the PR and a person decides the release, so I've left that to the merger; the branch is ready for a squash with the suggested conventional message.
 
-**Verification.** `bun run typecheck:server` passes; touched-file tests 25 pass / 0 fail; full `bun run test:server` 0 failures (only the expected `BERRY_TEST_DATABASE_URL` skips). Handoff updated at `.handoffs/TEA-16 - hide-vibe-s-built-in-tools-from-the-agent`.
+**Verification:** `bun run typecheck:server` passes; the four touched-file test files pass 25 / 0 fail (1 expected DB-backed skip); full `bun run test:server` reports 0 failures. Handoff updated at `.handoffs/TEA-16 - hide-vibe-s-built-in-tools-from-the-agent`.
 
 ## Files
-- server-ts/src/agents/runtime/adapters/claude.ts
-- server-ts/src/agents/runtime/adapters/codex.ts
-- server-ts/src/agents/runtime/adapters/control.test.ts
-- server-ts/src/agents/runtime/adapters/cursor.ts
-- server-ts/src/agents/runtime/adapters/disabled-native-tools.test.ts
 - server-ts/src/agents/runtime/adapters/disabled-native-tools.ts
-- server-ts/src/agents/runtime/adapters/doctor.test.ts
-- server-ts/src/agents/runtime/adapters/grok.ts
-- server-ts/src/agents/runtime/adapters/kimi.ts
-- server-ts/src/agents/runtime/adapters/kiro.ts
-- server-ts/src/agents/runtime/adapters/mistral.ts
-- server-ts/src/agents/runtime/adapters/qoder.ts
-- server-ts/src/agents/runtime/adapters/types.ts
-- server-ts/src/agents/runtime/container/handler.test.ts
-- server-ts/src/agents/runtime/container/runtime-completion.test.ts
 - server-ts/src/agents/runtime/runtime-aliases.ts
-- server-ts/src/agents/runtime/tool-note.test.ts
 - server-ts/src/agents/runtime/tool-note.ts
-- server-ts/src/runs/learning.test.ts
-- server-ts/src/runs/learning.ts
 
 Repository: laravel42/berry
 Branch: backend-engineer/tea-16-hide-vibe-s-built-in-tools
