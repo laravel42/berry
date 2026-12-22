@@ -1,0 +1,24 @@
+.handoffs/TEA-15 - add-run-observer-health-to-the-dashboard
+
+# Handoff from TEA-15
+
+Add run observer health to the dashboard
+
+All four items from Andrea's latest comment on TEA-15 are implemented and verified.
+
+**What changed**
+
+1. **Stall pairs merged** (`usage-observer.tsx`) — `toRows()` groups `learning_actions` by `runId` and merges each `stall_auto_restart` + `stall_not_restarted` pair into a single "stalled run cancelled, not restarted" line, taking the silent-for span from the auto-restart row and the reason from the not-restarted row. I tested the merge against both possible row orders; unpaired rows and unknown kinds still render as before.
+2. **Learning fetch decoupled from the window** (`usage-work.tsx`) — `getWorkspaceLearning` moved out of the windowed `useUsage` into its own hook keyed `learning:${workspaceId}` with refresh limited to `agent.*` events, so window changes and `issue.*`/`usage.recorded` events no longer refetch the heavy endpoint. It still fails soft via `.catch(() => null)`.
+3. **Nits** — ternaries replaced with `KIND_LABEL`/`REASON_LABEL` lookup maps typed as literal unions to satisfy the strict next-intl key typing; `bunx prettier --write` run on both components.
+4. **Copy** (`areas.json`) — `actionsHint` now "cancelled, and restarted when it could be"; `modelsHint` notes "the 50 most-run models, whatever the window"; added the `stallCancelledNotRestarted` string.
+
+**Checks** — `tsc --noEmit` clean, `bun run lint` 0 errors (7 pre-existing warnings in untouched files), locale catalogue check OK, prettier clean. `build:check` still fails in `prepare:marketing` (network fetch), pre-existing on main. Handoff written to `.handoffs/TEA-15 - add-run-observer-health-to-the-dashboard`.
+
+## Files
+- frontend/components/common/usage/usage-observer.tsx
+- frontend/components/common/usage/usage-work.tsx
+- frontend/messages/en/areas.json
+
+Repository: laravel42/berry
+Branch: frontend-engineer/tea-15-add-run-observer-health-to-the
