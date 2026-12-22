@@ -292,6 +292,41 @@ export type DashboardOverview = z.infer<typeof dashboardSchema>;
 export type TierUsage = z.infer<typeof tierUsageSchema>;
 export type TierUsageRow = TierUsage['tiers'][number];
 
+/**
+ * What the auto-improve loop learned: per-model run stats (from
+ * run_model_stats, worst silence per model) and the run observer's actions
+ * (from learning_actions, stall auto-restarts). Not windowed: the server
+ * sends its latest rows.
+ */
+const learningModelSchema = z.object({
+   model: z.string(),
+   runtime: z.string(),
+   runs: z.number(),
+   succeeded: z.number(),
+   failed: z.number(),
+   cancelled: z.number(),
+   successRate: z.number().nullable(),
+   worstSilenceSeconds: z.number(),
+   updatedAt: z.string(),
+});
+
+const learningActionSchema = z.object({
+   id: z.string(),
+   runId: z.string().nullable(),
+   kind: z.string(),
+   detail: z.record(z.string(), z.unknown()).nullable(),
+   at: z.string(),
+});
+
+const learningSchema = z.object({
+   models: z.array(learningModelSchema),
+   actions: z.array(learningActionSchema),
+});
+
+export type LearningModel = z.infer<typeof learningModelSchema>;
+export type LearningAction = z.infer<typeof learningActionSchema>;
+export type WorkspaceLearning = z.infer<typeof learningSchema>;
+
 export const USAGE_DAY_OPTIONS = [7, 30, 90] as const;
 /** A runtime's own page reaches back further: the heatmap wants 26 weeks. */
 export const RUNTIME_DAY_OPTIONS = [7, 30, 90, 180] as const;
@@ -389,6 +424,11 @@ export function getDashboard(workspaceId: string, query: UsageQuery): Promise<Da
       `/api/v1/dashboard/${encodeURIComponent(workspaceId)}/overview${search(query)}`,
       dashboardSchema
    );
+}
+
+/** The auto-improve loop's latest word: per-model stats and observer actions. Not windowed. */
+export function getWorkspaceLearning(workspaceId: string): Promise<WorkspaceLearning> {
+   return read(`/api/v1/learning/${encodeURIComponent(workspaceId)}`, learningSchema);
 }
 
 /** Micros to dollars, with more places for small amounts so a cheap run is not "$0.00". */
