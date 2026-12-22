@@ -1,0 +1,22 @@
+.handoffs/TEA-19 - berry-runs-the-checks-once-at-end-of-turn-agents-stop-running-tests-themselves
+
+# Handoff from TEA-19
+
+Berry runs the checks once at end of turn; agents stop running tests themselves
+
+All acceptance criteria are met on this checkout. The implementation described by TEA-19 is present in `server-ts` and verified:
+
+**What I found and confirmed in the code**
+- `src/agents/runtime/test-commands.ts` exports `isTestCommand(command)`: splits on `&&`/`||`/`;`/`|`/newlines, skips env assignments and wrappers (`timeout`, `npx`, `uv run`, `bundle exec`, `cd x &&`, …), matches all the test runners and `test`-script forms from the issue, and does not match builds, typechecks, plain scripts, greps, or installs.
+- `src/agents/runtime/command-tool.ts`: `CommandToolScope` has `checks?: () => readonly string[]`; `run_command` refuses a test command while checks are non-empty, telling the agent Berry runs the listed checks at end of turn; the tool description carries both variants.
+- `src/agents/runtime/container/handler.ts`: the agent_process path passes `checks: () => enforced.current`; the CLI path with session capability loops up to `MAX_REPAIR_ROUNDS` of `runChecks` → `verify` → `repairMessage` → `adapter.resume` in the same session; non-resumable CLIs keep `checksNote(checks, false)` and no refusal.
+- `src/agents/verification.ts`: passing results are cached per `ExecutionSession` in a `WeakMap`, keyed by a `git write-tree` fingerprint taken through a temporary `GIT_INDEX_FILE` (real index untouched, installed folders excluded) + `BERRY_BASE_COMMIT` + command; reused passes are marked `reused: true`, failures are never reused, `reuse: false` disables it, and `summarise` says a check was not run again on the same tree. `INSTALLED_DIRECTORIES` lives in the shared `src/agents/installed-directories.ts`, imported by both `verification.ts` and `snapshot-repository.ts`.
+
+**Verification run here**
+- `bun run typecheck:server` — clean (exit 0).
+- The six named test files (`verification`, `test-commands`, `command-tool`, `handler`, `snapshot-repository`, `repository-run`) — 121 tests, 121 pass, 0 fail. I did not run the whole server suite, per the issue (DB tests need `BERRY_TEST_DATABASE_URL`).
+
+The handoff is written at `.handoffs/TEA-19 - berry-runs-the-checks-once-at-end-of-turn-agents-stop-running-tests-themselves`. No code changes were needed beyond confirming the existing implementation; Berry commits the checkout at the end of the run.
+
+Repository: laravel42/berry
+Branch: software-engineer/tea-19-berry-runs-the-checks-once-at
