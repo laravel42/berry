@@ -5,6 +5,7 @@ import { ExecutionUnavailable } from '../../execution/driver.ts';
 import type { RunLedger } from '../../runs/ledger.ts';
 import { splitUtf8 } from './output-buffer.ts';
 import type { CommandJobs } from './command-jobs.ts';
+import { isTestCommand } from './test-commands.ts';
 
 /**
  * The three ledger writes a command makes, and an optional liveness beat. The
@@ -133,6 +134,20 @@ function refuseBroadFind(command: string): string | null {
    return "Berry did not run this. Playwright is already installed: require('playwright') in a CommonJS script, and Chromium is already on PLAYWRIGHT_BROWSERS_PATH. Do not search the filesystem for the package or the browser.";
 }
 
+/**
+ * While Berry will run the repository's checks at the end of the turn, a
+ * test run by the agent is the same work done early and again: refused,
+ * with the checks named so the agent knows what will run.
+ */
+function refuseTestRun(command: string, checks: readonly string[]): string | null {
+   if (checks.length === 0 || !isTestCommand(commandOutsideHeredocs(command))) return null;
+   return (
+      'Berry did not run this: do not run tests yourself in this run. When you end your turn, Berry runs the ' +
+      `repository's checks in your checkout (${checks.map((check) => `\`${check}\``).join(', ')}) ` +
+      'and sends you any failure to fix. Finish the change, then end your turn.'
+   );
+}
+
 export interface CommandToolScope {
    ledger: CommandLedger;
    runId: string;
@@ -161,6 +176,12 @@ export interface CommandToolScope {
     * still running at the reply window is answered with a job id and runs on.
     */
    jobs?: CommandJobs;
+   /**
+    * The checks Berry runs when the agent ends its turn, read at call time:
+    * they are known only once the checkout is prepared. While there are any,
+    * a command that runs tests is refused (`refuseTestRun`).
+    */
+   checks?: () => readonly string[];
 }
 
 /** How long a command may run unless the agent asks for longer, and the most it may ask for. */
@@ -215,7 +236,8 @@ export function runCommandTool(scope: CommandToolScope): Tool {
          // 2026-12-19: a run spent six of its minutes on a whole database-backed
          // suite piped through `tail`, silent until it ended, after its own
          // tests had passed.
-         'Test only what you changed: run the test files for the code you touched (or the runner\'s related-tests mode: ' +
+         'When the task lists Checks, do not run tests at all: Berry runs those checks when you end your turn, sends you any failure to fix, ' +
+         'and refuses a command that runs tests. Without Checks, test only what you changed: run the test files for the code you touched (or the runner\'s related-tests mode: ' +
          '`vitest related <files>`, `jest --findRelatedTests <files>`, `pytest <test files>`, `go test ./<package>/...`, `cargo test -p <crate>`, `rspec <spec files>`), never the whole suite. ' +
          '$BERRY_BASE_COMMIT is the commit this run started from: `git diff --name-only "$BERRY_BASE_COMMIT"` lists what you changed, ' +
          'and a project test script that reads it runs only the tests your change reaches; the checks at the end get it too. ' +
@@ -241,6 +263,8 @@ export function runCommandTool(scope: CommandToolScope): Tool {
          }
          const searched = refuseBroadFind(trimmed);
          if (searched !== null) return { error: searched, exitCode: null };
+         const tested = refuseTestRun(trimmed, scope.checks?.() ?? []);
+         if (tested !== null) return { error: tested, exitCode: null };
          const refusal = await refuseRepeatInstall(scope, trimmed, cwd, context);
          if (refusal !== null) return { error: refusal, exitCode: null };
          const input = {

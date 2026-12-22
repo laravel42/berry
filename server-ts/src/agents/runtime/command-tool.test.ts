@@ -679,3 +679,34 @@ test('every run_command executes with pipefail, while the ledger keeps the comma
    assert.equal(started?.command, 'false | true', 'the ledger records what the agent wrote');
    assert.equal(result.exitCode, 0, 'the fake session decides the exit code; the pipefail prefix is what the real shell runs');
 });
+
+test('a test run is refused while Berry runs the checks, and runs when it does not', async () => {
+   const { ledger } = fakeLedger();
+   let streamed = 0;
+   const session = fakeSession([{ type: 'exit', seq: 0, exitCode: 0 }], () => {
+      streamed += 1;
+   });
+   let checks: readonly string[] = ['npm test'];
+   let counter = 0;
+   const installed = runCommandTool({
+      ledger,
+      runId: 'run-1',
+      session: async () => session,
+      newId: () => `cmd-${++counter}`,
+      clock: tickingClock(),
+      checks: () => checks,
+   });
+
+   const refused = await call(installed, { command: 'cd server-ts && node --test src/runs/learning.test.ts' });
+   assert.equal(refused.exitCode, null);
+   assert.match(refused.error as string, /do not run tests yourself/);
+   assert.match(refused.error as string, /npm test/);
+
+   const build = await call(installed, { command: 'npm run build' });
+   assert.equal(build.exitCode, 0);
+
+   checks = [];
+   const allowed = await call(installed, { command: 'npm test' });
+   assert.equal(allowed.exitCode, 0);
+   assert.equal(streamed, 2);
+});

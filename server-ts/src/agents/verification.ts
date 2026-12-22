@@ -1,4 +1,5 @@
 import type { ExecutionSession } from '../execution/driver.ts';
+import { INSTALLED_DIRECTORIES } from './installed-directories.ts';
 
 /**
  * The evidence a pull request arrives with.
@@ -32,6 +33,11 @@ export interface VerificationResult {
    output: string;
    /** Set when the substrate failed rather than the command. */
    error: string | null;
+   /**
+    * True when the command did not run again: it had already passed on this
+    * exact tree, earlier in the session (see `treeFingerprint`).
+    */
+   reused?: boolean;
 }
 
 export interface VerificationReport {
@@ -63,6 +69,11 @@ export interface VerifyOptions {
    onProgress?: () => void;
    /** Test seam for the interval above. */
    progressIntervalMs?: number;
+   /**
+    * False to run every command whatever it did before. By default a command
+    * that already passed on this exact tree in this session is not run again.
+    */
+   reuse?: boolean;
 }
 
 /** How often a running verification says it is still going. */
@@ -73,6 +84,63 @@ const DEFAULT_TOTAL_BUDGET_MS = 20 * 60_000;
 
 /** Per command. A reviewer reads the end of a failure, not the middle of a build. */
 const MAX_OUTPUT_BYTES = 4 * 1024;
+
+/**
+ * Checks that passed, per session, by tree and command.
+ *
+ * A run was checked up to three times on one tree: by the agent, at the end
+ * of its turn, and again at delivery. The tree is the input; a check that
+ * passed on it passes again, so the later runs of it are only time. Only
+ * passes are kept: a failure is run again, because a flaky test or a
+ * service that came up late must get its second chance.
+ */
+const passedChecks = new WeakMap<ExecutionSession, Map<string, VerificationResult>>();
+
+function passesFor(session: ExecutionSession): Map<string, VerificationResult> {
+   let passes = passedChecks.get(session);
+   if (!passes) {
+      passes = new Map();
+      passedChecks.set(session, passes);
+   }
+   return passes;
+}
+
+/**
+ * The checkout's content as a git tree id: tracked and untracked files, less
+ * what .gitignore and the installed folders leave out. Hashed through a copy
+ * of the index, so git's stat cache spares the unchanged files and the real
+ * index is never touched. Null when the directory is not a repository or git
+ * fails: then nothing is reused.
+ */
+export async function treeFingerprint(session: ExecutionSession, directory: string): Promise<string | null> {
+   const excluded = INSTALLED_DIRECTORIES.map((name) => `':(exclude,glob)**/${name}/**'`).join(' ');
+   const script =
+      'set -e\n' +
+      'index=$(git rev-parse --git-path index)\n' +
+      // Inside the git directory, which is never part of the tree it hashes.
+      'tmp="$(git rev-parse --git-dir)/berry-fingerprint-index.$$"\n' +
+      "trap 'rm -f \"$tmp\"' EXIT\n" +
+      'cp "$index" "$tmp" 2>/dev/null || :\n' +
+      `GIT_INDEX_FILE="$tmp" git add -A -- . ${excluded} >/dev/null 2>&1\n` +
+      'GIT_INDEX_FILE="$tmp" git write-tree\n';
+   try {
+      const result = await session.exec(script, { cwd: directory, timeoutMs: 60_000 });
+      const tree = result.stdout.trim();
+      return result.exitCode === 0 && /^[0-9a-f]{40,64}$/.test(tree) ? tree : null;
+   } catch {
+      return null;
+   }
+}
+
+/**
+ * What a pass is remembered by. Of the environment only the base commit
+ * counts: it changes which tests a runner selects, while the rest (a test
+ * service's address) differs between two runs of the same tree without
+ * changing what they test.
+ */
+function passKey(tree: string, command: string, env: Record<string, string> | undefined): string {
+   return `${tree}\0${env?.BERRY_BASE_COMMIT ?? ''}\0${command}`;
+}
 
 /**
  * The variable every command of a run gets: the commit its branch started
@@ -103,8 +171,14 @@ export async function verify(options: VerifyOptions): Promise<VerificationReport
 
    const results: VerificationResult[] = [];
    let complete = true;
+   // Taken once, before any check runs: a result describes the tree it ran on.
+   const passes = options.reuse === false || options.commands.length === 0 ? null : passesFor(options.session);
+   const tree = passes ? await treeFingerprint(options.session, options.directory) : null;
 
    const runOne = async (command: string, spent: number): Promise<VerificationResult> => {
+      const key = tree === null ? null : passKey(tree, command, options.env);
+      const earlier = key === null ? undefined : passes?.get(key);
+      if (earlier) return { ...earlier, reused: true };
       const began = clock().getTime();
       let exitCode: number | null = null;
       let error: string | null = null;
@@ -127,7 +201,7 @@ export async function verify(options: VerifyOptions): Promise<VerificationReport
          error = cause instanceof Error ? cause.message : String(cause);
       }
 
-      return {
+      const result: VerificationResult = {
          command,
          exitCode,
          passed: exitCode === 0,
@@ -135,6 +209,8 @@ export async function verify(options: VerifyOptions): Promise<VerificationReport
          output,
          error,
       };
+      if (key !== null && result.passed && error === null) passes?.set(key, result);
+      return result;
    };
 
    try {
@@ -212,7 +288,8 @@ export function summarise(report: VerificationReport): string {
    const lines = report.results.map((result) => {
       if (result.error !== null) return `- \`${result.command}\` — could not run: ${result.error}`;
       const verdict = result.passed ? 'passed' : `failed (exit ${result.exitCode})`;
-      return `- \`${result.command}\` — ${verdict} in ${seconds(result.durationMs)}`;
+      const again = result.reused ? ', on this same tree earlier in the run, so it was not run again' : '';
+      return `- \`${result.command}\` — ${verdict} in ${seconds(result.durationMs)}${again}`;
    });
    if (!report.complete) {
       lines.push('- _the remaining checks did not run: the verification budget was spent_');

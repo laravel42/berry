@@ -16,6 +16,8 @@ import { detectInstallCommands, INSTALL_LOCKFILE_NAMES, INSTALL_TIMEOUT_MS, inst
 import type { TaskEnvelope } from '../../../runtime/envelope.ts';
 import { CANDIDATE_MAX_BYTES, CANDIDATE_MAX_DELETED, CANDIDATE_MAX_WRITTEN, type TaskDelivery } from '../../../runtime/lifecycle.ts';
 import { killProcessesIn } from './process-reaper.ts';
+import { INSTALLED_DIRECTORIES, isInstalledPath } from '../../installed-directories.ts';
+export { INSTALLED_DIRECTORIES, isInstalledPath };
 
 /** The largest repository archive a snapshot accepts. */
 export const MAX_SNAPSHOT_BYTES = 100 * 1024 * 1024;
@@ -709,23 +711,6 @@ async function readRegularFile(path: string): Promise<string | null> {
 }
 
 /**
- * Folders a package manager, interpreter or build tool fills, at any depth.
- * None of them is ever source, whatever the repository's .gitignore says.
- */
-export const INSTALLED_DIRECTORIES: readonly string[] = [
-   // No 'vendor': Go repositories commit their vendored dependencies, and an
-   // added file under vendor/ is work, not an install.
-   'node_modules', 'bower_components', '.pnpm-store',
-   '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.venv', '.tox',
-   '.next', '.nuxt', '.svelte-kit', '.turbo', '.parcel-cache',
-];
-
-/** Whether a repository path lies inside one of `INSTALLED_DIRECTORIES`. */
-export function isInstalledPath(path: string): boolean {
-   return path.split('/').slice(0, -1).some((segment) => INSTALLED_DIRECTORIES.includes(segment));
-}
-
-/**
  * Whether a new file is a copy kept beside the real one: `x.tsx.bak`,
  * `x.orig`, `x.rej`, `x~`, an editor's swap file. An agent saved
  * `channel/[id].tsx.bak` before editing the screen, and it shipped in the
@@ -733,7 +718,18 @@ export function isInstalledPath(path: string): boolean {
  * tracks such a file still delivers changes to it.
  */
 export function isLeftoverFile(path: string): boolean {
-   return /(\.(bak|orig|rej|swp|swo)|~)$/.test(path);
+   return /(\.(bak|orig|rej|swp|swo)|~)$/.test(path) || isScratchFile(path);
+}
+
+/**
+ * Whether a new file is an agent's throwaway script at the top of the
+ * checkout: `scratch-patch1.py`, `scratch_fix.sh`, `scratch.diff`. An agent
+ * whose write_file cannot reach /tmp wrote nine of them beside package.json,
+ * and delivery would have put them in the pull request. Only the repository
+ * root, so a real `src/scratch-buffer.ts` still ships.
+ */
+export function isScratchFile(path: string): boolean {
+   return /^scratch(\d*|[-_][\w.-]*)\.(py|sh|bash|js|mjs|cjs|ts|mts|rb|pl|txt|patch|diff)$/i.test(path);
 }
 
 /** Whether a file's first bytes are an ELF core dump: the magic, then e_type 4 (ET_CORE). */

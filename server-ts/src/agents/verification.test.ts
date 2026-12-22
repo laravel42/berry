@@ -24,7 +24,8 @@ function fakeSession(
    const session: ExecutionSession = {
       id: 's',
       exec: async (command: string, options?: ExecOptions) => {
-         calls.push({ command, cwd: options?.cwd, timeoutMs: options?.timeoutMs });
+         // The tree fingerprint is bookkeeping, not a check: left out of the calls.
+         if (!command.includes('git write-tree')) calls.push({ command, cwd: options?.cwd, timeoutMs: options?.timeoutMs });
          const result = handler(command);
          if (result instanceof Error) throw result;
          return { stdout: '', stderr: '', exitCode: 0, ...result } as ExecResult;
@@ -226,8 +227,8 @@ test('every check gets the base commit, so a test runner can run only what the c
    const seen: Array<Record<string, string> | undefined> = [];
    const session: ExecutionSession = {
       ...fakeSession(() => ({})).session,
-      exec: async (_command: string, options?: ExecOptions) => {
-         seen.push(options?.env);
+      exec: async (command: string, options?: ExecOptions) => {
+         if (!command.includes('git write-tree')) seen.push(options?.env);
          return { stdout: '', stderr: '', exitCode: 0 } as ExecResult;
       },
    };
@@ -241,4 +242,81 @@ test('a missing or malformed base commit sets nothing', () => {
    assert.deepEqual(baseCommitEnv(null), {});
    assert.deepEqual(baseCommitEnv('main; rm -rf /'), {});
    assert.deepEqual(baseCommitEnv('4f2a9c1'), { BERRY_BASE_COMMIT: '4f2a9c1' });
+});
+
+test('a check that passed on the same tree is reused, and runs again once a file changes', async () => {
+   const { mkdtemp, writeFile, readFile, rm, mkdir } = await import('node:fs/promises');
+   const { tmpdir } = await import('node:os');
+   const { join } = await import('node:path');
+   const { execFileSync } = await import('node:child_process');
+   const { LocalSession } = await import('./runtime/container/local-session.ts');
+   const root = await mkdtemp(join(tmpdir(), 'berry-reuse-'));
+   const outside = await mkdtemp(join(tmpdir(), 'berry-reuse-count-'));
+   try {
+      const repo = join(root, 'repo');
+      await mkdir(repo);
+      const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, stdio: 'ignore' });
+      git('init', '-q');
+      git('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'base');
+      await writeFile(join(repo, 'a.txt'), 'one\n');
+      const session = new LocalSession({ id: 'reuse', root });
+      const count = join(outside, 'count');
+      const passing = `echo run >> ${count}`;
+      const failing = `echo run >> ${count}; exit 1`;
+      const runs = async () => (await readFile(count, 'utf8').catch(() => '')).split('\n').filter(Boolean).length;
+      const check = (commands: string[], extra: { reuse?: boolean } = {}) =>
+         verify({ session, directory: 'repo', commands, ...extra });
+
+      const first = await check([passing]);
+      assert.equal(first.results[0]?.passed, true);
+      assert.equal(first.results[0]?.reused, undefined);
+      assert.equal(await runs(), 1);
+
+      // Same files: not run again, and the summary says why.
+      const again = await check([passing]);
+      assert.equal(again.results[0]?.passed, true);
+      assert.equal(again.results[0]?.reused, true);
+      assert.equal(await runs(), 1);
+      assert.match(summarise(again), /not run again/);
+
+      // An installed folder is not part of the tree.
+      await mkdir(join(repo, 'node_modules'));
+      await writeFile(join(repo, 'node_modules', 'x.js'), '1');
+      assert.equal((await check([passing])).results[0]?.reused, true);
+
+      // Turned off, it runs.
+      await check([passing], { reuse: false });
+      assert.equal(await runs(), 2);
+
+      // A changed file runs it again.
+      await writeFile(join(repo, 'a.txt'), 'two\n');
+      assert.equal((await check([passing])).results[0]?.reused, undefined);
+      assert.equal(await runs(), 3);
+
+      // A failure is never remembered.
+      await check([failing]);
+      const failedAgain = await check([failing]);
+      assert.equal(failedAgain.results[0]?.passed, false);
+      assert.equal(failedAgain.results[0]?.reused, undefined);
+      assert.equal(await runs(), 5);
+
+      // The real index is untouched: the new file is still untracked.
+      const status = execFileSync('git', ['status', '--porcelain'], { cwd: repo, encoding: 'utf8' });
+      assert.match(status, /^\?\? a\.txt$/m);
+   } finally {
+      await rm(root, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
+   }
+});
+
+test('outside a repository nothing is reused', async () => {
+   let runs = 0;
+   const { session } = fakeSession((command) => {
+      if (command.includes('git write-tree')) return { exitCode: 128, stdout: '' };
+      runs += 1;
+      return {};
+   });
+   await verify({ session, directory: '.', commands: ['npm test'] });
+   await verify({ session, directory: '.', commands: ['npm test'] });
+   assert.equal(runs, 2);
 });

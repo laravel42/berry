@@ -23,6 +23,7 @@ export const CONTAINER_ALLOWED_FILES = [
    'src/agents/workspace-files.ts',
    'src/agents/sandbox-commands.ts',
    'src/agents/edit-file.ts',
+   'src/agents/installed-directories.ts',
    'src/execution/driver.ts',
    'src/execution/bytes.ts',
    'src/runtime/envelope.ts',

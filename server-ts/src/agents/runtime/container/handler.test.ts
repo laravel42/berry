@@ -722,3 +722,50 @@ test('the checkout is prepared while the tools load, and a tool failure still wa
    // Both started before either finished, and the failure waited for the checkout.
    assert.deepEqual(order, ['prepare started', 'tools started', 'prepare finished']);
 });
+
+test('a CLI is told Berry runs the checks, and a failing check resumes its own session with the failure', async () => {
+   const directory = mkdtempSync(join(tmpdir(), 'berry-checks-'));
+   const seen: { run: AgentProcessRun | null } = { run: null };
+   const resumed: Array<{ prompt: string; sessionId: string }> = [];
+   const adapter: AgentProcessAdapter = {
+      ...processAdapter(seen, 'first report'),
+      resume: async (input) => {
+         resumed.push({ prompt: input.envelope.task.prompt, sessionId: input.sessionId });
+         writeFileSync(join(directory, 'fixed.txt'), 'ok');
+         return { text: 'final report', sessionId: input.sessionId };
+      },
+   };
+   const delivered: Array<string | null> = [];
+   const { run } = harness([], {
+      adapters: new RuntimeAdapterRegistry([adapter]),
+      repository: {
+         prepare: async () => directory,
+         deliver: async ({ summary }) => {
+            delivered.push(summary);
+            return null;
+         },
+      },
+   });
+   const events = await run(
+      envelope({ runtime: PROCESS_RUNTIME, repo: checkRepo(directory, ['test -f fixed.txt || (echo "fixed.txt is missing" && exit 1)']) })
+   );
+   const last = events.at(-1);
+   assert.ok(last?.type === 'task.completed', JSON.stringify(last));
+   assert.equal(last.result.text, 'final report');
+   assert.deepEqual(delivered, ['final report']);
+   assert.match(seen.run!.envelope.task.prompt, /Do not run the checks, or any other tests, yourself/);
+   assert.equal(resumed.length, 1);
+   assert.equal(resumed[0]!.sessionId, 'thread-1');
+   assert.match(resumed[0]!.prompt, /<check_output>[\s\S]*fixed\.txt is missing/);
+});
+
+test('a CLI whose checks pass is not resumed', async () => {
+   const directory = mkdtempSync(join(tmpdir(), 'berry-checks-'));
+   const seen: { run: AgentProcessRun | null } = { run: null };
+   const { run } = harness([], {
+      adapters: new RuntimeAdapterRegistry([processAdapter(seen)]),
+      repository: { prepare: async () => directory, deliver: async () => null },
+   });
+   const events = await run(envelope({ runtime: PROCESS_RUNTIME, repo: checkRepo(directory, ['true']) }));
+   assert.equal(events.at(-1)?.type, 'task.completed');
+});

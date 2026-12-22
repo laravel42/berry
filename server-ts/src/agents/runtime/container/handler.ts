@@ -393,8 +393,16 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
       // that answer before it and run on (command-jobs.ts).
       const replyWindow = envelope.runtime?.executionMode === 'agent_process' ? commandReplyWindowMs(envelope.runtime.id) : null;
       const jobs = replyWindow === null ? undefined : new CommandJobs(replyWindow);
+      // The checks Berry runs when the agent ends its turn, set once the
+      // checkout is prepared below. While there are any, run_command refuses
+      // the agent's own test runs: the checks test the same tree.
+      const enforcedChecks: { current: readonly string[] } = { current: [] };
       const tools: Tool[] = [
-         runCommandTool({ ledger: sink, runId: envelope.runId, session, newId: randomUUID, env: commandEnv, ...(jobs ? { jobs } : {}) }),
+         runCommandTool({
+            ledger: sink, runId: envelope.runId, session, newId: randomUUID, env: commandEnv,
+            checks: () => enforcedChecks.current,
+            ...(jobs ? { jobs } : {}),
+         }),
          ...(jobs ? [waitForCommandTool(jobs)] : []),
          summarizeTool(handoff),
          ...(dependsOn.length ? [reportBlockedTool(handoff, dependsOn)] : []),
@@ -459,18 +467,22 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
                ? await deps.repository.describe({ session: workspace, directory }).catch(() => '')
                : '';
          const configured = envelope.repo?.verifyCommands ?? [];
-         const checks = delivers && directory
-            ? plannedChecks(configured, configured.length === 0 ? await readPackageChecks(directory).catch(() => null) : null)
-            : [];
+         const found = delivers && directory && configured.length === 0 ? await readPackageChecks(directory).catch(() => null) : null;
+         const checks = delivers && directory ? plannedChecks(configured, found) : [];
+         // Berry runs the checks when the CLI ends its turn and resumes its
+         // session with any failure, so the agent does not test the same tree
+         // itself. A CLI that cannot resume a session keeps running them.
+         const repairs = checks.length > 0 && adapter.identity.capabilities.sessions;
+         if (repairs) enforcedChecks.current = checks;
          // No step-budget contract: nothing on this path counts steps or opens summarize.
          // The repository's own guide for agents, unless this CLI loads it itself.
          const guide = directory ? await repositoryGuide(directory, envelope.runtime?.id).catch(() => '') : '';
-         const prompt = envelope.task.prompt + restoredNote(restored) + toolchain + guide + checksNote(checks, false);
+         const prompt = envelope.task.prompt + restoredNote(restored) + toolchain + guide + checksNote(checks, repairs);
          const processEnvelope: TaskEnvelope = {
             ...envelope,
             task: { ...envelope.task, prompt },
          };
-         const result = await adapter.start({
+         const processRun = {
             envelope: processEnvelope,
             credential: envelope.runtime.credential,
             workingDirectory: directory ?? workspace.root,
@@ -478,7 +490,33 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
             tools: sessionTools(envelope.runtime.id, [declaration, ...callable]),
             emit,
             signal,
-         });
+         };
+         let result = await adapter.start(processRun);
+         // The checks, inside the run, as on the native loop: a failure goes
+         // back into the CLI's own session while it still has the context.
+         for (let round = 1; repairs && directory && round <= MAX_REPAIR_ROUNDS; round += 1) {
+            if (signal.aborted || budget.blocked() || result.sessionId === '') break;
+            const commands = await runChecks(directory, configured, found).catch(() => []);
+            if (commands.length === 0) break;
+            const report = await verify({
+               session: workspace,
+               directory,
+               commands,
+               env: commandEnv,
+               commandTimeoutMs: IN_RUN_CHECK_COMMAND_MS,
+               totalBudgetMs: IN_RUN_CHECK_TOTAL_MS,
+               onProgress: () => emit({ type: 'task.progress' }),
+            });
+            signal.throwIfAborted();
+            const repair = repairMessage(report.results, round);
+            if (repair === null) break;
+            logRuntimePrompt(emit, 'user', repair);
+            result = await adapter.resume({
+               ...processRun,
+               envelope: { ...processEnvelope, task: { ...processEnvelope.task, prompt: repair } },
+               sessionId: result.sessionId,
+            });
+         }
          await ledger.flush();
          const blocked = budget.blocked();
          if (blocked) {
@@ -566,6 +604,7 @@ async function runAgentTask(envelope: TaskEnvelope, emit: Emit, deps: HandlerDep
       const configured = envelope.repo?.verifyCommands ?? [];
       const found = delivers && directory && configured.length === 0 ? await readPackageChecks(directory).catch(() => null) : null;
       const planned = delivers ? plannedChecks(configured, found) : [];
+      enforcedChecks.current = planned;
       const guide = delivers && directory ? await repositoryGuide(directory, null).catch(() => '') : '';
       const prompt =
          envelope.task.prompt + restoredNote(restored) + toolchain + guide + checksNote(planned, true);
@@ -719,10 +758,12 @@ export function checksNote(commands: readonly string[], enforced: boolean): stri
       '\n\nChecks\n' +
       "The repository's checks are:\n" +
       commands.map((command) => `- ${command}`).join('\n') +
-      '\nInstall the dependencies first, run them before you finish, and fix what fails. ' +
       (enforced
-         ? 'When you end your turn Berry runs them in your checkout and sends you any failure to fix.\n'
-         : 'They run again when your work is delivered, and a reviewer sees the result.\n')
+         ? '\nInstall the dependencies first. Do not run the checks, or any other tests, yourself: when you end your turn Berry runs them in your checkout, ' +
+           'sends you any failure to fix, and refuses a command that runs tests before then. ' +
+           'A check that passed is not run again on the same files.\n'
+         : '\nInstall the dependencies first, run them before you finish, and fix what fails. ' +
+           'They run again when your work is delivered, and a reviewer sees the result.\n')
    );
 }
 

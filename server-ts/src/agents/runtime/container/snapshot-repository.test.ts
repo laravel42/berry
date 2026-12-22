@@ -153,6 +153,15 @@ test('a backup or patch leftover is known by its suffix', () => {
    assert.equal(isLeftoverFile('docs/origin.md'), false);
 });
 
+test('an agent\'s scratch script at the top of the checkout is a leftover; a real file named scratch is not', () => {
+   for (const path of ['scratch-patch1.py', 'scratch-fix5.py', 'scratch_fix.sh', 'scratch.py', 'scratch2.js', 'Scratch-edit.mjs', 'scratch.diff', 'scratch-notes.txt']) {
+      assert.equal(isLeftoverFile(path), true, path);
+   }
+   for (const path of ['src/scratch-buffer.ts', 'tools/scratch.py', 'scratchpad.py', 'scratch-pad.tsx', 'scratch.md', 'patch1.py']) {
+      assert.equal(isLeftoverFile(path), false, path);
+   }
+});
+
 test('a crash dump is known by its ELF header, not by being named core', () => {
    const header = (type: number, bigEndian = false) => {
       const bytes = new Uint8Array(18);
