@@ -1,4 +1,5 @@
 import type { ExecutionSession } from '../execution/driver.ts';
+import { INSTALLED_DIRECTORIES } from './installed-directories.ts';
 
 /**
  * The evidence a pull request arrives with.
@@ -32,6 +33,8 @@ export interface VerificationResult {
    output: string;
    /** Set when the substrate failed rather than the command. */
    error: string | null;
+   /** True when a pass on this exact tree was already recorded: the command did not run again. */
+   reused?: boolean;
 }
 
 export interface VerificationReport {
@@ -63,6 +66,12 @@ export interface VerifyOptions {
    onProgress?: () => void;
    /** Test seam for the interval above. */
    progressIntervalMs?: number;
+   /**
+    * Reuse a pass already recorded for this session on the same tree (the
+    * default); `false` runs every command again. A failure or an errored run
+    * is never reused.
+    */
+   reuse?: boolean;
 }
 
 /** How often a running verification says it is still going. */
@@ -82,6 +91,40 @@ const MAX_OUTPUT_BYTES = 4 * 1024;
  */
 export function baseCommitEnv(baseCommit: string | null | undefined): Record<string, string> {
    return baseCommit && /^[0-9a-f]{7,64}$/.test(baseCommit) ? { BERRY_BASE_COMMIT: baseCommit } : {};
+}
+
+/**
+ * Passes already recorded per session, keyed by tree fingerprint + base
+ * commit + command. A WeakMap so a session that ends releases its results.
+ */
+const passingResults = new WeakMap<ExecutionSession, Map<string, VerificationResult>>();
+
+/**
+ * The tree the directory is in, as `git write-tree` of a temporary copy of
+ * the index — the real index is never touched. Installed folders are
+ * excluded: a change under node_modules is an install, not work. Null
+ * outside a git repository, where nothing is reused.
+ */
+async function treeFingerprint(session: ExecutionSession, directory: string): Promise<string | null> {
+   const excludes = INSTALLED_DIRECTORIES.flatMap((d) => [`':(exclude)${d}/**'`, `':(exclude)**/${d}/**'`]).join(' ');
+   const command = [
+      'd=$(git rev-parse --git-dir 2>/dev/null) || exit 1',
+      't="$d/berry-fingerprint.$$"',
+      'cp "$d/index" "$t" 2>/dev/null || :',
+      `GIT_INDEX_FILE="$t" git add -A -- . ${excludes}`,
+      'rc=$?',
+      'if [ "$rc" -eq 0 ]; then GIT_INDEX_FILE="$t" git write-tree; fi',
+      'rm -f "$t"',
+      'exit $rc',
+   ].join('; ');
+   try {
+      const result = await session.exec(command, { cwd: directory, timeoutMs: 60_000 });
+      if (result.exitCode !== 0) return null;
+      const tree = result.stdout.trim();
+      return tree === '' ? null : tree;
+   } catch {
+      return null;
+   }
 }
 
 export async function verify(options: VerifyOptions): Promise<VerificationReport> {
@@ -104,7 +147,23 @@ export async function verify(options: VerifyOptions): Promise<VerificationReport
    const results: VerificationResult[] = [];
    let complete = true;
 
+   // A pass on this exact tree, for this base commit and command, is not run
+   // again. Outside a repository there is no fingerprint and nothing is reused.
+   const reuse = options.reuse !== false && options.commands.length > 0;
+   const fingerprint = reuse ? await treeFingerprint(options.session, options.directory) : null;
+   let cache = reuse ? passingResults.get(options.session) : undefined;
+   if (reuse && cache === undefined) {
+      cache = new Map();
+      passingResults.set(options.session, cache);
+   }
+   const baseCommit = options.env?.BERRY_BASE_COMMIT ?? '';
+   const keyFor = (command: string): string => fingerprint + '' + baseCommit + ':' + command;
+
    const runOne = async (command: string, spent: number): Promise<VerificationResult> => {
+      if (fingerprint !== null && cache !== undefined) {
+         const earlier = cache.get(keyFor(command));
+         if (earlier !== undefined) return { ...earlier, reused: true };
+      }
       const began = clock().getTime();
       let exitCode: number | null = null;
       let error: string | null = null;
@@ -127,7 +186,7 @@ export async function verify(options: VerifyOptions): Promise<VerificationReport
          error = cause instanceof Error ? cause.message : String(cause);
       }
 
-      return {
+      const result: VerificationResult = {
          command,
          exitCode,
          passed: exitCode === 0,
@@ -135,6 +194,11 @@ export async function verify(options: VerifyOptions): Promise<VerificationReport
          output,
          error,
       };
+      // Only a clean pass is remembered; a failure or a broken substrate runs again.
+      if (fingerprint !== null && cache !== undefined && result.passed && result.error === null) {
+         cache.set(keyFor(command), result);
+      }
+      return result;
    };
 
    try {
@@ -211,6 +275,7 @@ export function summarise(report: VerificationReport): string {
    if (report.results.length === 0) return '';
    const lines = report.results.map((result) => {
       if (result.error !== null) return `- \`${result.command}\` — could not run: ${result.error}`;
+      if (result.reused) return '- `${result.command}` — passed; not run again on the same tree';
       const verdict = result.passed ? 'passed' : `failed (exit ${result.exitCode})`;
       return `- \`${result.command}\` — ${verdict} in ${seconds(result.durationMs)}`;
    });

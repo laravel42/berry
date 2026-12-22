@@ -4,6 +4,7 @@ import type { ExecutionSession } from '../../execution/driver.ts';
 import { ExecutionUnavailable } from '../../execution/driver.ts';
 import type { RunLedger } from '../../runs/ledger.ts';
 import { splitUtf8 } from './output-buffer.ts';
+import { isTestCommand } from './test-commands.ts';
 import type { CommandJobs } from './command-jobs.ts';
 
 /**
@@ -161,6 +162,12 @@ export interface CommandToolScope {
     * still running at the reply window is answered with a job id and runs on.
     */
    jobs?: CommandJobs;
+   /**
+    * The checks Berry runs itself in this checkout when the turn ends. While
+    * they are listed, the agent is refused from running any test command:
+    * Berry's run is the single place tests execute.
+    */
+   checks?: () => readonly string[];
 }
 
 /** How long a command may run unless the agent asks for longer, and the most it may ask for. */
@@ -188,7 +195,35 @@ export const PIPEFAIL = 'set -o pipefail';
 const FLUSH_BYTES = 2 * 1024;
 const FLUSH_MS = 300;
 
+/**
+ * What the tool says about testing: while Berry runs the checks itself at
+ * the end of the turn, the agent is told not to run any; otherwise it tests
+ * only what it changed.
+ */
+function testAdvice(checks: readonly string[]): string {
+   if (checks.length > 0) {
+      return 'Do not run tests or any check yourself: Berry runs ' +
+         checks.map((c) => '`' + c + '`').join(', ') +
+         ' in this checkout when your turn ends and sends any failure back to you. Finish the change and end your turn. ';
+   }
+   // 2026-12-19: a run spent six of its minutes on a whole database-backed
+   // suite piped through `tail`, silent until it ended, after its own
+   // tests had passed.
+   return 'Test only what you changed: run the test files for the code you touched (or the runner\'s related-tests mode: ' +
+      '`vitest related <files>`, `jest --findRelatedTests <files>`, `pytest <test files>`, `go test ./<package>/...`, `cargo test -p <crate>`, `rspec <spec files>`), never the whole suite. ';
+}
+
+/** Refuses a test run while Berry itself runs the checks at the end of the turn. */
+function refuseTestRun(checks: readonly string[], command: string): string | null {
+   if (checks.length === 0 || !isTestCommand(command)) return null;
+   return 'Berry did not run this. Do not run tests or any check yourself: Berry runs ' +
+      checks.map((c) => '`' + c + '`').join(', ') +
+      ' in this checkout when your turn ends and sends any failure back to you. Finish the change and end your turn.';
+}
+
 export function runCommandTool(scope: CommandToolScope): Tool {
+   const enforcedChecks = scope.checks?.() ?? [];
+   const advice = testAdvice(enforcedChecks);
    return tool({
       name: 'run_command',
       description:
@@ -212,11 +247,7 @@ export function runCommandTool(scope: CommandToolScope): Tool {
          'Install a repository\'s dependencies once (`npm ci` when a lockfile is already committed, otherwise `npm install`, or that repository\'s package manager). ' +
          'Never `--package-lock-only` as that install, and never delete node_modules or install again because npm printed an audit, funding or deprecation notice. ' +
          `A command is stopped after ${DEFAULT_COMMAND_TIMEOUT_MS / 60_000} minutes unless you set timeoutMinutes (up to ${MAX_COMMAND_TIMEOUT_MINUTES}) for one you know is long. ` +
-         // 2026-12-19: a run spent six of its minutes on a whole database-backed
-         // suite piped through `tail`, silent until it ended, after its own
-         // tests had passed.
-         'Test only what you changed: run the test files for the code you touched (or the runner\'s related-tests mode: ' +
-         '`vitest related <files>`, `jest --findRelatedTests <files>`, `pytest <test files>`, `go test ./<package>/...`, `cargo test -p <crate>`, `rspec <spec files>`), never the whole suite. ' +
+         advice +
          '$BERRY_BASE_COMMIT is the commit this run started from: `git diff --name-only "$BERRY_BASE_COMMIT"` lists what you changed, ' +
          'and a project test script that reads it runs only the tests your change reaches; the checks at the end get it too. ' +
          'Do not pipe a long command through tail or head: you already get the start and the end of its output, and a pipe hides it until the command ends.',
@@ -243,6 +274,8 @@ export function runCommandTool(scope: CommandToolScope): Tool {
          if (searched !== null) return { error: searched, exitCode: null };
          const refusal = await refuseRepeatInstall(scope, trimmed, cwd, context);
          if (refusal !== null) return { error: refusal, exitCode: null };
+         const testRefusal = refuseTestRun(scope.checks?.() ?? [], trimmed);
+         if (testRefusal !== null) return { error: testRefusal, exitCode: null };
          const input = {
             command: trimmed,
             cwd,

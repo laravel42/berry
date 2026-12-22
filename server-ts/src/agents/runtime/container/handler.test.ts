@@ -722,3 +722,79 @@ test('the checkout is prepared while the tools load, and a tool failure still wa
    // Both started before either finished, and the failure waited for the checkout.
    assert.deepEqual(order, ['prepare started', 'tools started', 'prepare finished']);
 });
+
+function cliAdapter(
+   seen: { run: AgentProcessRun | null; resumes: Array<AgentProcessRun & { sessionId: string }> },
+   options: { sessions?: boolean; onResume?: (input: AgentProcessRun & { sessionId: string }) => void } = {}
+): AgentProcessAdapter {
+   return {
+      identity: {
+         id: 'codex', name: 'Codex', kind: 'agent_process', provider: 'OpenAI', billing: 'subscription',
+         capabilities: { modelDiscovery: true, streaming: true, tools: true, sessions: options.sessions ?? true, cancellation: true, usage: true },
+      },
+      disabledNativeTools: [],
+      checkAvailability: async () => ({ available: true, version: '0', reason: null, protocolVersion: 1, principalIsolation: 'workstation' }),
+      connectionStatus: async () => ({ status: 'connected', accountId: null, accountName: null, detail: null }),
+      disconnect: async () => undefined,
+      discoverModels: async () => [],
+      start: async (input) => {
+         seen.run = input;
+         return { text: 'first report', sessionId: 'thread-1' };
+      },
+      resume: async (input) => {
+         seen.resumes.push(input);
+         options.onResume?.(input);
+         return { text: 'final report', sessionId: input.sessionId };
+      },
+      cancel: async () => undefined,
+   };
+}
+
+test('a CLI that can resume its session is sent a failing check once, in that session, then delivers', async () => {
+   const directory = mkdtempSync(join(tmpdir(), 'berry-cli-checks-'));
+   const seen: { run: AgentProcessRun | null; resumes: Array<AgentProcessRun & { sessionId: string }> } = { run: null, resumes: [] };
+   const { run } = harness([], {
+      adapters: new RuntimeAdapterRegistry([cliAdapter(seen, { onResume: () => writeFileSync(join(directory, 'fixed.txt'), 'ok') })]),
+      repository: { prepare: async () => directory, deliver: async () => null },
+   });
+   const events = await run(
+      envelope({ runtime: PROCESS_RUNTIME, repo: checkRepo(directory, ['test -f fixed.txt || (echo "fixed.txt is missing" && exit 1)']) })
+   );
+   const last = events.at(-1);
+   assert.ok(last?.type === 'task.completed', JSON.stringify(last));
+   assert.equal(last.result.text, 'final report');
+   // The prompt tells the agent Berry runs the checks at the end of the turn, not the agent.
+   assert.match(seen.run!.envelope.task.prompt, /Do not run the checks or any tests yourself/);
+   // Resumed once, in its own session, with the failing check's output.
+   assert.equal(seen.resumes.length, 1);
+   assert.equal(seen.resumes[0]!.sessionId, 'thread-1');
+   assert.match(seen.resumes[0]!.envelope.task.prompt, /Berry ran the repository's checks/);
+   assert.match(seen.resumes[0]!.envelope.task.prompt, /fixed\.txt is missing/);
+});
+
+test('a CLI whose checks pass at the end of the turn is not resumed', async () => {
+   const directory = mkdtempSync(join(tmpdir(), 'berry-cli-checks-'));
+   const seen: { run: AgentProcessRun | null; resumes: Array<AgentProcessRun & { sessionId: string }> } = { run: null, resumes: [] };
+   const { run } = harness([], {
+      adapters: new RuntimeAdapterRegistry([cliAdapter(seen)]),
+      repository: { prepare: async () => directory, deliver: async () => null },
+   });
+   const events = await run(envelope({ runtime: PROCESS_RUNTIME, repo: checkRepo(directory, ['true']) }));
+   assert.equal(events.at(-1)?.type, 'task.completed');
+   assert.equal(seen.resumes.length, 0);
+   assert.match(seen.run!.envelope.task.prompt, /Do not run the checks or any tests yourself/);
+});
+
+test('a CLI that cannot resume a session keeps the old advice and is not resumed', async () => {
+   const directory = mkdtempSync(join(tmpdir(), 'berry-cli-checks-'));
+   const seen: { run: AgentProcessRun | null; resumes: Array<AgentProcessRun & { sessionId: string }> } = { run: null, resumes: [] };
+   const { run } = harness([], {
+      adapters: new RuntimeAdapterRegistry([cliAdapter(seen, { sessions: false })]),
+      repository: { prepare: async () => directory, deliver: async () => null },
+   });
+   const events = await run(envelope({ runtime: PROCESS_RUNTIME, repo: checkRepo(directory, ['exit 1']) }));
+   assert.equal(events.at(-1)?.type, 'task.completed');
+   assert.equal(seen.resumes.length, 0);
+   assert.match(seen.run!.envelope.task.prompt, /Run them before you finish/);
+   assert.doesNotMatch(seen.run!.envelope.task.prompt, /Do not run the checks/);
+});
