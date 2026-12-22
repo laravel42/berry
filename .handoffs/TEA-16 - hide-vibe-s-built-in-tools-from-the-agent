@@ -1,0 +1,24 @@
+.handoffs/TEA-16 - hide-vibe-s-built-in-tools-from-the-agent
+
+# Handoff from TEA-16
+
+Hide Vibe's built-in tools from the agent
+
+All points from Andrea's latest comment are done.
+
+**What changed this round:**
+- `server-ts/src/agents/runtime/tool-note.ts` — rewritten with the original 3-space indentation restored; `git diff -w` against the pre-feature content is empty, so the only real change is the new import and `disabledNativeToolsNote`.
+- `server-ts/src/agents/runtime/runtime-aliases.ts` — the `'error' in translated` branch now returns the bare translation error (a bad-input message, not a refusal); the "Call X instead" hint is added only in the `!target` branch via `refusalFor`, with a blank line after the function.
+- `server-ts/src/agents/runtime/adapters/disabled-native-tools.ts` — doc comment on `refusedNativeLedgerNames` now notes that in practice it yields the Vibe namespaced names: Cursor's `Shell(*)` are deny-rule patterns, and the bare Kimi/Kiro/Qoder names are excluded on purpose because a bare name is also a Berry tool name.
+
+**On the squash-merge request:** merging is not mine to do — Berry merges the PR and a person decides the release, so I've left that to the merger; the branch is ready for a squash with the suggested conventional message.
+
+**Verification:** `bun run typecheck:server` passes; the four touched-file test files pass 25 / 0 fail (1 expected DB-backed skip); full `bun run test:server` reports 0 failures. Handoff updated at `.handoffs/TEA-16 - hide-vibe-s-built-in-tools-from-the-agent`.
+
+## Files
+- server-ts/src/agents/runtime/adapters/disabled-native-tools.ts
+- server-ts/src/agents/runtime/runtime-aliases.ts
+- server-ts/src/agents/runtime/tool-note.ts
+
+Repository: laravel42/berry
+Branch: backend-engineer/tea-16-hide-vibe-s-built-in-tools

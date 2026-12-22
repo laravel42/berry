@@ -6,6 +6,7 @@ import type { AliasRoute } from './alias-dictionaries/route.ts';
 import { parsePatch, patchTools, planPatch } from './apply-patch.ts';
 import { MAX_COMMAND_TIMEOUT_MINUTES } from './command-tool.ts';
 import { nativeToolNames, ROUTE_DELEGATES, routedAliases } from './native-aliases.ts';
+import { berryToolPath, disabledNativeToolsFor } from './adapters/disabled-native-tools.ts';
 
 /**
  * A subscription runtime's native tool names, served by Berry.
@@ -50,12 +51,26 @@ export function withRuntimeAliases(runtimeId: string | null | undefined, tools: 
             const translated = translate(alias.route, alias.name, input, available);
             if ('error' in translated) return { error: translated.error };
             const target = byName.get(translated.name);
-            if (!target) return { error: `${translated.name} is not on this run` };
+            if (!target) return { error: refusalFor(runtimeId, alias.name, `${translated.name} is not on this run`, available) };
             return invokeTool(target, translated.input, context);
          },
       })
    );
    return [...tools, ...aliases];
+}
+
+/**
+ * A refused alias call names the Berry tool that replaces the runtime's
+ * native built-in, from the adapter's disabledNativeTools declaration, so the
+ * next call is the right one. The hint is added only when the run actually has
+ * that Berry tool, and the tool is named the way this runtime calls it.
+ */
+function refusalFor(runtimeId: string | null | undefined, alias: string, error: string, available: ReadonlySet<string>): string {
+   const declared = disabledNativeToolsFor(runtimeId ?? '').find(
+      (tool) => alias === tool.native || alias.startsWith(tool.native.endsWith('.*') ? tool.native.slice(0, -1) : `${tool.native}.`)
+   );
+   if (!declared || !available.has(declared.replaces)) return error;
+   return `${error} Call ${berryToolPath(runtimeId ?? '', declared.replaces)} instead.`;
 }
 
 /**

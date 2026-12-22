@@ -1,6 +1,7 @@
 import type { Sql } from '../db/pool.ts';
 import type { Run } from './ledger.ts';
 import { onRunTerminal } from './terminal-hooks.ts';
+import { refusedNativeLedgerNames } from '../agents/runtime/adapters/disabled-native-tools.ts';
 
 /**
  * What finished runs teach, for any repository and any runtime.
@@ -60,7 +61,8 @@ export type FindingKind =
    | 'outside_workspace'
    | 'repeated_reads'
    | 'slow_command'
-   | 'waited_command';
+   | 'waited_command'
+   | 'refused_native_tool';
 
 /**
  * The lesson each pattern becomes once it repeats on a repository. Written
@@ -81,6 +83,8 @@ export const LESSONS: Record<FindingKind, string> = {
       'Earlier runs on this repository ran commands that took minutes, usually a whole test suite or lint. Run only the tests and checks for the files you changed.',
    waited_command:
       'Earlier runs on this repository waited repeatedly on a command that never finished, usually tests against a service that took one connection at a time. Run such tests one file at a time, or stop a command that makes no progress.',
+   refused_native_tool:
+      'Earlier runs on this repository called this runtime\'s own built-in tools, which are off; every call was refused and wasted a step. Call the Berry tool that replaces each built-in instead, as the tool note lists.',
 };
 
 /** Two runs on a repository showing a pattern make it a lesson the next run gets. */
@@ -140,8 +144,11 @@ const TOOL_HOME_PATH = /^\/(?:home\/[^/]+|Users\/[^/]+|root)\/\.(?:local|cache|c
 const DEPENDENCY_TOKEN = /(?:^|[\s'"=(])(\S*?)\b(node_modules|site-packages|\.venv|vendor)\b/g;
 
 /** The waste patterns a run's own commands show. Pure, so each rule is testable. */
-export function detectFindings(events: readonly RunEventRow[]): Finding[] {
+export function detectFindings(events: readonly RunEventRow[], refusedNativeTools: readonly string[] = []): Finding[] {
    const ordered = [...events].sort((a, b) => a.sequence - b.sequence);
+   const refusedNative = new Set(refusedNativeTools);
+   // A `.*` entry (Vibe's `process.*` namespace) matches by prefix; the rest are exact.
+   const isRefusedNative = (name: string) => refusedNative.has(name) || refusedNativeTools.some((entry) => entry.endsWith('.*') && name.startsWith(entry.slice(0, -1)));
    const hits = new Map<FindingKind, { count: number; evidence: string[] }>();
    const add = (kind: FindingKind, evidence: string) => {
       const entry = hits.get(kind) ?? { count: 0, evidence: [] };
@@ -155,6 +162,9 @@ export function detectFindings(events: readonly RunEventRow[]): Finding[] {
    for (const event of ordered) {
       const payload = (event.payload ?? {}) as Record<string, unknown>;
       if (event.type === 'run.tool.started' && payload.name === 'wait_for_command') waits += 1;
+      if (event.type === 'run.tool.completed' && typeof payload.name === 'string' && payload.status === 'failed' && isRefusedNative(payload.name)) {
+         add('refused_native_tool', String(payload.name));
+      }
       if (event.type === 'run.tool.started' && payload.name === 'read_repository_file' && typeof payload.path === 'string') {
          reads.set(payload.path, (reads.get(payload.path) ?? 0) + 1);
       }
@@ -225,7 +235,7 @@ export async function recordRunLearning(sql: Sql, runId: string): Promise<void> 
       SELECT sequence, occurred_at, event_type AS type, payload FROM run_events
        WHERE run_id = ${runId} ORDER BY sequence`) as unknown as RunEventRow[];
    const summary = summarizeRunEvents(events);
-   const findings = detectFindings(events);
+   const findings = detectFindings(events, refusedNativeLedgerNames((run.ai_runtime_key as string | null) ?? ''));
    // What the provider served from its cache, against everything the run sent.
    const [usage] = await sql`
       SELECT COALESCE(SUM(input_tokens), 0)::bigint AS input, COALESCE(SUM(cache_read_tokens), 0)::bigint AS cached

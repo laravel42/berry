@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { runtimeChatNote, runtimeCompletionNote, runtimeToolNote, runtimeTurnNote, runtimeTurnNoteFor } from './tool-note.ts';
+import { disabledNativeToolsNote, runtimeChatNote, runtimeCompletionNote, runtimeToolNote, runtimeTurnNote, runtimeTurnNoteFor } from './tool-note.ts';
 
 test('every runtime is told the same sandbox commands', () => {
    const claude = runtimeToolNote('mcp__berry__list_run_tools');
@@ -62,3 +62,13 @@ test('a chat is told not to list tools or the workspace before answering', () =>
       /Call list_run_tools to list every tool you may use/
    );
 });
+
+test('disabledNativeToolsNote is generated from the runtime declaration', () => {
+   const mistral = disabledNativeToolsNote('mistral');
+   assert.match(mistral, /file_system\.bash.*refused/s);
+   assert.match(mistral, /Use `tools\.mcp_berry\.run_command` instead/);
+   // Removed built-ins are not visible to the agent, so the note does not name them.
+   assert.doesNotMatch(mistral, /`bash` is removed/);
+   assert.equal(disabledNativeToolsNote('no-such-runtime'), '');
+});
+

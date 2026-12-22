@@ -20,6 +20,7 @@ import {
    type RuntimeModel,
    type RuntimePrincipalIsolation,
 } from './types.ts';
+import { GROK_DISABLED_NATIVE_TOOLS } from './disabled-native-tools.ts';
 
 // Grok's embedded MCP client uses the standard MCP stdio transport —
 // newline-delimited JSON-RPC, one message per line (modelcontextprotocol.io).
@@ -132,6 +133,7 @@ export interface GrokAdapterOptions {
  * The process may only call Berry tools over MCP.
  */
 export class GrokAgentAdapter implements AgentProcessAdapter {
+   readonly disabledNativeTools = GROK_DISABLED_NATIVE_TOOLS;
    readonly identity = {
       id: 'grok',
       name: 'Grok',

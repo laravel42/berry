@@ -1,3 +1,5 @@
+import { berryToolPath, disabledNativeToolsFor } from './adapters/disabled-native-tools.ts';
+
 /**
  * The same tool note on every runtime.
  *
@@ -14,6 +16,26 @@ export function runtimeToolNote(_firstCall: string): string {
       'Run one with run_command. ' +
       'Call list_run_tools to list every tool you may use. ' +
       'The reply contains the native tool names Berry serves on this runtime, each with the Berry tool it runs, plus the sandbox commands.\n'
+   );
+}
+
+/**
+ * The generated section that tells the agent which of the running runtime's
+ * native built-in tools are off and which Berry tool to call instead. Built
+ * from the adapter's disabledNativeTools declaration, so every runtime gets the
+ * same note without a hand-written list. Only refused built-ins are listed:
+ * a removed tool is not visible to the agent, so naming it costs tokens on
+ * every turn. Berry tool names are written the way this runtime calls them.
+ */
+export function disabledNativeToolsNote(runtimeId: string): string {
+   const tools = disabledNativeToolsFor(runtimeId).filter((tool) => tool.removal === 'refused');
+   if (tools.length === 0) return '';
+   const lines = tools.map(
+      (tool) => `- \`${tool.native}\` is visible but every call to it is refused. Use \`${berryToolPath(runtimeId, tool.replaces)}\` instead.`
+   );
+   return (
+      '\nThis runtime\'s own built-in tools are off; every action goes through Berry\'s tools:\n' +
+      lines.join('\n') + '\n'
    );
 }
 

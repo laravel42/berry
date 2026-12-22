@@ -21,6 +21,7 @@ import {
    type RuntimeModel,
    type RuntimePrincipalIsolation,
 } from './types.ts';
+import { CURSOR_DISABLED_NATIVE_TOOLS } from './disabled-native-tools.ts';
 
 
 const INHERITED = [
@@ -78,6 +79,7 @@ export interface CursorAdapterOptions {
  * shell and file tools stay off.
  */
 export class CursorAgentAdapter implements AgentProcessAdapter {
+   readonly disabledNativeTools = CURSOR_DISABLED_NATIVE_TOOLS;
    readonly identity = {
       id: 'cursor',
       name: 'Cursor',

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
-import { detectFindings, LESSON_MIN_HITS, lessonsForRepository, recordRunLearning, summarizeRunEvents, type RunEventRow } from './learning.ts';
+import { detectFindings, LESSONS, LESSON_MIN_HITS, lessonsForRepository, recordRunLearning, summarizeRunEvents, type RunEventRow } from './learning.ts';
+import { refusedNativeLedgerNames } from '../agents/runtime/adapters/disabled-native-tools.ts';
 
 const ev = (sequence: number, occurredAt: string, type: string, payload: unknown = {}): RunEventRow => ({
    sequence,
@@ -143,6 +144,28 @@ test('a finished run is recorded once; a pattern two runs hit becomes a lesson f
    // A person dismisses it: kept, never sent.
    await sql`UPDATE repository_lessons SET dismissed_at = now() WHERE workspace_id = ${fixture.workspaceId}`;
    assert.deepEqual(await lessonsForRepository(sql, fixture.workspaceId, repository), []);
+});
+
+test('a refused call to a declared native tool is a finding with a lesson', () => {
+   // Vibe reports its grouped built-ins to the ledger without the `tools.` prefix.
+   const events: RunEventRow[] = [
+      ev(++seq, '2026-12-19T04:00:00Z', 'run.tool.started', { toolCallId: 't9', name: 'file_system.bash' }),
+      ev(++seq, '2026-12-19T04:00:01Z', 'run.tool.completed', { toolCallId: 't9', name: 'file_system.bash', status: 'failed' }),
+      ev(++seq, '2026-12-19T04:00:02Z', 'run.tool.started', { toolCallId: 't10', name: 'process.start' }),
+      ev(++seq, '2026-12-19T04:00:03Z', 'run.tool.completed', { toolCallId: 't10', name: 'process.start', status: 'failed' }),
+   ];
+   const refused = refusedNativeLedgerNames('mistral');
+   const findings = detectFindings(events, refused);
+   assert.deepEqual(findings.map((f) => f.kind), ['refused_native_tool']);
+   assert.equal(findings[0]!.count, 2);
+   // A failed Berry tool of the same bare name is not a refused native call.
+   const berryFailure: RunEventRow[] = [
+      ev(++seq, '2026-12-19T04:00:04Z', 'run.tool.started', { toolCallId: 't11', name: 'write_file' }),
+      ev(++seq, '2026-12-19T04:00:05Z', 'run.tool.completed', { toolCallId: 't11', name: 'write_file', status: 'failed' }),
+   ];
+   assert.deepEqual(detectFindings(berryFailure, refused).map((f) => f.kind), []);
+   assert.deepEqual(detectFindings(events).map((f) => f.kind), []);
+   assert.match(LESSONS.refused_native_tool, /built-in tools/);
 });
 
 test('reading an installed tool is not wandering outside the workspace or hunting dependencies', () => {

@@ -22,6 +22,7 @@ function adapter(): AgentProcessAdapter {
             usage: true,
          },
       },
+      disabledNativeTools: [],
       checkAvailability: async () => ({
          available: true,
          version: '1',

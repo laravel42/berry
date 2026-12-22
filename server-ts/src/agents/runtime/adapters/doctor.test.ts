@@ -16,6 +16,7 @@ function fakeCli(behaviour: (run: AgentProcessRun) => Promise<void>, available =
          billing: 'subscription',
          capabilities: { modelDiscovery: false, streaming: true, tools: true, sessions: false, cancellation: true, usage: false },
       },
+      disabledNativeTools: [],
       checkAvailability: async () => ({
          available,
          version: '9.9.9',

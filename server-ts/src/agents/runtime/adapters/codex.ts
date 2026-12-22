@@ -22,6 +22,7 @@ import {
    type RuntimeModel,
    type RuntimePrincipalIsolation,
 } from './types.ts';
+import { CODEX_DISABLED_NATIVE_TOOLS } from './disabled-native-tools.ts';
 
 
 const INHERITED = [
@@ -71,6 +72,7 @@ export interface CodexAdapterOptions {
  * command or a patch goes through Berry's tools and its permission check.
  */
 export class CodexAgentAdapter implements AgentProcessAdapter {
+   readonly disabledNativeTools = CODEX_DISABLED_NATIVE_TOOLS;
    readonly identity = {
       id: 'codex',
       name: 'Codex',

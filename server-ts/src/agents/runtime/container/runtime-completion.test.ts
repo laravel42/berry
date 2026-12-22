@@ -124,6 +124,7 @@ test('a completion on a connected runtime asks that CLI and not the deployment m
             usage: true,
          },
       },
+      disabledNativeTools: [],
       checkAvailability: async () => ({
          available: true,
          version: '0',

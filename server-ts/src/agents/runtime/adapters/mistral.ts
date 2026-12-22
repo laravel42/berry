@@ -8,7 +8,7 @@ import type { LifecycleEvent } from '../../../runtime/lifecycle.ts';
 import { ledgerToolName } from '../runtime-aliases.ts';
 import { COMPACT_THRESHOLD_TOKENS, lowestOfLevels } from '../adapter-tuning.ts';
 import { logRuntimePrompt } from '../prompt-log.ts';
-import { runtimeTurnNoteFor } from '../tool-note.ts';
+import { disabledNativeToolsNote, runtimeTurnNoteFor } from '../tool-note.ts';
 import { BERRY_TOOL_TIMEOUT_SECONDS, startBerryTools, type BridgeLaunch } from './kiro-mcp.ts';
 import {
    RuntimeAdapterError,
@@ -21,6 +21,7 @@ import {
    type RuntimeModel,
    type RuntimePrincipalIsolation,
 } from './types.ts';
+import { MISTRAL_DISABLED_NATIVE_TOOLS } from './disabled-native-tools.ts';
 
 
 /**
@@ -189,6 +190,7 @@ export interface MistralAdapterOptions {
  * the run.
  */
 export class MistralAgentAdapter implements AgentProcessAdapter {
+   readonly disabledNativeTools = MISTRAL_DISABLED_NATIVE_TOOLS;
    readonly identity = {
       id: 'mistral',
       name: 'Mistral',
@@ -738,14 +740,10 @@ function vibeThinkingLine(override: string | null | undefined, levels: readonly 
 export const VIBE_TOOL_NOTE =
    '\nBerry tools on Vibe\n' +
    "Berry's tools are `tools.mcp_berry.<name>` inside run_typescript, for example `tools.mcp_berry.run_command`. " +
-   // Vibe always puts its own file_system namespace in the program, and no
-   // setting removes it: on 2026-12-19 a run spent four steps on refused
-   // file_system.bash and file_system.edit calls, then edited by writing
-   // Python patch scripts. Said by name, so the first call is the right one.
-   '`tools.file_system.bash`, `tools.file_system.edit`, `tools.file_system.write_file`, `tools.file_system.read_file` ' +
-   'and `tools.process.*` are visible in the program, but every call to them is refused here. ' +
-   'Edit with `tools.mcp_berry.edit_file`, create files with `tools.mcp_berry.write_file`, read with ' +
-   '`tools.mcp_berry.read_repository_file`, and run commands with `tools.mcp_berry.run_command`. ' +
+   // Generated from the mistral adapter's disabledNativeTools declaration:
+   // Vibe always puts its own file_system namespace in the program and no
+   // setting removes it, so those calls are refused by approval policy.
+   disabledNativeToolsNote('mistral') +
    'Do not write scripts that edit files: edit_file does it in one call. ' +
    'Each step costs a full model round, so do independent work in one program: read several files, or run several ' +
    'quick commands, with `await Promise.all([...])`, and look at all the results before the next step. ' +

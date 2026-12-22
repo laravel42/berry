@@ -22,6 +22,7 @@ import {
    type RuntimeModel,
    type RuntimePrincipalIsolation,
 } from './types.ts';
+import { CLAUDE_DISABLED_NATIVE_TOOLS } from './disabled-native-tools.ts';
 
 
 /** Aliases `claude --model` accepts. The CLI maps each one to its current model. */
@@ -95,6 +96,7 @@ interface AuthStatus {
  * only MCP server the process may call.
  */
 export class ClaudeAgentAdapter implements AgentProcessAdapter {
+   readonly disabledNativeTools = CLAUDE_DISABLED_NATIVE_TOOLS;
    readonly identity = {
       id: 'claude',
       name: 'Claude',

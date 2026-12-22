@@ -21,6 +21,7 @@ import {
    type RuntimeModel,
    type RuntimePrincipalIsolation,
 } from './types.ts';
+import { QODER_DISABLED_NATIVE_TOOLS } from './disabled-native-tools.ts';
 
 export type QoderLauncher = (spec: KiroSpawn) => KiroChild;
 
@@ -70,6 +71,7 @@ interface NormalizationState {
  * and the child's working directory is the task checkout.
  */
 export class QoderAgentAdapter implements AgentProcessAdapter {
+   readonly disabledNativeTools = QODER_DISABLED_NATIVE_TOOLS;
    readonly identity = {
       id: 'qoder',
       name: 'Qoder',
