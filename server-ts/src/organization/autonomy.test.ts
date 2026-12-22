@@ -44,10 +44,16 @@ describe('autonomy ceilings', () => {
    });
 
    test('the repository is readable from level 1, and only level 3+ can change it', () => {
-      for (const tool of ['browse_repository', 'read_repository_file']) {
+      for (const tool of ['browse_repository', 'read_repository_file', 'repository_context']) {
          assert.equal(toolCeiling(1).includes(tool), true, tool);
       }
       assert.equal(toolCeiling(2).includes('collect_file'), false);
+   });
+
+   test('a role that reads the repository gets repository_context, even from a contract stored before it existed', () => {
+      assert.equal(effectiveTools({ allowed_tools: ['read_repository_file'], autonomy_level: 1 }).includes('repository_context'), true);
+      assert.equal(effectiveTools({ allowed_tools: ['browse_repository'], autonomy_level: 1 }).includes('repository_context'), true);
+      assert.equal(effectiveTools({ allowed_tools: ['post_comment'], autonomy_level: 1 }).includes('repository_context'), false);
    });
 
    test('only Level 5 may submit reviews, only Level 3+ may run commands', () => {

@@ -5,6 +5,7 @@ import { ExecutionUnavailable, type ExecutionSession } from '../../execution/dri
 import { shellQuote } from '../checkout.ts';
 import { WORKDIR_KEY } from './command-tool.ts';
 import { truncateUtf8 } from './utf8.ts';
+import { CONTEXT_BUDGET_BYTES, WHOLE_FILE_BYTES, repositoryContext } from './repository-context.ts';
 
 /**
  * The checkout, read without a shell.
@@ -118,7 +119,38 @@ export function repositoryTools(session: () => Promise<ExecutionSession>): Tool[
       },
    });
 
-   return [browse, read];
+   const context = tool({
+      name: 'repository_context',
+      description:
+         "Get what you need from this task's repository checkout in one call, instead of grep and sed one piece at a time. " +
+         `Give any of: paths (files to open: one up to ${WHOLE_FILE_BYTES / 1024} KB comes whole, a longer one as an outline of its declarations with line numbers), ` +
+         'symbols (names: where each is declared and used, with the code around each declaration), ' +
+         'and query (a regular expression: where it occurs). ' +
+         `Ask for everything you need at once. The answer holds up to ${CONTEXT_BUDGET_BYTES / 1024} KB and says what did not fit. ` +
+         'Read further lines with read_repository_file (fromLine, toLine). Read-only.',
+      inputSchema: z.object({
+         paths: z.array(z.string()).max(40).optional().describe('Files, relative to the repository root, e.g. src/app/page.tsx.'),
+         symbols: z.array(z.string()).max(24).optional().describe('Names to find: functions, classes, types, constants, e.g. checksNote.'),
+         query: z.string().optional().describe('An extended regular expression to search for, e.g. MAX_REPAIR_ROUNDS|repairMessage.'),
+      }),
+      callback: async ({ paths, symbols, query }, context?: ToolContext) => {
+         const directory = workdir(context);
+         if (!directory) return { error: NO_CHECKOUT };
+         if (!paths?.length && !symbols?.length && !query?.trim()) return { error: 'Give paths, symbols or a query.' };
+         try {
+            return await repositoryContext(await session(), directory, {
+               ...(paths ? { paths } : {}),
+               ...(symbols ? { symbols } : {}),
+               ...(query ? { query } : {}),
+            });
+         } catch (error) {
+            if (error instanceof ExecutionUnavailable) return { error: error.message };
+            throw error;
+         }
+      },
+   });
+
+   return [browse, read, context];
 }
 
 /**

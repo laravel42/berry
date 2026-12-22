@@ -26,6 +26,7 @@ const LEVEL_1 = [
    // (a designer reviewing an implementation) reads it. Neither writes.
    'browse_repository',
    'read_repository_file',
+   'repository_context',
    // The skills a person chose for this agent, read on demand.
    'read_skill',
    // The workspace knowledge base, read-only (migration 264).
@@ -103,6 +104,7 @@ const UNVOUCHED_REACH = [
    'list_projects',
    'browse_repository',
    'read_repository_file',
+   'repository_context',
    'read_skill',
 ];
 export const INVALID_CONTRACT_TOOLS: readonly string[] = LEVEL_1.filter(
@@ -121,6 +123,9 @@ export function effectiveTools(contract: Pick<RoleContract, 'allowed_tools' | 'a
    // writing the whole file. Derived, so a stored contract does not have to
    // name them.
    if (reached.includes('write_file')) reached.push(...WITH_WRITE);
+   // The fast way to read the checkout, for any role that may read it, so
+   // contracts stored before it existed reach it too.
+   if (reached.includes('read_repository_file') || reached.includes('browse_repository')) reached.push('repository_context');
    // Every valid role reads the knowledge base. Granted here rather than
    // through `allowed_tools`, so contracts stored before it existed reach it.
    reached.push(...KNOWLEDGE_TOOLS);

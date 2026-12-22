@@ -682,6 +682,7 @@ function readOnlyContract(): string {
    return (
       '\n\nThe repository\n' +
       'The repository is checked out in your workspace to read, not to change. ' +
+      'repository_context answers files, names and a pattern in one call; ' +
       'browse_repository lists its files from any directory and ' +
       'read_repository_file opens one by its path from the repository root; use ' +
       'them to read the code, the design system and the docs before you write ' +

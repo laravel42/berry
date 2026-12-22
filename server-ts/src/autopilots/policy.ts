@@ -50,6 +50,7 @@ export const RECOMMEND_TOOLS: readonly string[] = [
    'fetch_url',
    'browse_repository',
    'read_repository_file',
+   'repository_context',
    'read_skill',
    'propose_work',
    'write_file',
