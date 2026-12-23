@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import type { BearerResolver } from '../auth/credentials.ts';
@@ -19,8 +20,10 @@ import { json } from '../http/app.ts';
 import { ApiError } from '../http/errors.ts';
 import { readJson } from '../http/json-body.ts';
 import type { Mount } from '../http/registry.ts';
-import { Forbidden, NotFound } from '../identity/errors.ts';
+import { domain, Forbidden, NotFound } from '../identity/errors.ts';
 import type { Permission } from '../identity/roles.ts';
+import type { Workspace } from '../identity/repository.ts';
+import type { Membership, WorkspacePatch, WorkspaceRepository } from '../identity/workspaces.ts';
 import { InvalidPluginInput } from '../plugins/errors.ts';
 import type { PluginRepository } from '../plugins/repository.ts';
 import { validStorageKey, type PluginRuntimeStore } from '../plugins/runtime-store.ts';
@@ -54,6 +57,7 @@ export interface PublicApiOptions {
    comments: CommentRepository;
    boards: BoardRepository;
    projects: ProjectRepository;
+   workspaces: WorkspaceRepository;
    plugins: PluginRuntimeStore | null;
    /** Null without INTEGRATION_ENCRYPTION_KEY: a plugin cannot read its sealed secrets. */
    installations: PluginRepository | null;
@@ -142,6 +146,30 @@ const projectPatchSchema = z
    .strict()
    .refine((value) => Object.keys(value).length > 0, 'Name at least one field to change.');
 
+const WORKSPACE_SLUG = /^[a-z0-9][a-z0-9-]{0,48}[a-z0-9]$/;
+const SLUG_MESSAGE = 'Slug must contain 2 to 50 lowercase letters, digits, or hyphens.';
+
+const workspaceCreateSchema = z
+   .object({
+      name: z.string().trim().min(1).max(100),
+      slug: z.string().trim().toLowerCase().regex(WORKSPACE_SLUG, SLUG_MESSAGE),
+      description: z.string().max(5000).nullable().optional(),
+   })
+   .strict();
+
+const workspacePatchSchema = z
+   .object({
+      name: z.string().trim().min(1).max(100).optional(),
+      slug: z.string().trim().toLowerCase().regex(WORKSPACE_SLUG, SLUG_MESSAGE).optional(),
+      description: z.string().max(5000).nullable().optional(),
+   })
+   .strict()
+   .refine((value) => Object.keys(value).length > 0, 'Name at least one field to change.');
+
+const memberRoleSchema = z
+   .object({ role: z.enum(['owner', 'admin', 'member', 'viewer']) })
+   .strict();
+
 const storageSchema = z.object({ value: z.json() }).strict();
 
 export function publicApiMounts(options: PublicApiOptions): Mount[] {
@@ -212,7 +240,7 @@ function publicApiRoutes(options: PublicApiOptions): Hono<{ Variables: PublicApi
       if (principal.kind === 'plugin' && scope.workspaceId !== principal.plugin.workspaceId) {
          throw ApiError.notFound('Board');
       }
-      const first = Math.min(100, Math.max(1, Number(context.req.query('first') ?? '50') || 50));
+      const first = pageSize(context.req.query('first'));
       const statuses = z.enum(STATUSES).array().safeParse(splitParam(context.req.query('status')));
       const priorities = z.enum(PRIORITIES).array().safeParse(splitParam(context.req.query('priority')));
       if (!statuses.success || !priorities.success) {
@@ -328,7 +356,7 @@ function publicApiRoutes(options: PublicApiOptions): Hono<{ Variables: PublicApi
       const principal = context.get('principal');
       requireScope(principal, 'comments:read');
       const issue = await loadIssue(options, principal, context.req.param('ref'), 'product.read');
-      const first = Math.min(100, Math.max(1, Number(context.req.query('first') ?? '50') || 50));
+      const first = pageSize(context.req.query('first'));
       const found = await options.comments.list(issue.id, null, first);
       return json({ nodes: found.map(serializeComment) });
    });
@@ -360,7 +388,7 @@ function publicApiRoutes(options: PublicApiOptions): Hono<{ Variables: PublicApi
       const principal = context.get('principal');
       requireScope(principal, 'projects:read');
       const workspaceId = await resolveWorkspace(options, principal, context.req.query('workspaceId') ?? null, 'product.read');
-      const first = Math.min(100, Math.max(1, Number(context.req.query('first') ?? '50') || 50));
+      const first = pageSize(context.req.query('first'));
       const status = optionalEnum(context.req.query('status'), PROJECT_STATUSES);
       const priority = optionalEnum(context.req.query('priority'), PROJECT_PRIORITIES);
       const found = await options.projects.list(
@@ -428,12 +456,115 @@ function publicApiRoutes(options: PublicApiOptions): Hono<{ Variables: PublicApi
       return json(serializeProject(updated));
    });
 
+   route.get('/workspaces', async (context) => {
+      const principal = context.get('principal');
+      requireScope(principal, 'workspaces:read');
+      const first = pageSize(context.req.query('first'));
+      // A plugin is bound to one workspace; that one is all it lists. Read
+      // directly: filtering its installer's first page lost it whenever the
+      // installer belonged to more workspaces than one page holds.
+      if (principal.kind === 'plugin') {
+         const own = await domain('Workspace', () => options.workspaces.get(principal.plugin.workspaceId, principal.plugin.installedBy));
+         return json({ nodes: [serializeWorkspace(own)], pageInfo: { hasNextPage: false } });
+      }
+      const found = await options.workspaces.list(principal.user.id, null, first + 1);
+      return json({
+         nodes: found.slice(0, first).map(serializeWorkspace),
+         pageInfo: { hasNextPage: found.length > first },
+      });
+   });
+
+   route.post('/workspaces', async (context) => {
+      const principal = context.get('principal');
+      requireScope(principal, 'workspaces:write');
+      refusePlugin(principal, 'create workspaces; it is bound to one workspace');
+      const body = await readJson(context, workspaceCreateSchema);
+      // The public API takes no Idempotency-Key header; a fresh key per call
+      // means a retry is simply a new create, and a taken slug is a 409.
+      const { workspace } = await domain('Workspace', () =>
+         options.workspaces.create({
+            actorId: principal.user.id,
+            name: body.name,
+            slug: body.slug,
+            description: body.description ?? null,
+            idempotencyKey: randomUUID(),
+            fingerprint: createHash('sha256').update(JSON.stringify(body)).digest(),
+         })
+      );
+      return json(serializeWorkspace(workspace), 201);
+   });
+
+   route.get('/workspaces/:workspaceId', async (context) => {
+      const principal = context.get('principal');
+      requireScope(principal, 'workspaces:read');
+      const workspaceId = resolveWorkspaceId(principal, context.req.param('workspaceId'));
+      const workspace = await domain('Workspace', () => options.workspaces.get(workspaceId, actorId(principal)));
+      return json(serializeWorkspace(workspace));
+   });
+
+   route.patch('/workspaces/:workspaceId', async (context) => {
+      const principal = context.get('principal');
+      requireScope(principal, 'workspaces:write');
+      refusePlugin(principal, "change a workspace's settings");
+      const workspaceId = resolveWorkspaceId(principal, context.req.param('workspaceId'));
+      const body = await readJson(context, workspacePatchSchema);
+      const patch: WorkspacePatch = {
+         descriptionSet: body.description !== undefined,
+         logoUrlSet: false,
+         agentContextSet: false,
+         ...(body.name !== undefined ? { name: body.name } : {}),
+         ...(body.slug !== undefined ? { slug: body.slug } : {}),
+         ...(body.description !== undefined ? { description: body.description } : {}),
+      };
+      const updated = await domain('Workspace', () =>
+         options.workspaces.update(actorId(principal), workspaceId, patch)
+      );
+      return json(serializeWorkspace(updated));
+   });
+
+   route.get('/workspaces/:workspaceId/members', async (context) => {
+      const principal = context.get('principal');
+      requireScope(principal, 'workspaces:read');
+      const workspaceId = resolveWorkspaceId(principal, context.req.param('workspaceId'));
+      const first = pageSize(context.req.query('first'));
+      const found = await domain('Workspace', () =>
+         options.workspaces.listMembers(actorId(principal), workspaceId, null, first + 1)
+      );
+      return json({
+         nodes: found.slice(0, first).map(serializeMember),
+         pageInfo: { hasNextPage: found.length > first },
+      });
+   });
+
+   route.patch('/workspaces/:workspaceId/members/:userId', async (context) => {
+      const principal = context.get('principal');
+      requireScope(principal, 'workspaces:write');
+      refusePlugin(principal, "change a member's role");
+      const workspaceId = resolveWorkspaceId(principal, context.req.param('workspaceId'));
+      const targetId = resolveMemberId(context.req.param('userId'));
+      const body = await readJson(context, memberRoleSchema);
+      const updated = await domain('Member', () =>
+         options.workspaces.updateMemberRole(workspaceId, actorId(principal), targetId, body.role)
+      );
+      return json(serializeMember(updated));
+   });
+
+   route.delete('/workspaces/:workspaceId/members/:userId', async (context) => {
+      const principal = context.get('principal');
+      requireScope(principal, 'workspaces:write');
+      refusePlugin(principal, 'remove a member');
+      const workspaceId = resolveWorkspaceId(principal, context.req.param('workspaceId'));
+      const targetId = resolveMemberId(context.req.param('userId'));
+      await domain('Member', () => options.workspaces.removeMember(workspaceId, actorId(principal), targetId));
+      return new Response(null, { status: 204 });
+   });
+
    route.get('/storage', async (context) => {
       const principal = context.get('principal');
       const plugin = requirePlugin(principal);
       requireScope(principal, 'storage:read');
       const store = requireStore(options.plugins);
-      const first = Math.min(100, Math.max(1, Number(context.req.query('first') ?? '50') || 50));
+      const first = pageSize(context.req.query('first'));
       const found = await store.listValues(plugin.installationId, {
          prefix: context.req.query('prefix') ?? '',
          after: context.req.query('after') ?? null,
@@ -611,6 +742,81 @@ async function publish(
          // The outbox row is committed; the SSE replay delivers it on the next poll.
       }
    }
+}
+
+
+/**
+ * A list's page size: a whole number from 1 to 100, 50 when absent. A
+ * fraction (`first=2.5`) used to reach SQL's LIMIT and fail the request with
+ * a 500; anything that is not a number is a 422.
+ */
+function pageSize(raw: string | undefined): number {
+   if (raw === undefined || raw === '') return 50;
+   const value = Number(raw);
+   if (!Number.isFinite(value)) throw new ApiError(422, 'VALIDATION_FAILED', 'first must be a number from 1 to 100.');
+   return Math.min(100, Math.max(1, Math.trunc(value)));
+}
+
+/**
+ * Membership and a workspace's own settings are a person's to change, not a
+ * plugin's: a plugin token acts with its installer's rights, and with
+ * `workspaces:write` it could otherwise promote, demote or remove members.
+ */
+function refusePlugin(principal: ApiPrincipal, action: string): asserts principal is Exclude<ApiPrincipal, { kind: 'plugin' }> {
+   if (principal.kind === 'plugin') {
+      throw new ApiError(403, 'FORBIDDEN', `A plugin token cannot ${action}.`);
+   }
+}
+
+/**
+ * A workspace route names: a plugin token only ever names its own, and
+ * anything else is not an error but a workspace that does not exist.
+ */
+function resolveWorkspaceId(principal: ApiPrincipal, raw: string): string {
+   const parsed = z.uuid().safeParse(raw);
+   if (!parsed.success) throw ApiError.notFound('Workspace');
+   if (principal.kind === 'plugin' && parsed.data !== principal.plugin.workspaceId) {
+      throw ApiError.notFound('Workspace');
+   }
+   return parsed.data;
+}
+
+function resolveMemberId(raw: string): string {
+   const parsed = z.uuid().safeParse(raw);
+   if (!parsed.success) throw ApiError.notFound('Member');
+   return parsed.data;
+}
+
+function serializeWorkspace(workspace: Workspace): Record<string, unknown> {
+   return {
+      id: workspace.id,
+      name: workspace.name,
+      slug: workspace.slug,
+      description: workspace.description,
+      settings: {
+         issuePrefix: workspace.settings.issuePrefix,
+         defaultRole: workspace.settings.defaultRole,
+         allowMemberInvites: workspace.settings.allowMemberInvites,
+      },
+      role: workspace.role,
+      createdAt: workspace.createdAt,
+      updatedAt: workspace.updatedAt,
+      logoUrl: workspace.logoUrl,
+      agentContext: workspace.agentContext,
+   };
+}
+
+function serializeMember(member: Membership): Record<string, unknown> {
+   return {
+      userId: member.userId,
+      workspaceId: member.workspaceId,
+      role: member.role,
+      email: member.email,
+      name: member.name,
+      avatarUrl: member.avatarUrl,
+      joinedAt: member.joinedAt,
+      updatedAt: member.updatedAt,
+   };
 }
 
 function serializeIssue(issue: Issue): Record<string, unknown> {
