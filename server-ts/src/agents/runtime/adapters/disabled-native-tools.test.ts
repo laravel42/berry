@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { ClaudeAgentAdapter } from './claude.ts';
 import { CodexAgentAdapter } from './codex.ts';
 import { CursorAgentAdapter } from './cursor.ts';
+import { GeminiAgentAdapter } from './gemini.ts';
 import { GrokAgentAdapter } from './grok.ts';
 import { KimiAgentAdapter } from './kimi.ts';
 import { KiroAgentAdapter } from './kiro.ts';
@@ -44,6 +45,7 @@ const registry: AgentProcessAdapter[] = [
    new CodexAgentAdapter({ principalIsolation: 'workstation' }),
    new CursorAgentAdapter({ principalIsolation: 'workstation' }),
    new KimiAgentAdapter({ principalIsolation: 'workstation' }),
+   new GeminiAgentAdapter({ principalIsolation: 'workstation' }),
    new GrokAgentAdapter({ principalIsolation: 'workstation' }),
    new QoderAgentAdapter({ principalIsolation: 'workstation' }),
    new MistralAgentAdapter({ principalIsolation: 'workstation' }),
@@ -51,7 +53,7 @@ const registry: AgentProcessAdapter[] = [
 
 describe('disabled native tools declaration on every adapter', async () => {
    test('every registered adapter declares its disabled built-ins and replacements', () => {
-      assert.ok(registry.length >= 8, `found ${registry.length} adapters`);
+      assert.ok(registry.length >= 9, `found ${registry.length} adapters`);
       for (const adapter of registry) {
          const declared = adapter.disabledNativeTools;
          assert.ok(Array.isArray(declared) && declared.length > 0, `${adapter.identity.id} declares no disabledNativeTools`);
@@ -69,7 +71,7 @@ describe('disabled native tools declaration on every adapter', async () => {
          files.map(async (file) => ({ file: relative(SRC, file), text: code(await readFile(file, 'utf8')) }))
       );
       const declared = adapters.filter(({ text }) => /kind:\s*'agent_process'\s+as\s+const/.test(text));
-      assert.ok(declared.length >= 8, `found ${declared.map((entry) => entry.file).join(', ')}`);
+      assert.ok(declared.length >= 9, `found ${declared.map((entry) => entry.file).join(', ')}`);
       for (const { file, text } of declared) {
          assert.match(text, /\breadonly\s+disabledNativeTools\b/, `${file} does not declare disabledNativeTools`);
       }

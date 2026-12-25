@@ -85,3 +85,50 @@ process.stdin.on('end', () => {
    }
    assert.deepEqual(seen, ['http://127.0.0.1:4000']);
 });
+
+
+test('Gemini workstation control receives installation paths but not API credentials', async () => {
+   const values = {
+      BERRY_GEMINI_CLI_PATH: '/custom/bin/gemini',
+      NVM_DIR: '/custom/nvm',
+      GOOGLE_CLOUD_PROJECT: 'code-assist-project',
+      GEMINI_CLI_SYSTEM_SETTINGS_PATH: '/custom/admin-settings.json',
+      GEMINI_API_KEY: 'not-forwarded',
+      GOOGLE_API_KEY: 'not-forwarded',
+   };
+   const prior = Object.fromEntries(Object.keys(values).map((key) => [key, process.env[key]]));
+   Object.assign(process.env, values);
+   try {
+      const host = workstationKiro({
+         command: process.execPath,
+         args: ['-e', `
+process.stdin.resume();
+process.stdin.on('end', () => process.stdout.write(JSON.stringify({
+   ok: true,
+   availability: {
+      available: process.env.BERRY_GEMINI_CLI_PATH === '/custom/bin/gemini' &&
+         process.env.NVM_DIR === '/custom/nvm' &&
+         process.env.GOOGLE_CLOUD_PROJECT === 'code-assist-project' &&
+         process.env.GEMINI_CLI_SYSTEM_SETTINGS_PATH === '/custom/admin-settings.json' &&
+         process.env.GEMINI_API_KEY === undefined && process.env.GOOGLE_API_KEY === undefined,
+      version: '1.2.3', reason: null, protocolVersion: 1, principalIsolation: 'workstation',
+   },
+}) + '\\n'));
+`],
+      });
+      const result = await host.control({
+         runtimeSessionId: 'berry-workstation-control-gemini-test',
+         operation: 'availability',
+         runtimeId: 'gemini-cli',
+         credential: null,
+      });
+      assert.equal(result.ok, true);
+      if (result.ok) assert.equal(result.availability?.available, true);
+   } finally {
+      for (const key of Object.keys(values)) {
+         const value = prior[key];
+         if (value === undefined) delete process.env[key];
+         else process.env[key] = value;
+      }
+   }
+});

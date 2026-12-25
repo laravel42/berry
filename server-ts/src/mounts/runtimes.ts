@@ -23,7 +23,7 @@ import {
 } from '../runtime/ai-runtime-catalog.ts';
 import { computerHost } from '../runtime/computer-host.ts';
 import { LMSTUDIO_DEFAULT_BASE_URL, lmStudioBaseUrl, lmStudioEndpointLabel } from '../runtime/lmstudio-endpoint.ts';
-import { WORKSTATION_CLI_LOGINS } from '../runtime/workstation-cli-logins.ts';
+import { isWorkstationCli, WORKSTATION_CLI_LOGINS } from '../runtime/workstation-cli-logins.ts';
 import { doctorConnection } from '../runtime/runtime-doctor.ts';
 import { listRuntimeHealth } from '../runs/runtime-health.ts';
 import { listKiroAgents } from '../runtime/kiro-agents.ts';
@@ -512,16 +512,7 @@ export function runtimeMounts(options: {
             `Berry starts the CLI on the computer where this server runs. Connect with localhost.`
          );
       }
-      if (
-         runtimeId === 'claude' ||
-         runtimeId === 'codex' ||
-         runtimeId === 'cursor' ||
-         runtimeId === 'kimi' ||
-         runtimeId === 'kiro' ||
-         runtimeId === 'grok' ||
-         runtimeId === 'qoder' ||
-         runtimeId === 'mistral'
-      ) {
+      if (isWorkstationCli(runtimeId)) {
          // Each keeps its login inside the CLI on this workstation. Berry
          // forwards no API key: the oauth token is a non-secret sentinel.
          const cli = WORKSTATION_CLI_LOGINS[runtimeId];
@@ -743,17 +734,7 @@ export function runtimeMounts(options: {
       if (!connection || connection.status !== 'connected') {
          throw new ApiError(409, 'AI_RUNTIME_NOT_CONNECTED', `Connect ${runtimeId} before listing models.`);
       }
-      if (
-         options.runtimeControl &&
-         (runtimeId === 'kiro' ||
-            runtimeId === 'claude' ||
-            runtimeId === 'codex' ||
-            runtimeId === 'cursor' ||
-            runtimeId === 'kimi' ||
-            runtimeId === 'grok' ||
-            runtimeId === 'qoder' ||
-            runtimeId === 'mistral')
-      ) {
+      if (options.runtimeControl && isWorkstationCli(runtimeId)) {
          const credential = {
             type: 'oauth' as const,
             token: WORKSTATION_CLI_LOGINS[runtimeId].token,

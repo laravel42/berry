@@ -23,7 +23,7 @@ test('subscription-only execution refuses native work instead of leaving it queu
 test('a native compute host admits native work, workstation CLIs, and API-token runtimes', () => {
    configureTaskExecution({ nativeExecution: true, workstationKeys: WORKSTATION_RUNTIME_KEYS });
    assert.equal(taskExecutionAllowed(null), true);
-   for (const key of ['kiro', 'claude', 'codex', 'cursor', 'kimi', 'grok', 'qoder']) {
+   for (const key of ['kiro', 'claude', 'codex', 'cursor', 'kimi', 'grok', 'qoder', 'gemini-cli']) {
       assert.equal(taskExecutionAllowed(key), true);
    }
    for (const key of ['openai', 'xai', 'anthropic', 'gemini']) {

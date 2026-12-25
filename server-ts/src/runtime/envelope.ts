@@ -314,6 +314,9 @@ export const CURSOR_CLI_LOGIN = 'cursor-cli';
  */
 export const QODER_CLI_LOGIN = 'qoder-cli';
 
+/** Non-secret marker for the Gemini CLI's own Google account login. */
+export const GEMINI_CLI_LOGIN = 'gemini-cli';
+
 /**
  * Marks a Mistral run whose login stays inside the Vibe CLI. The CLI signs in
  * with `vibe auth login` (OIDC device flow) and keeps the account token in its

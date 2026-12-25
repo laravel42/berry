@@ -72,6 +72,30 @@ test('Gemini reads a function call and usage', () => {
    assert.equal(reply.blocked, false);
 });
 
+test('Gemini preserves function-call thought signatures across the tool turn', () => {
+   const reply = readReply('gemini', {
+      candidates: [{ finishReason: 'STOP', content: { parts: [
+         { thought: true, text: 'reasoning summary' },
+         { functionCall: { name: 'probe', args: { status: 'todo' }, id: 'call_1' }, thoughtSignature: 'opaque-signature' },
+      ] } }],
+      usageMetadata: { candidatesTokenCount: 3, thoughtsTokenCount: 4 },
+   });
+   assert.equal(reply.text, '');
+   assert.equal(reply.usage.outputTokens, 7);
+   assert.equal(reply.tools[0]?.reasoningSignature, 'opaque-signature');
+   const request = buildRequest({ runtimeId: 'gemini', model: 'gemini', token: TOKEN }, [
+      user('list'),
+      Message.fromMessageData({ role: 'assistant', content: [{ toolUse: {
+         name: 'probe', toolUseId: 'call_1', input: { status: 'todo' }, reasoningSignature: 'opaque-signature',
+      } }] }),
+      toolResult('call_1', 'ok'),
+   ]);
+   const contents = request.body.contents as Array<{ role: string; parts: Array<Record<string, unknown>> }>;
+   assert.deepEqual(contents[1]?.parts[0], {
+      functionCall: { name: 'probe', id: 'call_1', args: { status: 'todo' } }, thoughtSignature: 'opaque-signature',
+   });
+});
+
 test('Gemini SAFETY is a content block, not a successful empty reply', () => {
    const reply = readReply('gemini', {
       candidates: [{ finishReason: 'SAFETY', content: { parts: [] } }],
@@ -185,6 +209,22 @@ test('a Gemini reply streams text then usage', async () => {
    assert.ok(usage && 'usage' in usage);
    assert.equal(usage.usage?.inputTokens, 5);
    assert.equal(usage.usage?.outputTokens, 2);
+});
+
+test('Gemini streams the opaque tool-call signature into Strands tool use', async () => {
+   const model = new ApiTokenModel({
+      runtimeId: 'gemini', model: 'gemini', token: TOKEN,
+      fetchImpl: async () => new Response(JSON.stringify({
+         candidates: [{ finishReason: 'STOP', content: { parts: [
+            { functionCall: { name: 'probe', args: {}, id: 'call_1' }, thoughtSignature: 'opaque-signature' },
+         ] } }],
+      }), { status: 200 }),
+   });
+   const events = [];
+   for await (const event of model.stream([user('probe')])) events.push(event);
+   const start = events.find((event) => event.type === 'modelContentBlockStartEvent' && event.start?.type === 'toolUseStart');
+   assert.ok(start && 'start' in start);
+   assert.equal(start.start?.reasoningSignature, 'opaque-signature');
 });
 
 test('LM Studio chat goes to the connected address with no header when authentication is off', () => {

@@ -182,7 +182,8 @@ import { agentCoreTransport } from './runtime/agentcore-transport.ts';
 import { EnvelopeBuilder } from './runtime/envelope-builder.ts';
 import { AI_RUNTIME_IDS, awsRegion, isApiTokenRuntime, takesBaseUrl, takesRegion } from './runtime/ai-runtime-catalog.ts';
 import { lmStudioBaseUrl } from './runtime/lmstudio-endpoint.ts';
-import { CLAUDE_CLI_LOGIN, CODEX_CLI_LOGIN, CURSOR_CLI_LOGIN, GROK_CLI_LOGIN, KIMI_CLI_LOGIN, KIRO_CLI_LOGIN, LMSTUDIO_NO_TOKEN, MISTRAL_CLI_LOGIN, QODER_CLI_LOGIN, type RuntimeControlRequest, type RuntimeControlResponse } from './runtime/envelope.ts';
+import { LMSTUDIO_NO_TOKEN, type RuntimeControlRequest, type RuntimeControlResponse } from './runtime/envelope.ts';
+import { isWorkstationCli, WORKSTATION_CLI_LOGINS } from './runtime/workstation-cli-logins.ts';
 import { httpTransport } from './runtime/http-transport.ts';
 import { awsMicrovmApi, microvmHealth, microvmTransport, postgresMicrovmSessions } from './runtime/microvm-transport.ts';
 import { RuntimeTaskExecutor, type UsageRecorder, resolveTarget } from './runtime/task-executor.ts';
@@ -864,34 +865,10 @@ const executor = new RuntimeTaskExecutor({
                     ...(region ? { region } : {}),
                  };
               }
-              if (
-                 runtimeId === 'claude' ||
-                 runtimeId === 'codex' ||
-                 runtimeId === 'cursor' ||
-                 runtimeId === 'kimi' ||
-                 runtimeId === 'kiro' ||
-                 runtimeId === 'grok' ||
-                 runtimeId === 'qoder' ||
-                 runtimeId === 'mistral'
-              ) {
+              if (isWorkstationCli(runtimeId)) {
                  return {
                     type: 'oauth',
-                    token:
-                       runtimeId === 'codex'
-                          ? CODEX_CLI_LOGIN
-                          : runtimeId === 'cursor'
-                            ? CURSOR_CLI_LOGIN
-                            : runtimeId === 'kimi'
-                              ? KIMI_CLI_LOGIN
-                              : runtimeId === 'kiro'
-                                ? KIRO_CLI_LOGIN
-                                : runtimeId === 'grok'
-                                  ? GROK_CLI_LOGIN
-                                  : runtimeId === 'qoder'
-                                    ? QODER_CLI_LOGIN
-                                    : runtimeId === 'mistral'
-                                      ? MISTRAL_CLI_LOGIN
-                                      : CLAUDE_CLI_LOGIN,
+                    token: WORKSTATION_CLI_LOGINS[runtimeId].token,
                     accountId: connection.external_account_id,
                     accountName: connection.external_account_name,
                  };
@@ -1353,16 +1330,7 @@ registry.registerAll(agentToolMounts({ sql, storage, issues, projects,
  * workstation CLIs on this machine, anything else in the runtime image.
  */
 const runtimeControl = (request: RuntimeControlRequest, signal?: AbortSignal): Promise<RuntimeControlResponse> => {
-   if (
-      request.runtimeId === 'kiro' ||
-      request.runtimeId === 'claude' ||
-      request.runtimeId === 'codex' ||
-      request.runtimeId === 'cursor' ||
-      request.runtimeId === 'kimi' ||
-      request.runtimeId === 'grok' ||
-      request.runtimeId === 'qoder' ||
-      request.runtimeId === 'mistral'
-   ) {
+   if (isWorkstationCli(request.runtimeId)) {
       return kiroOnWorkstation.control(request, signal ?? AbortSignal.timeout(120_000));
    }
    const control = transport.control;
