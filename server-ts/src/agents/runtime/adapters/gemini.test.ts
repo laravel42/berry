@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import { GEMINI_CLI_LOGIN, taskEnvelopeSchema, type TaskEnvelope } from '../../../runtime/envelope.ts';
 import { GeminiAgentAdapter } from './gemini.ts';
@@ -152,7 +152,17 @@ test('Gemini CLI runs ACP outside the checkout and sends only Berry MCP tools', 
    const directory = await mkdtemp(join(tmpdir(), 'berry-gemini-test-'));
    const children: ScriptedChild[] = [];
    const configs: Promise<string>[] = [];
-   const calls: Array<{ cwd: string; args: string[]; env: Record<string, string> }> = [];
+   const calls: Array<{ command: string; cwd: string; args: string[]; env: Record<string, string> }> = [];
+   const bin = join(directory, 'bin');
+   await mkdir(bin);
+   const executable = join(bin, 'gemini');
+   await writeFile(executable, '#!/bin/sh\n');
+   await chmod(executable, 0o755);
+   const brokenBin = join(directory, 'broken-bin');
+   await mkdir(brokenBin);
+   const broken = join(brokenBin, 'gemini');
+   await writeFile(broken, '#!/bin/sh\n');
+   await chmod(broken, 0o755);
    const adapter = new GeminiAgentAdapter({
       loginHome: join(directory, 'login'),
       launcher: (spec) => {
@@ -161,12 +171,23 @@ test('Gemini CLI runs ACP outside the checkout and sends only Berry MCP tools', 
          if (path) configs.push(readFile(path, 'utf8'));
          const child = new ScriptedChild();
          children.push(child);
+         if (spec.args[0] === '--version') queueMicrotask(() => {
+            if (spec.command === broken) child.exit(1);
+            else { child.pushLine('1.2.3'); child.exit(0); }
+         });
          return child;
       },
    });
    const previous = process.env.GEMINI_API_KEY;
+   const previousOverride = process.env.BERRY_GEMINI_CLI_PATH;
+   const previousPath = process.env.PATH;
+   delete process.env.BERRY_GEMINI_CLI_PATH;
+   process.env.PATH = [brokenBin, bin, previousPath ?? ''].join(delimiter);
    process.env.GEMINI_API_KEY = 'must-not-forward';
    try {
+      const available = await adapter.checkAvailability();
+      assert.equal(available.available, true);
+      assert.equal(available.version, '1.2.3');
       const models = await adapter.discoverModels(credential);
       assert.deepEqual(models.map((model) => model.id), ['auto']);
       const result = await adapter.start({
@@ -180,6 +201,9 @@ test('Gemini CLI runs ACP outside the checkout and sends only Berry MCP tools', 
       assert.ok(run);
       assert.notEqual(run.cwd, directory);
       assert.equal(run.args[0], '--acp');
+      assert.equal(run.command, executable);
+      assert.ok(calls.some((call) => call.command === broken && call.args[0] === '--version'));
+      assert.ok(calls.filter((call) => call.args[0] === '--acp').every((call) => call.command === executable));
       assert.equal(run.env.GEMINI_API_KEY, undefined);
       assert.equal(run.env.GEMINI_CLI_HOME, join(directory, 'login'));
       const config = configs.at(-1);
@@ -190,6 +214,10 @@ test('Gemini CLI runs ACP outside the checkout and sends only Berry MCP tools', 
       const sent = child.sent as Array<{ method?: string; params?: { mcpServers?: Array<{ name: string }> } }>;
       assert.deepEqual(sent.find((message) => message.method === 'session/new')?.params?.mcpServers?.map((server) => server.name), ['berry']);
    } finally {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+      if (previousOverride === undefined) delete process.env.BERRY_GEMINI_CLI_PATH;
+      else process.env.BERRY_GEMINI_CLI_PATH = previousOverride;
       if (previous === undefined) delete process.env.GEMINI_API_KEY;
       else process.env.GEMINI_API_KEY = previous;
       await adapter.disconnect();

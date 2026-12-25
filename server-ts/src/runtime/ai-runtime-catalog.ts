@@ -243,7 +243,7 @@ export const AI_RUNTIME_CATALOG: readonly AiRuntimeDefinition[] = [
       connectionMethods: ['Google Code Assist login in the dedicated Berry Gemini CLI home'],
       platforms: ['macOS', 'Linux'],
       localProcess: true,
-      installation: 'Install the official Gemini CLI and run GEMINI_CLI_HOME="$HOME/.berry/gemini-cli" gemini on this workstation. Sign in with an eligible Google Code Assist account. Berry uses gemini --acp, not an API key.',
+      installation: 'Berry automatically detects an installed Gemini CLI on the workstation, including common Node version-manager paths. If needed, install it first, then run GEMINI_CLI_HOME="$HOME/.berry/gemini-cli" gemini and sign in with an eligible Code Assist account. Berry uses gemini --acp, not an API key.',
       defaultModel: null,
       capabilities: {
          modelDiscovery: 'supported', streaming: 'supported', tools: 'supported', sessions: 'supported',

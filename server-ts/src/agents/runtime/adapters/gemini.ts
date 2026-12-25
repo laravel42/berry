@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { access, chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { GEMINI_CLI_LOGIN } from '../../../runtime/envelope.ts';
 import { KiroAcpClient, spawnKiroProcess, type KiroSpawn, type KiroChild } from './kiro-acp.ts';
 import { startBerryTools } from './kiro-mcp.ts';
 import { GEMINI_DISABLED_NATIVE_TOOLS } from './disabled-native-tools.ts';
 import { geminiBerryTool, geminiModels, geminiPermission, geminiSettings, record } from './gemini-acp.ts';
+import { findGeminiExecutables, type GeminiExecutable } from './gemini-executable.ts';
 import { runtimeTurnNoteFor } from '../tool-note.ts';
 import { ledgerToolName } from '../runtime-aliases.ts';
 import { logRuntimePrompt } from '../prompt-log.ts';
@@ -17,6 +18,7 @@ import {
 } from './types.ts';
 
 const HANDSHAKE_MS = 30_000;
+const VERSION_PROBE_MS = 10_000;
 const DEADLINE_MS = 2 * 60 * 60 * 1000;
 const LOGIN_HINT = 'Sign in with an eligible Google Code Assist account in Gemini CLI using GEMINI_CLI_HOME=$HOME/.berry/gemini-cli, then reconnect. Personal Gemini CLI access is being retired.';
 
@@ -41,7 +43,7 @@ export class GeminiAgentAdapter implements AgentProcessAdapter {
       capabilities: { modelDiscovery: true, streaming: true, tools: true, sessions: true, cancellation: true, usage: false },
    };
 
-   readonly #command: string;
+   readonly #command: string | undefined;
    readonly #launch: (spec: KiroSpawn) => KiroChild;
    readonly #isolation: RuntimePrincipalIsolation;
    readonly #deadline: number;
@@ -49,7 +51,7 @@ export class GeminiAgentAdapter implements AgentProcessAdapter {
    readonly #active = new Map<string, KiroAcpClient>();
 
    constructor(options: GeminiAdapterOptions = {}) {
-      this.#command = options.command ?? 'gemini';
+      this.#command = options.command;
       this.#launch = options.launcher ?? spawnKiroProcess;
       this.#isolation = options.principalIsolation ?? 'workstation';
       this.#deadline = options.deadlineMs ?? DEADLINE_MS;
@@ -63,27 +65,87 @@ export class GeminiAgentAdapter implements AgentProcessAdapter {
       if (this.#isolation !== 'workstation') return unavailable('Gemini CLI requires an isolated workstation process.');
       if (process.platform === 'win32') return unavailable('Gemini CLI in Berry currently requires macOS or Linux.');
       const dir = await mkdtemp(join(tmpdir(), 'berry-gemini-check-'));
+      try {
+         const installed = await this.#discoverInstallation(dir, childEnvironment());
+         return { available: true, version: installed.version, reason: null, protocolVersion: 1, principalIsolation: this.#isolation };
+      } catch (cause) {
+         return unavailable(cause instanceof RuntimeAdapterError
+            ? cause.message
+            : 'Gemini CLI could not be discovered on this workstation.');
+      } finally {
+         await rm(dir, { recursive: true, force: true });
+      }
+   }
+
+   /** Verify the exact executable before using it for either a probe or a run. */
+   async #discoverInstallation(
+      cwd: string,
+      env: Record<string, string>,
+      signal?: AbortSignal
+   ): Promise<GeminiExecutable & { version: string }> {
+      const candidates = this.#command === undefined
+         ? await findGeminiExecutables()
+         : [{
+              command: this.#command,
+              path: [isAbsolute(this.#command) ? dirname(this.#command) : undefined, env.PATH]
+                 .filter((value): value is string => Boolean(value)).join(delimiter),
+           }];
+      const deadline = Date.now() + HANDSHAKE_MS;
+      for (const candidate of candidates) {
+         signal?.throwIfAborted();
+         const remaining = deadline - Date.now();
+         if (remaining <= 0) break;
+         const version = await this.#probeVersion(
+            candidate, cwd, env, Math.min(VERSION_PROBE_MS, remaining), signal
+         );
+         signal?.throwIfAborted();
+         if (version) return { ...candidate, version };
+      }
+      throw new RuntimeAdapterError(
+         'RUNTIME_NOT_INSTALLED',
+         candidates.length === 0
+            ? 'Gemini CLI was not found on this workstation. Install it or set BERRY_GEMINI_CLI_PATH on the server.'
+            : 'Gemini CLI was found but did not return a version. Check the CLI and its Node.js installation.',
+         false
+      );
+   }
+
+   async #probeVersion(
+      candidate: GeminiExecutable,
+      cwd: string,
+      env: Record<string, string>,
+      timeoutMs: number,
+      signal?: AbortSignal
+   ): Promise<string | null> {
       let child: KiroChild | undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let abort: (() => void) | undefined;
       try {
-         child = this.#launch({ command: this.#command, args: ['--version'], cwd: dir, env: childEnvironment() });
-         const process = child;
+         const running = this.#launch({
+            command: candidate.command, args: ['--version'], cwd, env: { ...env, PATH: candidate.path },
+         });
+         child = running;
          let version = '';
          const stdout = (async () => {
-            for await (const line of process.lines()) if (!version && line.trim()) version = line.trim();
+            for await (const line of running.lines()) {
+               if (!version && /\b\d+\.\d+\.\d+\b/.test(line)) version = line.trim().slice(0, 80);
+            }
          })();
-         const stderr = (async () => { for await (const _line of process.errors()) { /* never log CLI output */ } })();
-         const finished = Promise.all([process.exited, stdout, stderr]);
-         const timeout = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), HANDSHAKE_MS); });
-         const outcome = await Promise.race([finished, timeout]);
-         if (!outcome || outcome[0].code !== 0 || !version) return unavailable('Gemini CLI is not installed or did not respond on this workstation.');
-         return { available: true, version: version.slice(0, 80), reason: null, protocolVersion: 1, principalIsolation: this.#isolation };
+         const stderr = (async () => { for await (const _line of running.errors()) { /* discard */ } })();
+         const stopped = new Promise<null>((resolve) => {
+            timer = setTimeout(() => resolve(null), timeoutMs);
+            abort = () => resolve(null);
+            signal?.addEventListener('abort', abort, { once: true });
+            if (signal?.aborted) abort();
+         });
+         const outcome = await Promise.race([Promise.all([running.exited, stdout, stderr]), stopped]);
+         return outcome && outcome[0].code === 0 && version ? version : null;
       } catch {
-         return unavailable('Gemini CLI is not installed or did not respond on this workstation.');
+         return null;
       } finally {
          if (timer) clearTimeout(timer);
+         if (abort) signal?.removeEventListener('abort', abort);
          child?.kill();
-         await rm(dir, { recursive: true, force: true });
       }
    }
 
@@ -104,7 +166,8 @@ export class GeminiAgentAdapter implements AgentProcessAdapter {
       const prepared = await prepareCli(this.#loginHome);
       let client: KiroAcpClient | undefined;
       try {
-         client = this.#open(prepared, () => undefined, () => ({ outcome: { outcome: 'cancelled' } }));
+         const installed = await this.#discoverInstallation(prepared.cwd, prepared.env);
+         client = this.#open(prepared, installed, () => undefined, () => ({ outcome: { outcome: 'cancelled' } }));
          await initialize(client);
          const session = await client.request('session/new', { cwd: prepared.cwd, mcpServers: [] }, HANDSHAKE_MS);
          requireSession(session);
@@ -155,6 +218,7 @@ export class GeminiAgentAdapter implements AgentProcessAdapter {
          void client?.close();
       };
       try {
+         const installed = await this.#discoverInstallation(prepared.cwd, prepared.env, input.signal);
          // The CLI never opens the repository. All file and command access runs
          // through the role-scoped Berry MCP tools against the actual checkout.
          host = await startBerryTools({
@@ -163,7 +227,7 @@ export class GeminiAgentAdapter implements AgentProcessAdapter {
             tools: input.tools, workingDirectory: input.workingDirectory, signal: input.signal,
             heartbeat: () => input.emit({ type: 'task.progress' }),
          });
-         client = this.#open(prepared, (params) => {
+         client = this.#open(prepared, installed, (params) => {
             const update = record(record(params).update);
             const content = record(update.content);
             if (update.sessionUpdate === 'agent_message_chunk' && content.type === 'text' && typeof content.text === 'string') {
@@ -232,10 +296,10 @@ export class GeminiAgentAdapter implements AgentProcessAdapter {
       }
    }
 
-   #open(prepared: PreparedCli, onUpdate: (value: unknown) => void, onPermission: (value: unknown) => unknown): KiroAcpClient {
+   #open(prepared: PreparedCli, executable: GeminiExecutable, onUpdate: (value: unknown) => void, onPermission: (value: unknown) => unknown): KiroAcpClient {
       const child = this.#launch({
-         command: this.#command, args: ['--acp', '--approval-mode', 'default', '--allowed-mcp-server-names', 'berry'],
-         cwd: prepared.cwd, env: prepared.env,
+         command: executable.command, args: ['--acp', '--approval-mode', 'default', '--allowed-mcp-server-names', 'berry'],
+         cwd: prepared.cwd, env: { ...prepared.env, PATH: executable.path },
       });
       const client = new KiroAcpClient(child, '', { onUpdate, onPermission });
       client.start();
@@ -256,7 +320,8 @@ function childEnvironment(): Record<string, string> {
    const env: Record<string, string> = {};
    for (const name of ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR',
       'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS', 'GOOGLE_CLOUD_PROJECT', 'GOOGLE_CLOUD_PROJECT_ID',
-      'USERPROFILE', 'SYSTEMROOT', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP']) {
+      'USERPROFILE', 'SYSTEMROOT', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP',
+      'VOLTA_HOME', 'ASDF_DATA_DIR', 'MISE_DATA_DIR', 'FNM_DIR', 'NVM_DIR', 'PNPM_HOME', 'XDG_DATA_HOME']) {
       const value = process.env[name];
       if (value) env[name] = value;
    }
@@ -305,7 +370,7 @@ function requireSession(value: unknown): string {
 function geminiFailure(cause: unknown): RuntimeAdapterError {
    const error = cause instanceof RuntimeAdapterError ? cause : null;
    const message = cause instanceof Error ? cause.message : '';
-   if (error?.code === 'RUNTIME_NOT_INSTALLED') return new RuntimeAdapterError('RUNTIME_NOT_INSTALLED', 'Gemini CLI is not installed on this workstation.', false);
+   if (error?.code === 'RUNTIME_NOT_INSTALLED') return new RuntimeAdapterError('RUNTIME_NOT_INSTALLED', 'Gemini CLI is missing or could not start. Check the installation, Node.js, or BERRY_GEMINI_CLI_PATH.', false);
    if (error?.code === 'AUTH_EXPIRED') return new RuntimeAdapterError('AUTH_EXPIRED', LOGIN_HINT, false);
    if (error?.code === 'AUTH_REQUIRED' || /authenticat|sign in|login|unauthori[sz]ed/i.test(message)) return new RuntimeAdapterError('AUTH_REQUIRED', LOGIN_HINT, false);
    if (error?.code === 'QUOTA_EXHAUSTED' || /quota|rate limit|429/i.test(message)) return new RuntimeAdapterError('QUOTA_EXHAUSTED', 'Gemini CLI account quota is exhausted.', false);

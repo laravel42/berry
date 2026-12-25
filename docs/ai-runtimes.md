@@ -73,7 +73,15 @@ the transition; a personal Google AI subscription is not a guarantee of CLI
 access. See [Google's transition notice](https://geminicli.com/) and its
 [ACP integration documentation](https://geminicli.com/docs/cli/acp-mode/).
 
-On macOS or Linux, install the official CLI and sign in using a dedicated home:
+On macOS or Linux, Berry automatically discovers an installed Gemini CLI when
+the runtime catalog is opened. It checks the workstation PATH first, then
+common Homebrew, npm, pnpm, NVM, fnm, Volta, asdf, mise, and user-bin
+locations; broken candidates are skipped. The detected binary and its Node
+environment are used for availability, model discovery, and task execution.
+For an unusual installation, set the absolute `BERRY_GEMINI_CLI_PATH` on the
+Berry workstation process. Discovery never installs or downloads the CLI.
+
+If Gemini CLI is not installed, install it. Sign in using the dedicated home:
 
 ```sh
 npm install -g @google/gemini-cli

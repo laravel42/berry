@@ -36,6 +36,28 @@ const INHERITED = new Set([
    // Grok reads its subscription login from $GROK_HOME (default ~/.grok);
    // forward it so a non-default config home still finds the user's login.
    'GROK_HOME',
+   // Gemini's installed executable and non-secret Node-manager locations.
+   // The adapter needs these to discover a CLI on sparse desktop/service PATHs.
+   'BERRY_GEMINI_CLI_PATH',
+   'NVM_DIR',
+   'FNM_DIR',
+   'FNM_MULTISHELL_PATH',
+   'VOLTA_HOME',
+   'ASDF_DATA_DIR',
+   'MISE_DATA_DIR',
+   'PNPM_HOME',
+   'BUN_INSTALL',
+   'NPM_CONFIG_PREFIX',
+   'npm_config_prefix',
+   'HOMEBREW_PREFIX',
+   'XDG_DATA_HOME',
+   'XDG_BIN_HOME',
+   // A Code Assist account can require a project ID; never forward Google keys.
+   'GOOGLE_CLOUD_PROJECT',
+   'GOOGLE_CLOUD_PROJECT_ID',
+   // The adapter must see custom admin settings so it can refuse to override them.
+   'GEMINI_CLI_SYSTEM_SETTINGS_PATH',
+   'GEMINI_CLI_SYSTEM_DEFAULTS_PATH',
    // Vibe reads its OIDC token from the system keyring over D-Bus. Without
    // these, a workstation child process cannot reach the keyring and reports
    // the sign-in as expired.
