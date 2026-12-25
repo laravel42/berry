@@ -159,7 +159,7 @@ export class ApiTokenModel extends Model<BaseModelConfig> {
 
 interface ProviderReply {
    text: string;
-   tools: Array<{ id: string; name: string; input: Record<string, unknown> }>;
+   tools: Array<{ id: string; name: string; input: Record<string, unknown>; reasoningSignature?: string }>;
    usage: {
       inputTokens: number;
       outputTokens: number;
@@ -583,8 +583,8 @@ function geminiContents(messages: Message[]): Array<{ role: string; parts: Recor
                args: asObject(use.input),
             };
             if (use.toolUseId) call.id = use.toolUseId;
-            if (use.reasoningSignature) call.thoughtSignature = use.reasoningSignature;
-            parts.push({ functionCall: call });
+            // Gemini's signature belongs to the Part, not to FunctionCall.
+            parts.push({ functionCall: call, ...(use.reasoningSignature ? { thoughtSignature: use.reasoningSignature } : {}) });
             continue;
          }
          if ('toolResult' in block && block.toolResult) {
@@ -822,7 +822,7 @@ function readGemini(body: unknown): ProviderReply {
    const texts: string[] = [];
    for (const part of parts) {
       const textPart = text(part.text);
-      if (textPart) texts.push(textPart);
+      if (textPart && part.thought !== true) texts.push(textPart);
       const call = asRecord(part.functionCall);
       if (!call) continue;
       const name = text(call.name);
@@ -831,6 +831,7 @@ function readGemini(body: unknown): ProviderReply {
          id: text(call.id) ?? `call_${tools.length + 1}`,
          name,
          input: asObject(call.args),
+         ...(typeof part.thoughtSignature === 'string' && part.thoughtSignature ? { reasoningSignature: part.thoughtSignature } : {}),
       });
    }
    return {
@@ -838,7 +839,7 @@ function readGemini(body: unknown): ProviderReply {
       tools,
       usage: {
          inputTokens: number(usage?.promptTokenCount),
-         outputTokens: number(usage?.candidatesTokenCount),
+         outputTokens: number(usage?.candidatesTokenCount) + number(usage?.thoughtsTokenCount),
          ...(number(usage?.cachedContentTokenCount) > 0
             ? { cacheReadInputTokens: number(usage?.cachedContentTokenCount) }
             : {}),
@@ -1012,7 +1013,10 @@ async function* emitReply(reply: ProviderReply): AsyncIterable<ModelStreamEvent>
    for (const tool of reply.tools) {
       yield new ModelContentBlockStartEvent({
          type: 'modelContentBlockStartEvent',
-         start: { type: 'toolUseStart', name: tool.name, toolUseId: tool.id },
+         start: {
+            type: 'toolUseStart', name: tool.name, toolUseId: tool.id,
+            ...(tool.reasoningSignature ? { reasoningSignature: tool.reasoningSignature } : {}),
+         },
       });
       yield new ModelContentBlockDeltaEvent({
          type: 'modelContentBlockDeltaEvent',

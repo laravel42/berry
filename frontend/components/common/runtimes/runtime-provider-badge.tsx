@@ -103,6 +103,7 @@ const RUNTIME_LOGOS: Record<string, (props: LogoProps) => ReactNode> = {
    openai: OpenAiLogo,
    anthropic: INTEGRATION_LOGOS.claude,
    gemini: GeminiLogo,
+   'gemini-cli': GeminiLogo,
    bedrock: AwsLogo,
 };
 

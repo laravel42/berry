@@ -294,6 +294,7 @@ describe('/api/v1/runtimes', { skip: url ? false : 'BERRY_TEST_DATABASE_URL is n
       assert.equal(byId.get('claude')?.availability, 'available');
       assert.equal(byId.get('grok')?.installed, false);
       assert.equal(byId.get('qoder')?.installed, false);
+      assert.equal(byId.get('gemini-cli')?.installed, false);
       assert.equal(byId.get('kimi')?.installed, false);
    });
 });

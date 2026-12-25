@@ -13,7 +13,7 @@ import { loadIssue } from '../agents/repository-run.ts';
 import { toolsForAgentRow } from '../organization/enforcement.ts';
 import { ceilPermissions, ceilTools, ceilTurns, loopPolicyForRun } from '../autopilots/policy.ts';
 import type { Dispatch } from '../runs/ledger.ts';
-import { CLAUDE_CLI_LOGIN, CODEX_CLI_LOGIN, CURSOR_CLI_LOGIN, GROK_CLI_LOGIN, KIMI_CLI_LOGIN, KIRO_CLI_LOGIN, QODER_CLI_LOGIN, type McpServerRef, type RepoPlan, type TaskEnvelope, type TranscriptMessage } from './envelope.ts';
+import { CLAUDE_CLI_LOGIN, CODEX_CLI_LOGIN, CURSOR_CLI_LOGIN, GEMINI_CLI_LOGIN, GROK_CLI_LOGIN, KIMI_CLI_LOGIN, KIRO_CLI_LOGIN, QODER_CLI_LOGIN, type McpServerRef, type RepoPlan, type TaskEnvelope, type TranscriptMessage } from './envelope.ts';
 import { runtimeSessionIdFor, sessionKeyFor } from './session-id.ts';
 import { buildTranscript } from './transcript.ts';
 import { findMerge, mergePrompt, planMerge, type MergePlan } from './merge-plan.ts';
@@ -738,6 +738,13 @@ export class EnvelopeBuilder {
          throw new AiRuntimeEnvelopeError(
             'AI_RUNTIME_AUTH_REQUIRED',
             'Connect Cursor in AI Runtimes. Berry uses the Cursor CLI login on this workstation.',
+            false
+         );
+      }
+      if (task.aiRuntimeId === 'gemini-cli' && (credential.type !== 'oauth' || credential.token !== GEMINI_CLI_LOGIN)) {
+         throw new AiRuntimeEnvelopeError(
+            'AI_RUNTIME_AUTH_REQUIRED',
+            'Connect Gemini CLI in AI Runtimes. Berry uses the Google Code Assist login on this workstation.',
             false
          );
       }

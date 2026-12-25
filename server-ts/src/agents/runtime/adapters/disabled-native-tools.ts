@@ -69,6 +69,14 @@ export const QODER_DISABLED_NATIVE_TOOLS: readonly DisabledNativeTool[] = [
    { native: 'edit', replaces: 'edit_file', removal: 'refused', mechanism: 'native tools are denied at the ACP permission request' },
 ];
 
+export const GEMINI_DISABLED_NATIVE_TOOLS: readonly DisabledNativeTool[] = [
+   { native: 'run_shell_command', replaces: 'run_command', removal: 'removed', mechanism: 'system tools.core allowlist' },
+   { native: 'read_file', replaces: 'read_repository_file', removal: 'removed', mechanism: 'system tools.core allowlist' },
+   { native: 'write_file', replaces: 'write_file', removal: 'removed', mechanism: 'system tools.core allowlist' },
+   { native: 'replace', replaces: 'edit_file', removal: 'removed', mechanism: 'system tools.core allowlist' },
+   { native: 'list_directory', replaces: 'browse_repository', removal: 'removed', mechanism: 'system tools.core allowlist' },
+];
+
 const DISABLED_NATIVE_TOOLS_BY_RUNTIME: Record<string, readonly DisabledNativeTool[]> = {
    claude: CLAUDE_DISABLED_NATIVE_TOOLS,
    codex: CODEX_DISABLED_NATIVE_TOOLS,
@@ -78,6 +86,7 @@ const DISABLED_NATIVE_TOOLS_BY_RUNTIME: Record<string, readonly DisabledNativeTo
    kiro: KIRO_DISABLED_NATIVE_TOOLS,
    mistral: MISTRAL_DISABLED_NATIVE_TOOLS,
    qoder: QODER_DISABLED_NATIVE_TOOLS,
+   'gemini-cli': GEMINI_DISABLED_NATIVE_TOOLS,
 };
 
 /** The declared disabled built-ins for a runtime id; empty when the runtime is unknown. */
@@ -92,7 +101,7 @@ export function disabledNativeToolsFor(runtimeId: string): readonly DisabledNati
  * name is always Berry's).
  */
 export function berryToolPath(runtimeId: string, name: string): string {
-   return runtimeId === 'mistral' ? `tools.mcp_berry.${name}` : name;
+   return runtimeId === 'mistral' ? `tools.mcp_berry.${name}` : runtimeId === 'gemini-cli' ? `mcp_berry_${name}` : name;
 }
 
 /**

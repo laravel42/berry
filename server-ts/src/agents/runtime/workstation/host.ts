@@ -11,6 +11,7 @@ import { handleRuntimeControl } from '../adapters/control.ts';
 import { ClaudeAgentAdapter } from '../adapters/claude.ts';
 import { CodexAgentAdapter } from '../adapters/codex.ts';
 import { CursorAgentAdapter } from '../adapters/cursor.ts';
+import { GeminiAgentAdapter } from '../adapters/gemini.ts';
 import { GrokAgentAdapter } from '../adapters/grok.ts';
 import { KimiAgentAdapter } from '../adapters/kimi.ts';
 import { KiroAgentAdapter } from '../adapters/kiro.ts';
@@ -42,6 +43,7 @@ const adapters = new RuntimeAdapterRegistry([
    new CodexAgentAdapter({ principalIsolation: 'workstation' }),
    new CursorAgentAdapter({ principalIsolation: 'workstation' }),
    new KimiAgentAdapter({ principalIsolation: 'workstation' }),
+   new GeminiAgentAdapter({ principalIsolation: 'workstation' }),
    new GrokAgentAdapter({ principalIsolation: 'workstation' }),
    new QoderAgentAdapter({ principalIsolation: 'workstation' }),
    new MistralAgentAdapter({ principalIsolation: 'workstation' }),

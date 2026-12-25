@@ -20,11 +20,11 @@ to API billing. An existing Settings CLI connection prevents connecting the same
 
 ## What works in this release
 
-**Kiro, Claude Code, Codex, Cursor, Kimi, Grok, and Qoder are the connectable subscription runtimes.** Kiro uses the Kiro CLI already signed in on this workstation: Berry starts `kiro-cli acp --agent-engine=v3 --auth-method cli` and does not read or store its credential files. An API key is not collected. Claude uses the Claude Code CLI already signed in on this workstation: Berry starts `claude` and does not read or store its credential files. An API-key login is refused, so a connection cannot switch the account onto Console billing. Codex uses the Codex CLI already signed in with ChatGPT on this workstation: Berry starts `codex exec` and does not read or store its credential files. An API-key login is refused. Cursor uses the Cursor Agent CLI already signed in with a Cursor account on this workstation: Berry starts `cursor-agent --print --output-format stream-json` and does not read or store its credential files. `CURSOR_API_KEY` and `CURSOR_AUTH_TOKEN` are stripped from the child environment, so a connection cannot switch the account onto API billing. Kimi uses the Kimi Code CLI already signed in on this workstation: Berry starts `kimi acp` and does not read or store its credential files. The CLI owns its own `kimi` / `/login` account login, so Berry forwards no API key and answers no auth-token callback; a Moonshot platform API key is a separate path and is not used. Grok uses the Grok Build CLI already signed in on this workstation: Berry starts `grok` headlessly with the prompt in a file and does not read or store its credential files (`~/.grok/auth.json`). Berry writes its MCP server into a private per-run `GROK_HOME` under the run’s state directory, never into the checkout, and links the user’s own login files in. An `XAI_API_KEY` login is refused, so a connection cannot switch the account onto API billing. Kiro runs on the user workstation, as a process Berry starts beside the server. v3 rejects `--agent`. It does not run inside the runtime container, and Kiro does not give Berry a container to start for a model. `kiro-cli chat --cloud` asks Kiro to host that whole session in its own sandbox; Berry does not set that execution target. The process uses the workstation home so the CLI login is the one that runs. Native shell and file tools are denied. Berry tools are exposed as the `berry` MCP server. The workstation process streams text, tool events, execution status, and cancellation into Berry’s existing run ledger. Model discovery for Kiro runs in that workstation process. The product server still does not call a model. GitHub sign-in and the GitHub App stay for identity and repository access. GitHub Copilot is not a Berry runtime. Qoder uses the Qoder CLI already signed in on this workstation: Berry starts `qoder --acp`, drives it over the Agent Client Protocol, and does not read its credential store or pass a Qoder PAT or API key. The first-run browser sign-in keeps the account token in the CLI's own store, so the login never enters Berry.
+**Kiro, Claude Code, Codex, Cursor, Kimi, Grok, Qoder, Mistral Vibe, and Gemini CLI are the connectable subscription runtimes.** Kiro uses the Kiro CLI already signed in on this workstation: Berry starts `kiro-cli acp --agent-engine=v3 --auth-method cli` and does not read or store its credential files. An API key is not collected. Claude uses the Claude Code CLI already signed in on this workstation: Berry starts `claude` and does not read or store its credential files. An API-key login is refused, so a connection cannot switch the account onto Console billing. Codex uses the Codex CLI already signed in with ChatGPT on this workstation: Berry starts `codex exec` and does not read or store its credential files. An API-key login is refused. Cursor uses the Cursor Agent CLI already signed in with a Cursor account on this workstation: Berry starts `cursor-agent --print --output-format stream-json` and does not read or store its credential files. `CURSOR_API_KEY` and `CURSOR_AUTH_TOKEN` are stripped from the child environment, so a connection cannot switch the account onto API billing. Kimi uses the Kimi Code CLI already signed in on this workstation: Berry starts `kimi acp` and does not read or store its credential files. The CLI owns its own `kimi` / `/login` account login, so Berry forwards no API key and answers no auth-token callback; a Moonshot platform API key is a separate path and is not used. Grok uses the Grok Build CLI already signed in on this workstation: Berry starts `grok` headlessly with the prompt in a file and does not read or store its credential files (`~/.grok/auth.json`). Berry writes its MCP server into a private per-run `GROK_HOME` under the run’s state directory, never into the checkout, and links the user’s own login files in. An `XAI_API_KEY` login is refused, so a connection cannot switch the account onto API billing. Kiro runs on the user workstation, as a process Berry starts beside the server. v3 rejects `--agent`. It does not run inside the runtime container, and Kiro does not give Berry a container to start for a model. `kiro-cli chat --cloud` asks Kiro to host that whole session in its own sandbox; Berry does not set that execution target. The process uses the workstation home so the CLI login is the one that runs. Native shell and file tools are denied. Berry tools are exposed as the `berry` MCP server. The workstation process streams text, tool events, execution status, and cancellation into Berry’s existing run ledger. Model discovery for Kiro runs in that workstation process. The product server still does not call a model. GitHub sign-in and the GitHub App stay for identity and repository access. GitHub Copilot is not a Berry runtime. Qoder uses the Qoder CLI already signed in on this workstation: Berry starts `qoder --acp`, drives it over the Agent Client Protocol, and does not read its credential store or pass a Qoder PAT or API key. The first-run browser sign-in keeps the account token in the CLI's own store, so the login never enters Berry.
 
 When Kiro is connected, Settings → Model tiers places Kiro's models on BerryMax, BerryXHigh, BerryHigh, BerryMid and BerryLow. The same model may be on more than one tier, and only once inside a tier. A task or project can pin a model. Otherwise the run uses the first model on the Berry agent's tier that Kiro offers. Token counts come from Kiro's context breakdown and are stored unpriced; a credit total is not a dollar cost.
 
-Settings → AI Runtimes lists those seven, plus OpenAI, Grok, Claude, and Gemini API-token connections, and LM Studio. A pasted token is sealed, used to list models, and used for agent runs and completions on the AgentCore or HTTP compute host. The product server still does not call a model provider.
+Settings → AI Runtimes lists these runtimes, plus OpenAI, Grok, Claude, and Gemini API-token connections, and LM Studio. A pasted token is sealed, used to list models, and used for agent runs and completions on the AgentCore or HTTP compute host. The product server still does not call a model provider.
 
 **LM Studio** connects by server address, not by account. Berry lists models from LM Studio's native `/api/v1/models` (context length, vision, tool use, and reasoning) and runs them through the OpenAI-compatible `/v1/chat/completions` with `tools`. An older server that has no native list falls back to `/v1/models`. The product server fetches the list; the runtime image calls the chat endpoint. Context length is a load-time setting on LM Studio (chat cannot raise it), so before a turn the runtime loads the model via `POST /api/v1/models/load` with Berry's agent context (16 384 tokens, capped by the model's maximum) when no instance already has that much. The default address is `http://localhost:1234/v1`. Authentication is off in LM Studio by default; when it is on (LM Studio 0.4.0 or later, Developer → Server Settings → Manage Tokens), paste a token and Berry seals it and sends it as `Authorization: Bearer`. Local models are not billed, so the run records token counts with no price. This covers the open models LM Studio Bionic uses, since Bionic runs local models on the LM Studio runtime. Bionic itself, the agent app, has no CLI, headless mode, or API Berry could drive, so it is not a runtime.
 
@@ -60,6 +60,41 @@ Steps:
 3. Connecting is enough. Agent runs and completions in this workspace use the subscription. Place models on the tiers under Settings → Model tiers, or pin one on the task or project. When nothing is placed and the task names no model, the run keeps the CLI's own default. Without a connected runtime, the run is refused.
 4. Start work. The run record stores `aiRuntimeId` and `aiModelId`. Usage stays on that Kiro subscription.
 5. Disconnecting clears the connection and cancels active runs that used it. The CLI login stays on the workstation.
+
+## User setup: Gemini CLI and Gemini API
+
+These are separate runtime IDs and billing paths: `gemini-cli` uses the official
+workstation CLI over ACP; `gemini` uses the Google AI Studio API key on the compute
+host. Neither path switches to the other automatically.
+
+Google is replacing Gemini CLI with Antigravity. The legacy CLI integration
+requires an eligible Enterprise Code Assist account that retains access during
+the transition; a personal Google AI subscription is not a guarantee of CLI
+access. See [Google's transition notice](https://geminicli.com/) and its
+[ACP integration documentation](https://geminicli.com/docs/cli/acp-mode/).
+
+On macOS or Linux, install the official CLI and sign in using a dedicated home:
+
+```sh
+npm install -g @google/gemini-cli
+GEMINI_CLI_HOME="$HOME/.berry/gemini-cli" gemini
+```
+
+Choose Google account authentication and, if your organization requires it,
+configure `GOOGLE_CLOUD_PROJECT` for the Berry server's workstation process.
+Select **Gemini CLI** in **Settings → AI Runtimes**, then **Connect**. Berry
+does not read or store the Google credential. It queries the CLI's ACP session
+for models and uses the existing Berry MCP bridge, role permissions, ledger,
+cancellation, and transcript restoration. Native tool access, hooks, skills
+and extensions are disabled; the CLI starts in a private empty directory,
+not the repository. Berry refuses to replace administrator-managed CLI
+settings. Token usage is not reported by this adapter.
+
+For API access instead, create an API key in Google AI Studio and select
+**Gemini API**. The key is sealed and model discovery uses the Gemini Models
+endpoint; work is executed on the configured compute host. API calls use
+separate Google billing and quotas. The API adapter preserves Gemini tool-call
+thought signatures when continuing a tool conversation.
 
 ## Failure behavior
 
